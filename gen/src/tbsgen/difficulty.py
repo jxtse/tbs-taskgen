@@ -451,9 +451,14 @@ def revert_infra(it, stage: str | None, reason: str | None) -> str | None:
     agent exited non-zero / never set up and delivered no files, the launcher or the job died without a result, a
     launch failed, or a model call failed on the network.  Budget stops (s5g_budget_exhausted, item_*_usd_cap,
     s5g_jobs_exhausted) and agent time-outs are real rounds."""
+    return revert_infra_result(read_json(it.p("S5G_result.json"), {}) or {}, stage, reason)
+
+
+def revert_infra_result(r: dict, stage: str | None, reason: str | None) -> str | None:
+    """revert_infra on a given S5G_result record (a reverted round keeps it in harden/round-k/failed/)."""
     reason = str(reason or "")
     if reason == "s5g_missing_files" and stage == "S5G":
-        r = read_json(it.p("S5G_result.json"), {}) or {}
+        r = r or {}
         if r.get("outcome") in ("launcher_failed", "no_result"):
             return f"s5g:{r['outcome']}"
         # the agent process died / never set up AND produced no spec at all (a version that got as far as its spec

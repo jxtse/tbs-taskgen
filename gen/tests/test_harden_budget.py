@@ -350,3 +350,50 @@ def test_hardening_prompt_asks_for_an_edit_not_a_rewrite():
         assert "Edit the previous version, do not rewrite it" in p and "review_issues.json" in p
         p.format(round=1, max_rounds=2, preferred="")
     assert CODE_PROMPT_VERSION.startswith("cg-v8")
+
+
+def test_reclassify_earlier_connection_deaths(tmp_path, monkeypatch):
+    """Reverts judged real before the ECONNRESET rule: re-judged from the round's failed/S5G_result.json, the
+    exhausted flag cleared only when no real revert of that kind remains; dry run by default."""
+    from tbsgen.stages_b import harden_reclassify, watch_tick
+    P, iid, counter, jobs = _calib_item(tmp_path, monkeypatch)
+    watch_tick(P, only=[iid])
+    died = dict(outcome="agent_error", exception="UnknownApiError", minutes=6.3, missing=["_spec/spec.json"])
+    it = P.store.item(iid)
+    with it.operator_lock():                      # what the old rule wrote for such a death
+        rev = [dict(round=1, kind="harden", why="S5G:s5g_missing_files", infra=None, ts=1.0)]
+        it.state.update(harden_reverted=rev, harden_exhausted=True)
+        it.save()
+    write_json(it.p("harden", "round-1", "failed", "S5G_result.json"), died)
+    difficulty.write_round(it, 1, reverted=dict(why="S5G:s5g_missing_files", infra=None, ts=1.0))
+    dry = harden_reclassify(P, P.store.item(iid))
+    assert dry["dry_run"] and dry["reclassified"][0]["infra"] == "s5g:UnknownApiError"
+    assert dry["cleared"] == ["harden_exhausted"] and P.store.item(iid).state["harden_exhausted"]
+    out = harden_reclassify(P, P.store.item(iid), apply=True)
+    st = P.store.item(iid).state
+    assert not out.get("dry_run") and "harden_exhausted" not in st
+    assert st["harden_reverted"][0]["infra"] == "s5g:UnknownApiError"
+    assert read_json(it.p("harden", "round-1", "record.json"))["reverted"]["infra"] == "s5g:UnknownApiError"
+    assert difficulty.rounds_used(P.store.item(iid)) == 0
+    assert harden_reclassify(P, P.store.item(iid), apply=True)["reclassified"] == []     # idempotent
+    assert [e for e in P.store.events() if e["kind"] == "harden_reclassified"][0]["rounds"] == [1]
+
+
+def test_reclassify_keeps_real_reverts_and_their_flag(tmp_path, monkeypatch):
+    from tbsgen.stages_b import harden_reclassify, watch_tick
+    P, iid, counter, jobs = _calib_item(tmp_path, monkeypatch)
+    watch_tick(P, only=[iid])
+    it = P.store.item(iid)
+    with it.operator_lock():
+        it.state.update(harden_exhausted=True, variant_exhausted=True, harden_reverted=[
+            dict(round=1, kind="harden", why="S5G:s5g_missing_files", infra=None),
+            dict(round=2, kind="variant", why="S8:repair_limit:gates:leak", infra=None)])
+        it.save()
+    write_json(it.p("harden", "round-1", "failed", "S5G_result.json"),
+               dict(exception="ApiRateLimitError", missing=["_spec/spec.json"]))
+    write_json(it.p("harden", "round-2", "failed", "S5G_result.json"), dict(minutes=27.7, missing=[]))
+    out = harden_reclassify(P, P.store.item(iid), apply=True)
+    st = P.store.item(iid).state
+    assert [c["round"] for c in out["reclassified"]] == [1] and out["cleared"] == ["harden_exhausted"]
+    assert st["variant_exhausted"] and "harden_exhausted" not in st
+    assert st["harden_reverted"][1]["infra"] is None

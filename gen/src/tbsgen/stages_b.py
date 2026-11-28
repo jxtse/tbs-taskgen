@@ -2659,6 +2659,49 @@ def harden_authored(P, it) -> None:
                   cost_usd=r.get("cost_usd"))
 
 
+def harden_reclassify(P, it, apply: bool = False) -> dict:
+    """`tbsgen harden-reclassify`: re-judge the item's earlier reverts that were counted as real rounds with the
+    current difficulty.revert_infra rule (its round's failed/S5G_result.json + the recorded stage:reason).  A revert
+    that is infrastructure under the current rule gets its infra reason (state.harden_reverted, the round record),
+    and a kind's exhausted flag is cleared when no real revert of that kind remains.  Nothing else changes: no
+    round starts here (use `tbsgen harden` / `tbsgen variant`).  Dry run unless apply."""
+    with it.operator_lock():
+        st = it.state
+        changed = []
+        for r in st.get("harden_reverted") or []:
+            if r.get("infra"):
+                continue
+            stage, _, why = str(r.get("why") or "").partition(":")
+            res = read_json(it.p("harden", f"round-{r['round']}", "failed", "S5G_result.json"), {}) or {}
+            infra = difficulty.revert_infra_result(res, stage, why)
+            if infra:
+                changed.append(dict(round=r["round"], kind=r.get("kind") or difficulty.KIND_HARDEN, why=r.get("why"),
+                                    infra=infra))
+        out = dict(item=it.item_id, reclassified=changed, cleared=[])
+        if not changed:
+            return out
+        by_round = {c["round"]: c for c in changed}
+        reverted = [dict(r, infra=by_round[r["round"]]["infra"], reclassified=time.time()) if r["round"] in by_round
+                    else r for r in st.get("harden_reverted") or []]
+        for kind, flag in ((difficulty.KIND_HARDEN, "harden_exhausted"), (difficulty.KIND_VARIANT, "variant_exhausted")):
+            real = [r for r in reverted if (r.get("kind") or difficulty.KIND_HARDEN) == kind and not r.get("infra")]
+            if st.get(flag) and not real and any(c["kind"] == kind for c in changed):
+                out["cleared"].append(flag)
+        if not apply:
+            return dict(out, dry_run=True)
+        st["harden_reverted"] = reverted
+        for flag in out["cleared"]:
+            st.pop(flag, None)
+        it.save()
+        for c in changed:
+            rec = read_json(it.p("harden", f"round-{c['round']}", "record.json"), {}) or {}
+            difficulty.write_round(it, c["round"], reverted=dict(rec.get("reverted") or {}, infra=c["infra"],
+                                                                 reclassified=time.time()))
+        P.store.event("harden_reclassified", item=it.item_id, rounds=[c["round"] for c in changed],
+                      cleared=out["cleared"])
+    return out
+
+
 def harden_cmd(P, it, reason: str) -> dict:
     """`tbsgen harden --item ID`: start a hardening round for an item whose current calibration has a passing
     student run (e.g. one already labelled easy before the loop existed).  The calibration epoch is archived."""
@@ -2679,10 +2722,8 @@ def harden_cmd(P, it, reason: str) -> dict:
             raise ValueError("harden: a calibration run is still pending")
         if st.get("rescore_pending") or st.get("thresholds_locked") or st.get("review_revision_pending"):
             raise ValueError("harden: finish the pending re-score / revision / regate first")
-        rv = read_json(it.p("review", "runs.json"), []) or []
-        if rv:
-            # review job names follow the review round; a reviewed item would reuse them after hardening
-            raise ValueError("harden: the item already has S9R review runs (not supported)")
+        # a reviewed item is fine: start_hardening records prev_review_round, the new version gets a fresh review
+        # round at its label (review.next_round) and a failed build reverts to the reviewed version (as S9b does)
         if _first_student_pass(runs, P.cfg) is None:
             raise ValueError("harden: no passing student run in the current calibration")
         start_hardening(P, it, operator=reason)

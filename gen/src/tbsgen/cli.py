@@ -85,7 +85,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("ingest", "run", "resume", "status", "report", "ledger", "diversity", "breaker", "calib-ingest", "ping", "reset",
                  "harbor-local", "fetch", "remote", "fulltext", "calib", "taskimage", "requeue-image", "review", "regate", "harden", "variant",
-                 "smoke"):
+                 "smoke", "harden-reclassify"):
         s = sub.add_parser(name)
         s.add_argument("--run", required=True)
         s.add_argument("--config", default=None)
@@ -156,6 +156,9 @@ def main(argv=None):
         if name == "harden":
             s.add_argument("--item", required=True)
             s.add_argument("--reason", required=True, help="why (operator note recorded in the round)")
+        if name == "harden-reclassify":
+            s.add_argument("--item", default=None, help="ID[,ID]; omit for every item with a reverted round")
+            s.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
         if name == "variant":
             s.add_argument("--item", default=None, help="ID[,ID]; omit to re-open every item ended label:easy")
             s.add_argument("--reason", default="S9b re-open", help="operator note recorded in the round")
@@ -350,6 +353,11 @@ def main(argv=None):
         except ValueError as e:
             sys.exit(str(e))
         print(json.dumps(out, ensure_ascii=False))
+    elif a.cmd == "harden-reclassify":
+        from .stages_b import harden_reclassify
+        ids = _ids(a.item) or [i.item_id for i in P.store.items() if i.state.get("harden_reverted")]
+        out = [harden_reclassify(P, P.store.item(iid), apply=a.apply) for iid in ids]
+        print(json.dumps([o for o in out if o["reclassified"]], ensure_ascii=False))
     elif a.cmd == "variant":
         from .stages_b import variant_cmd
         ids = _ids(a.item) or [i.item_id for i in P.store.items()

@@ -146,6 +146,11 @@ regate 不复查（它们不改科学内容）。
    回退的加难/S9b 轮次）：学生首次失败不直接进教师分支，先补跑学生到 2 次有效尝试（infra 不计）；其中有一次通过 →
    unstable；都失败才看教师（教师已有通过也要等学生补齐）。原因：加难重写可能引入题面缺陷，单次学生失败不足以说明
    题目真难。设为 1 恢复旧规则。
+8. 历史回退重判：`tbsgen harden-reclassify [--item ID[,ID]] [--apply]` 按当前 `revert_infra` 规则（该轮
+   `harden/round-k/failed/S5G_result.json` + 记录的阶段:原因）重判此前计为真实轮次的回退；属基础设施的写入
+   `harden_reverted[].infra` 与轮次记录，该类型没有剩余真实回退时清掉 `harden_exhausted` / `variant_exhausted`。
+   默认只预演；不启动任何新轮次（再用 `tbsgen harden` / `tbsgen variant`）。`tbsgen harden` 也接受已审查并发布的
+   条目：撤下发布，新版本用新的审查轮次，构建失败回退到已审查版本。
 
 可中断、可恢复、幂等：每一步先写状态再动文件；快照有 `DONE` 标记；epoch 只在仍为当前 epoch 时归档；重跑 S9 时用
 `harden_pending` 继续同一轮，不会再次付费。账本里加难作业仍记为阶段 `S5G`；事件 `harden_start`、`harden_authored`、
