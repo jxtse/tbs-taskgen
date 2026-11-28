@@ -354,3 +354,23 @@ def test_variant_config_defaults_and_fresh_review_rounds(tmp_path):
     assert review.next_round(d, {"review_round": 1, "review_revisions": 2}) == 3
     assert review.next_round(tmp_path / "fresh", {}) == 1
     assert review.runs_of_version(tmp_path / "fresh", {}) == []
+
+
+def test_harden_cmd_on_a_reviewed_released_item(tmp_path):
+    """`tbsgen harden` on a reviewed, released item (e.g. a hardening round wrongly used up by a connection death):
+    the release is withdrawn, the new version gets a fresh review round, and a failed build reverts to the reviewed
+    version whose verdict still fits its package."""
+    from tbsgen.stages_b import _released, harden_cmd, review_gate
+    P, iid, jobs, _ = _reviewed_easy_item(tmp_path)
+    it = _s9(P, iid)
+    write_json(it.p("calib", "runs.json"), [_two_passes()[0], dict(_two_passes()[1], outcome="fail",
+                                                                     result_type="fail_delivered")])
+    assert _released(P, iid)
+    out = harden_cmd(P, it, "operator: round lost to ECONNRESET")
+    it = _s9(P, iid)
+    assert out["round"] == 1 and it.state["stage"] == "S5G" and not _released(P, iid)
+    assert read_json(it.p("harden", "round-1", "record.json"))["prev_review_round"] == 1
+    _fail_round(P, iid, "s5g_missing_files", AGENT_DIED)
+    it = _s9(P, iid)
+    assert it.state["stage"] == "S9" and it.state["harden_reverted"][0]["infra"]
+    assert review_gate(P, it) is None
