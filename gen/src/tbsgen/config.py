@@ -532,6 +532,10 @@ DEFAULTS: dict[str, Any] = {
         # label it hard (its first failure may come from a defect the re-authoring introduced); 1 = the old rule
         "hardened_min_student_runs": 2,
         "quick_pass_minutes": None,         # 待定: 1st-pass shortcut to "easy" (e.g. 30); None=off
+        # decisive student runs of a version whose first student run passed (difficulty.harden off, or no hardening
+        # round left): a failure among them labels it "unstable" (kept; the library tiers it medium), all passing
+        # -> "easy".  2 = the original GLM 1/2 rule; 3 = GLM#2 and GLM#3 (a 2/3 task is medium, not easy)
+        "student_runs_on_first_pass": 2,
         "keep_labels": ["hard", "unstable"],  # decision 2026-11-05: GLM 1/2, or GLM 0 + teacher pass
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine

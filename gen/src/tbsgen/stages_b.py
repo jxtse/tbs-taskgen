@@ -2702,6 +2702,50 @@ def harden_reclassify(P, it, apply: bool = False) -> dict:
     return out
 
 
+def harden_cancel(P, it, reason: str, apply: bool = False) -> dict:
+    """`tbsgen harden-cancel`: withdraw a hardening / S9b round whose new version has not been authored yet (the
+    item waits at S5G and no authoring job of the round is reserved, running or unresolved): the previous version
+    and its calibration records come back (the harden_revert transaction, recorded as a real round so the loop does
+    not start it again) and S9 continues under calib.next_action.  A round whose authoring job runs or finished is
+    left alone.  Dry run unless apply."""
+    with it.operator_lock():
+        st = it.state
+        k = int(st.get("harden_round", 0) or 0)
+        out = dict(item=it.item_id, round=k, kind=difficulty.round_kind(it))
+        why, rec = None, {}
+        if st.get("harden_pending") or st.get("harden_revert_pending"):
+            why = "an unfinished hardening start / revert (let the pipeline finish it)"
+        elif not st.get("harden_active") or not k:
+            why = "no hardening round in progress"
+        elif st.get("stage") != "S5G" or st.get("status") not in ("active", "waiting", "paused"):
+            why = f"the round is past authoring ({st.get('stage')}/{st.get('status')})"
+        elif st.get("harden_built"):
+            why = "the round's new version was already authored"
+        else:
+            rd = it.p("harden", f"round-{k}")
+            rec = read_json(rd / "record.json", {}) or {}
+            run = read_json(it.p("S5G", "run.json"), {}) or {}
+            if not (rd / "prev" / "DONE").exists() or rec.get("archived_epoch") is None:
+                why = "no complete snapshot of the previous version"
+            elif rec.get("author_jobs"):
+                why = "an authoring job of this round already finished"
+            elif run.get("harden_round") == k and run.get("state") in ("reserved", "launched", "remote_unknown"):
+                why = f"the round's authoring job is {run.get('state')} ({run.get('job_name')})"
+        if why:
+            return dict(out, skipped=why)
+        if not apply:
+            return dict(out, dry_run=True)
+        st["harden_revert_pending"] = dict(round=k, kind=difficulty.round_kind(it), why=f"operator_cancel:{reason}",
+                                           prev_epoch=int(rec["archived_epoch"]),
+                                           failed_epoch=int(st.get("calib_epoch", 0)), ts=time.time(), infra=None,
+                                           cancelled=True)
+        st.pop("S5G_rerun", None)
+        it.save()
+        harden_revert(P, it, locked=True)
+        P.store.event("harden_cancelled", item=it.item_id, round=k, rkind=out["kind"], reason=reason)
+    return dict(out, cancelled=True, stage=it.state.get("stage"), status=it.state.get("status"))
+
+
 def harden_cmd(P, it, reason: str) -> dict:
     """`tbsgen harden --item ID`: start a hardening round for an item whose current calibration has a passing
     student run (e.g. one already labelled easy before the loop existed).  The calibration epoch is archived."""

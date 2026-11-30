@@ -27,6 +27,8 @@
   tbsgen harbor-local --run DIR [--item ID]                       local Harbor oracle+nop on packaged items
   tbsgen harden  --run DIR --item ID --reason TEXT                             code-grounded item whose student passed:
                                                                  start a hardening round (back to S5G; difficulty.py)
+  tbsgen harden-cancel --run DIR [--item ID] --reason TEXT [--apply]          withdraw hardening rounds not authored yet
+                                                                 (waiting at S5G): previous version back, S9 continues
   tbsgen regate  --run DIR --item ID --reason TEXT [--recalibrate]             a released / reviewed item after a harness change
                                                                  (tests/_metrics.py, test.sh): withdraw it, re-measure
                                                                  and re-gate with locked thresholds, repackage, S9R
@@ -85,7 +87,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("ingest", "run", "resume", "status", "report", "ledger", "diversity", "breaker", "calib-ingest", "ping", "reset",
                  "harbor-local", "fetch", "remote", "fulltext", "calib", "taskimage", "requeue-image", "review", "regate", "harden", "variant",
-                 "smoke", "harden-reclassify"):
+                 "smoke", "harden-reclassify", "harden-cancel"):
         s = sub.add_parser(name)
         s.add_argument("--run", required=True)
         s.add_argument("--config", default=None)
@@ -158,6 +160,10 @@ def main(argv=None):
             s.add_argument("--reason", required=True, help="why (operator note recorded in the round)")
         if name == "harden-reclassify":
             s.add_argument("--item", default=None, help="ID[,ID]; omit for every item with a reverted round")
+            s.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
+        if name == "harden-cancel":
+            s.add_argument("--item", default=None, help="ID[,ID]; omit for every item with a round not yet authored")
+            s.add_argument("--reason", required=True, help="why (operator note recorded in the round)")
             s.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
         if name == "variant":
             s.add_argument("--item", default=None, help="ID[,ID]; omit to re-open every item ended label:easy")
@@ -358,6 +364,17 @@ def main(argv=None):
         ids = _ids(a.item) or [i.item_id for i in P.store.items() if i.state.get("harden_reverted")]
         out = [harden_reclassify(P, P.store.item(iid), apply=a.apply) for iid in ids]
         print(json.dumps([o for o in out if o["reclassified"]], ensure_ascii=False))
+    elif a.cmd == "harden-cancel":
+        from .stages_b import harden_cancel
+        ids = _ids(a.item) or [i.item_id for i in P.store.items()
+                               if i.state.get("harden_active") and i.state.get("stage") == "S5G"]
+        out = []
+        for iid in ids:
+            try:
+                out.append(harden_cancel(P, P.store.item(iid), a.reason, apply=a.apply))
+            except TimeoutError as e:            # a busy item: report it, never stop the batch
+                out.append(dict(item=iid, skipped=str(e)))
+        print(json.dumps(out, ensure_ascii=False))
     elif a.cmd == "variant":
         from .stages_b import variant_cmd
         ids = _ids(a.item) or [i.item_id for i in P.store.items()
