@@ -3,7 +3,7 @@
 from .prompts import ASSUMPTION_RULES, GRADING_RULES
 
 LEGACY_CODE_PROMPT_VERSION = "cg-v6-2026-11-25"
-CODE_PROMPT_VERSION = "cg-v8-2026-11-29"
+CODE_PROMPT_VERSION = "cg-v9-2026-12-02"
 
 S4C_RUNNABILITY = """# Runnability check of a paper's published code ({item})
 
@@ -157,7 +157,13 @@ List the file extensions present in the generated public data in spec.data_forma
   venv/conda environment with the same pins. The pipeline builds the real image later. Record your exact commands
   in report.md, identify all installed packages relevant to the method and explain why none solves it end to end.
 - Add image to spec.json with base (exact reference in the final FROM), packages (Python import names to smoke-test
-  offline, e.g. sklearn rather than scikit-learn) and notes (other tools and why you chose this environment).""")
+  offline, e.g. sklearn rather than scikit-learn) and notes (other tools and why you chose this environment).""") + """
+## Check the spec before you finish (required)
+The pipeline runs `/work/contract/check_spec.py` (the same validation code) on your `_spec/spec.json` and drops the
+whole job on any error it reports.  Run `python3 /work/contract/check_spec.py /app/out/_spec/spec.json` after your
+last edit of spec.json (and after any Dockerfile change), fix every reported error, and finish only when it prints
+`OK`.  Write image.packages as bare import names (`numpy`, not `numpy==2.1.3`); versions belong in the Dockerfile.
+"""
 
 # appended to S5G_AUTHOR when difficulty.profile_path is set (difficulty.py)
 S5G_DIFFICULTY = """
