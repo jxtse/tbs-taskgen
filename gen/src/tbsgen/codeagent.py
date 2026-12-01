@@ -913,6 +913,11 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         (work / "contract" / "METRICS_API.txt").write_text(METRICS_API)
         from .runner import metrics_template
         (work / "contract" / "_metrics_template.py").write_text(metrics_template(images))
+        # the same spec check S5G applies to the result, runnable by the agent before it finishes
+        from .prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION
+        from .spec import spec_checker_script
+        (work / "contract" / "check_spec.py").write_text(spec_checker_script(
+            cfg["spec"]["allowed_forms"], CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION, images))
     return dict(work=str(work))
 
 

@@ -15,7 +15,7 @@ from .budget import BudgetStop
 from .config import resolve_role
 from .models import ModelError, extract_json, parse_files  # noqa: F401
 from .prompts import METRICS_API, PROMPT_VERSION, S5_SPEC, S6A_GEN, S6A_REWRITE, S6M_MID, SYSTEM
-from .spec import crashed_runs, image_prompt, s6b_decision, set_thresholds, validate_spec
+from .spec import crashed_runs, image_prompt, prepare_authored_spec, s6b_decision, set_thresholds, validate_spec
 from .state import read_json, write_json
 
 
@@ -1202,13 +1202,9 @@ def _s5g(P, it):
     authored = images and (env / "Dockerfile").exists()
     if taskimage.is_task(it.state) and not authored:
         return _image_failure(P, it, taskimage.lint_failure(["existing task image requires an authored Dockerfile"]))
-    if isinstance(spec, dict):
-        spec.pop("image_kind", None)
-        if images:
-            if isinstance(spec.get("image"), dict):
-                spec["image"].pop("base_resolved_from", None)
-            spec["image_kind"] = "task" if authored else "legacy"
-        spec["prompt_version"] = version
+    fixed = prepare_authored_spec(spec, version, images, authored)
+    if fixed:
+        P.store.event("s5g_spec_normalized", item=it.item_id, image_packages=fixed[:10])
     errs = validate_spec(spec, P.cfg)
     write_json(it.p("_spec", "spec_errors.json"), errs)
     if errs:
