@@ -130,6 +130,8 @@ DEFAULTS: dict[str, Any] = {
             "est_usd_per_call": 0.001,      # ledger reservation per call (actual ~1.3k input tokens ~ $0.00006)
             "max_chars": 4000,              # full-text opening sent when the record has no abstract (S4 re-screen)
             "thresholds": {},               # overrides of screen_jev.THRESHOLDS
+            # paper types dropped on type alone (P(type) >= thresholds.type_drop), e.g. ["applied_study"]
+            "drop_types": [],
         },
     },
     "fulltext": {

@@ -275,14 +275,18 @@ def probabilities(answers: dict) -> dict:
     return out
 
 
-def combine(p: dict, th: dict | None = None) -> dict:
+def combine(p: dict, th: dict | None = None, drop_types: tuple | list = ()) -> dict:
     """Probabilities -> decision.  Returns dict(decision in {keep, drop, uncertain}, reason, form_hint, flags).
 
     Order: clear drops first (review / clinical type, no computational method, heavy compute, no data), then a
     clear keep (method, compute and some data source all read yes); a paper that is neither is dropped when the
     joint probability P(method) * P(single machine) * P(some data) is below `joint_no` (several questions lean
     no at once), otherwise it is uncertain with the open questions listed.  "Not enough information" never drops
-    on its own: it only explains an uncertain verdict."""
+    on its own: it only explains an uncertain verdict.
+
+    drop_types (screen.jev.drop_types): further paper types dropped on type alone (type probability >= type_drop
+    and fits >= yes), whatever the method signal, e.g. ("applied_study",): applied studies carry a method but
+    their tasks were mostly calibrated easy."""
     th = dict(THRESHOLDS, **(th or {}))
     m, sm = p.get("computational_method"), p.get("single_machine")
     dp, ds = p.get("data_public"), p.get("data_simulatable")
@@ -291,6 +295,8 @@ def combine(p: dict, th: dict | None = None) -> dict:
     if None in (m, sm, dp, ds):
         return dict(decision="uncertain", reason="jev_missing_answer", form_hint=form_hint, open=[])
     if ptype in DROP_TYPES and ptype_p >= th["type_drop"] and fits >= th["yes"] and m < th["type_drop_method_max"]:
+        return dict(decision="drop", reason=f"jev_type_{ptype}", form_hint=form_hint, open=[])
+    if ptype in drop_types and ptype_p >= th["type_drop"] and fits >= th["yes"]:
         return dict(decision="drop", reason=f"jev_type_{ptype}", form_hint=form_hint, open=[])
     if (p.get("is_review") or 0) >= th["review_drop"] and m < th["type_drop_method_max"]:
         return dict(decision="drop", reason="jev_type_review", form_hint=form_hint, open=[])
@@ -442,7 +448,7 @@ class JevClient:
 def record_from_answer(r: dict, cfg: dict, deferred_input: bool) -> dict:
     j = cfg["screen"]["jev"]
     p = probabilities(r["answers"])
-    dec = combine(p, j.get("thresholds"))
+    dec = combine(p, j.get("thresholds"), tuple(j.get("drop_types") or ()))
     uncertain = dec["decision"] == "uncertain"
     if dec["decision"] == "keep":
         keep = True
