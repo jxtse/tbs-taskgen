@@ -425,12 +425,18 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
 
 
 def stage_model(cfg: dict, kind: str | None = None) -> str:
-    """Model of an S4c / S5G agent job: code.runnability_model for S4c when set, else code.agent_model, else the
-    teacher model."""
+    """Model of an S4c / S5G agent job: code.runnability_model for S4c / code.authoring_model for S5G when set,
+    else code.agent_model, else the teacher model."""
     c = _c(cfg)
-    if kind == "S4c" and c.get("runnability_model"):
-        return str(c["runnability_model"])
+    if (own := _own_route(c, kind)):
+        return str(c[own + "_model"])
     return c.get("agent_model") or cfg["calib"]["teacher_model"]
+
+
+def _own_route(cc: dict, kind: str | None) -> str | None:
+    """"runnability" (S4c) / "authoring" (S5G) when that stage has its own model route configured, else None."""
+    pre = {"S4c": "runnability", "S5G": "authoring"}.get(kind or "")
+    return pre if pre and cc.get(pre + "_model") else None
 
 
 def agent_job_config(cfg: dict, task: Path, job_name: str, jobs_dir: Path, max_usd: float | None,
@@ -439,18 +445,18 @@ def agent_job_config(cfg: dict, task: Path, job_name: str, jobs_dir: Path, max_u
     endpoint (code.runnability_env: agent env overrides such as ANTHROPIC_BASE_URL, which take precedence over the
     launcher's process env) with its own effort (code.runnability_effort); code.runnability_cli_budget = false
     leaves out Claude Code's --max-budget-usd (its built-in price table does not know non-Anthropic models; the
-    ledger still settles the job and the paper caps still apply)."""
+    ledger still settles the job and the paper caps still apply).  S5G has the same four keys under authoring_*."""
     c = cfg["calib"]
     cc = _c(cfg)
     from .calib import AGENT_ENV, _ref, role
-    own = kind == "S4c" and bool(cc.get("runnability_model"))
-    effort = (cc.get("runnability_effort") if own else None) or cc.get("agent_effort", "high")
+    own = _own_route(cc, kind)
+    effort = (cc.get(own + "_effort") if own else None) or cc.get("agent_effort", "high")
     kw = {"version": c["cc_version"], "reasoning_effort": effort}
-    if max_usd and not (own and cc.get("runnability_cli_budget", True) is False):
+    if max_usd and not (own and cc.get(own + "_cli_budget", True) is False):
         kw["max_budget_usd"] = f"{float(max_usd):.2f}"
     env = dict(AGENT_ENV)
     if own:
-        env.update({str(k): str(v) for k, v in (cc.get("runnability_env") or {}).items()})
+        env.update({str(k): str(v) for k, v in (cc.get(own + "_env") or {}).items()})
     agent = {**_ref(cc.get("agent") or role(c, "teacher", "agent"), "name", c["harness"]),
              "model_name": stage_model(cfg, kind), "kwargs": kw, "env": env}
     hosts = [str(h) for h in (_c(cfg).get("agent_allowed_hosts") or role(c, "teacher", "agent_allowed_hosts") or [])]

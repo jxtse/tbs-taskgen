@@ -104,14 +104,14 @@ def _agent_endpoint(cfg: dict, kind: str) -> dict:
     """Endpoint + headers of an S4c / S5G agent job, resolved the way `codeagent.agent_job_config` resolves them:
     code.runnability_env overrides the launcher's own env for S4c when it has its own model."""
     cc = cfg.get("code") or {}
-    own = kind == "S4c" and bool(cc.get("runnability_model"))
-    over = {str(k): str(v) for k, v in (cc.get("runnability_env") or {}).items()} if own else {}
-    base, source = over.get("ANTHROPIC_BASE_URL"), "code.runnability_env"
+    own = codeagent._own_route(cc, kind)
+    over = {str(k): str(v) for k, v in (cc.get(own + "_env") or {}).items()} if own else {}
+    base, source = over.get("ANTHROPIC_BASE_URL"), f"code.{own}_env"
     if not base:
         base = _base_url(cfg["models"]["teacher"].get("url") or "")
         source = "models.teacher.url"
     token = over.get("ANTHROPIC_AUTH_TOKEN") or over.get("ANTHROPIC_API_KEY")
-    token_src = "code.runnability_env" if token else "models.teacher.key_env"
+    token_src = f"code.{own}_env" if token else "models.teacher.key_env"
     if not token:
         key_env = cfg["models"]["teacher"].get("key_env")
         token = os.environ.get(key_env) if key_env else None
