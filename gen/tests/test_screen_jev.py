@@ -104,6 +104,20 @@ def test_combine_keep_drop_uncertain():
     assert screen_jev.combine(P(answers(black_box_queries=0.9)))["form_hint"] == "INTERACT"
 
 
+def test_combine_drop_types_applied_study():
+    """screen.jev.drop_types drops a confidently typed applied study even with a strong method signal; off by
+    default, and a low-confidence type answer does not drop."""
+    P = screen_jev.probabilities
+    a = P(answers(paper_type=("applied_study", 0.9), computational_method=0.9))
+    assert screen_jev.combine(a)["decision"] == "keep"
+    d = screen_jev.combine(a, drop_types=("applied_study",))
+    assert d["decision"] == "drop" and d["reason"] == "jev_type_applied_study"
+    weak = P(answers(paper_type=("applied_study", 0.6), computational_method=0.9))
+    assert screen_jev.combine(weak, drop_types=("applied_study",))["decision"] == "keep"
+    misfit = P(answers(paper_type=("applied_study", 0.9), paper_type_fits=0.2, computational_method=0.9))
+    assert screen_jev.combine(misfit, drop_types=("applied_study",))["decision"] == "keep"
+
+
 def test_thresholds_override_from_config():
     p = screen_jev.probabilities(answers(computational_method=0.6))
     assert screen_jev.combine(p)["decision"] == "uncertain"
