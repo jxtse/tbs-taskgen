@@ -551,6 +551,45 @@ def transient_agent_error(exc) -> bool:
     return isinstance(exc, str) and (exc.endswith("ApiError") or exc in TRANSIENT_AGENT_ERRORS)
 
 
+def stopped_early(trial) -> str | None:
+    """The agent's session ended normally (no exception) on a turn that did nothing: the last assistant message hit
+    max_tokens, or held only thinking (no tool call, no text).  tbs-prod 12-01..12-02: the upstream started returning
+    `end_turn` with 0 output tokens after a thinking block (4.9 per 1k requests on 12-02 vs <= 1.2 before), and one
+    turn spent its whole 64k output on thinking; Claude Code treats both as the end of the task, so a job stopped
+    after 8-55 turns without writing anything.  Returns "max_tokens" / "empty_turn" (worth a new job) or None."""
+    if trial is None:
+        return None
+    p = Path(trial) / "agent" / "claude-code.txt"
+    if not p.is_file() or not _inside(Path(trial), p):
+        return None
+    last = result = None
+    try:
+        with p.open(errors="replace") as fh:
+            for line in fh:
+                if '"type":"assistant"' not in line and '"type":"result"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "assistant":
+                    last = d
+                elif d.get("type") == "result":
+                    result = d
+    except OSError:
+        return None
+    if not result or result.get("is_error") or not last:
+        return None
+    msg = last.get("message") or {}
+    content = [c for c in msg.get("content") or [] if isinstance(c, dict)]
+    if "max_tokens" in (msg.get("stop_reason"), result.get("stop_reason")):
+        return "max_tokens"
+    if not any(c.get("type") == "tool_use" or (c.get("type") == "text" and str(c.get("text") or "").strip())
+               for c in content):
+        return "empty_turn"
+    return None
+
+
 def _agent_trial_complete(trial, result, kind, required, image_outputs=False, final=False):
     """A trial counts when its stage deliverables are all present. After the final sync (launcher exit status or the
     operator's --synced) a trial also counts when it cannot deliver more files: its agent recorded an exception, or
@@ -836,6 +875,12 @@ def collect_agent(cfg, recp, rec, ledger):
         usd, kind, usage = 0.0, "not_started", None
     if transient_agent_error(exc):
         rec["outcome"] = "agent_error"
+    elif not exc and reward != 1 and rec.get("ledger_stage") in ("S4c", "S5G"):
+        # a session that ended on an empty / truncated turn without the deliverables: an agent error too (retried
+        # within the stage's infra budget), not a paper that cannot be authored
+        stop = stopped_early(trial)
+        if stop:
+            rec.update(outcome="agent_error", stopped_early=stop)
     rec.update(state="finished", finished_ts=time.time(), trial=str(trial) if trial else None, cost_usd=usd,
                cost_kind=kind, usage=usage, exception=exc,
                failure_class=verdict.kind, error_signature=verdict.signature,
