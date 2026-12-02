@@ -349,6 +349,11 @@ DEFAULTS: dict[str, Any] = {
         "runnability_env": {},              # S4c agent env overrides when runnability_model is set (ANTHROPIC_BASE_URL)
         "runnability_effort": None,         # S4c reasoning effort when runnability_model is set (None = agent_effort)
         "runnability_cli_budget": True,     # False: no --max-budget-usd for the S4c model (unknown to Claude Code)
+        # S5G on its own model route, same meaning as the runnability_* keys (None = agent_model)
+        "authoring_model": None,
+        "authoring_env": {},
+        "authoring_effort": None,
+        "authoring_cli_budget": True,
         "agent_effort": "high",
         "agent_allowed_hosts": None,        # model endpoint host(s) (default calib.teacher_agent_allowed_hosts)
         "install_hosts": ["pypi.org", "files.pythonhosted.org", "github.com", "codeload.github.com",

@@ -101,3 +101,21 @@ def test_s5g_pool_excludes_s4c_jobs_when_s4c_has_its_own_cap(tmp_path, monkeypat
     st.save()
     P.run(max_steps=1, only=[it.item_id], until="S5G")
     assert read_json(it.p("S5G", "run.json"))["state"] in ("launched", "finished")
+
+
+def test_s5g_runs_on_its_own_authoring_model_and_endpoint(tmp_path, monkeypatch):
+    """code.authoring_* puts S5G on its own route (e.g. the DeepSeek pilot); S4c keeps its own settings."""
+    P, it, fl = _agent_item(tmp_path, monkeypatch, _files(design=None), stage="S5G")
+    monkeypatch.setattr("tbsgen.stages_a.validate_spec", lambda s, c: [])
+    P.cfg["code"].update(authoring_model="deepseek-flash", authoring_effort="max", authoring_cli_budget=False,
+                         authoring_env={"ANTHROPIC_BASE_URL": "http://10.0.0.1:13002"})
+    P.run(max_steps=1, only=[it.item_id], until="S5G")
+    agent = _conf(it, "S5G")["agents"][0]
+    assert agent["model_name"] == "deepseek-flash"
+    assert agent["env"]["ANTHROPIC_BASE_URL"] == "http://10.0.0.1:13002"
+    assert agent["kwargs"]["reasoning_effort"] == "max" and "max_budget_usd" not in agent["kwargs"]
+    assert read_json(it.p("S5G", "run.json"))["model"] == "deepseek-flash"
+    with P.ledger._db() as db:
+        assert db.execute("SELECT model FROM calls WHERE item=? AND stage='S5G'", (it.item_id,)).fetchone()[0] == \
+            "deepseek-flash"
+    assert codeagent.stage_model(P.cfg, "S4c") == P.cfg["calib"]["teacher_model"]
