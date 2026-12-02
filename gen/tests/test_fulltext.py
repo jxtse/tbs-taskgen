@@ -70,7 +70,7 @@ class FakeNet:
 def mkcfg(tmp_path, **ft):
     base = {"cache_dirs": [], "write_cache_dir": str(tmp_path / "wc"), "ledger_path": str(tmp_path / "dl.sqlite"),
             "queue_path": str(tmp_path / "q.jsonl"), "allow_network": True,
-            "oa": {"enabled": True, "europepmc": False},
+            "oa": {"enabled": True, "europepmc": False, "ncbi_pmc": False},
             "elsevier": {"enabled": True}, "wiley": {"enabled": True},
             "browser": {"space": "t-" + str(abs(hash(str(tmp_path))))},
             "limits": {ch: {"gap_s": 0.0, "jitter_s": 0.0} for ch in ("oa", "elsevier", "wiley", "inst", "browser")}}
@@ -1090,3 +1090,51 @@ def test_block_after_resolver_redirect_cools_final_site_once(tmp_path):
     assert led.cooling("pub.example.org") and led.cooling("doi.org") is None
     n = led.db.execute("select count(*) from blocks where channel='inst'").fetchone()[0]
     assert n == 1
+
+
+# ------------------------------------------------------------------ NCBI PMC fallback + per-host hourly caps
+def test_ncbi_pmc_after_europepmc_timeout(tmp_path):
+    """Europe PMC search fails (timeout / 5xx): the PMC ID converter + efetch JATS still deliver the text."""
+    routes = {"rest/search": Resp(0, {}, b"", "https://www.ebi.ac.uk/x", "timed out"),
+              "pmc/utils/idconv": json.dumps({"records": [{"doi": "10.9999/x.1", "pmcid": "PMC777"}]}).encode(),
+              "efetch.fcgi": JATS}
+    f, net, led, _ = mkfetcher(tmp_path, routes, SECRETS, oa={"europepmc": True, "ncbi_pmc": True})
+    out = f.fetch(dict(doi="10.9999/x.1", title=TITLE))
+    assert out.rec["source"] == "oa" and out.rec["provenance"]["kind"] == "jats"
+    assert any("efetch.fcgi" in u and "id=777" in u and "db=pmc" in u for u in net.hosts())
+    u = led.usage()
+    assert u["oa"]["ok"] == 1 and u["_meta_calls"] == 2           # EPMC search + idconv, neither a download
+
+
+def test_ncbi_pmc_no_pmcid_no_download(tmp_path):
+    routes = {"pmc/utils/idconv": json.dumps({"records": [{"doi": "10.9999/x.1", "errmsg": "invalid article id"}]}
+                                             ).encode()}
+    f, net, _, _ = mkfetcher(tmp_path, routes, SECRETS, oa={"europepmc": False, "ncbi_pmc": True})
+    out = f.fetch(dict(doi="10.9999/x.1", title=TITLE))
+    assert out.text is None and not any("efetch.fcgi" in u for u in net.hosts())
+
+
+def test_ncbi_pmc_off(tmp_path):
+    f, net, _, _ = mkfetcher(tmp_path, {}, SECRETS, oa={"europepmc": False, "ncbi_pmc": False})
+    f.fetch(dict(doi="10.9999/x.1", title=TITLE))
+    assert not any("ncbi.nlm.nih.gov" in u for u in net.hosts())
+
+
+def test_host_hourly_cap_override(tmp_path):
+    """host_hourly_caps raises one host's hourly cap; other hosts keep the channel's host_hourly_attempts."""
+    clock = FakeClock()
+    led = DownloadLedger(tmp_path / "l.sqlite", {"oa": {"gap_s": 0.0, "jitter_s": 0.0, "host_hourly_attempts": 2,
+                                                       "host_daily_attempts": 100}},
+                         host_hourly_caps={"arxiv.org": 5}, clock=clock, sleep=clock.sleep)
+    def n_ok(host):
+        n = 0
+        for i in range(10):
+            try:
+                led.acquire("oa", host, f"10.1/{host}.{i}")
+            except LimitReached as e:
+                assert "hourly attempt cap" in str(e)
+                return n
+            n += 1
+        return n
+    assert n_ok("arxiv.org") == 5
+    assert n_ok("other.example.org") == 2

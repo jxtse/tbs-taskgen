@@ -468,7 +468,8 @@ class Fetcher:
         if self.ledger is None:
             self.ledger = DownloadLedger(ledger_path(self.cfg), ft.get("limits"), ft.get("global_limits"),
                                          ft.get("host_caps"), init_deadline=init_deadline,
-                                         meta_limits=ft.get("meta_limits"))
+                                         meta_limits=ft.get("meta_limits"),
+                                         host_hourly_caps=ft.get("host_hourly_caps"))
         self._egress: dict | None = None
         self._egress_browser: dict | None = None
         self._egress_lock = threading.Lock()
@@ -856,7 +857,29 @@ class Fetcher:
             except LimitReached as e:
                 self._host_scoped(e, rec, "oa")
         if epmc_last:
-            return self._oa_europepmc(c, key, doi, title, rec, oa)
+            return self._oa_europepmc(c, key, doi, title, rec, oa) or self._oa_ncbi_pmc(c, key, doi, title, rec, oa)
+        return None
+
+    def _oa_ncbi_pmc(self, c: dict, key: str, doi: str, title: str, rec: dict, oa: dict) -> str | None:
+        """NCBI PMC (oa.ncbi_pmc): DOI -> PMCID through the PMC ID converter, then the article's JATS XML through
+        E-utilities efetch.  Covers papers whose PMC web page is not machine-readable (bioRxiv / eLife / BMC
+        copies) when Europe PMC's search or render endpoint times out."""
+        if not (oa.get("ncbi_pmc", True) and (doi or c.get("pmcid"))):
+            return None
+        pmcid = c.get("pmcid")
+        tool = dict(tool="tbsgen", **({"email": self.ft["mailto"]} if self.ft.get("mailto") else {}))
+        try:
+            if not pmcid:
+                d = self._meta("https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/?" + urllib.parse.urlencode(
+                    dict(ids=doi, format="json", **tool)), rec)
+                recs = (d or {}).get("records") or []
+                pmcid = recs[0].get("pmcid") if recs and not recs[0].get("errmsg") else None
+            if pmcid and str(pmcid).upper().startswith("PMC"):
+                url = ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?"
+                       + urllib.parse.urlencode(dict(db="pmc", id=str(pmcid)[3:], **tool)))
+                return self._download("oa", key, doi, title, url, {"Accept": "application/xml"}, "jats", rec)
+        except LimitReached as e:
+            self._host_scoped(e, rec, "oa")
         return None
 
     def _oa_europepmc(self, c: dict, key: str, doi: str, title: str, rec: dict, oa: dict) -> str | None:

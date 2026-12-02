@@ -166,7 +166,9 @@ DEFAULTS: dict[str, Any] = {
                # (0 disables).  last_hosts: hosts sorted to the end of the OA candidate list.
                "europepmc_last": True,
                "last_hosts": ["www.ebi.ac.uk", "europepmc.org"],
-               "server_error_streak": 5, "server_error_cooldown_s": 1800},
+               "server_error_streak": 5, "server_error_cooldown_s": 1800,
+               # NCBI PMC (PMC ID converter + E-utilities efetch JATS) after Europe PMC, when europepmc_last
+               "ncbi_pmc": True},
         "elsevier": {"enabled": False, "prefixes": ["10.1016/", "10.1006/", "10.1053/", "10.1067/"],
                      "key_env": "ELSEVIER_API_KEY", "insttoken_env": "ELSEVIER_INSTTOKEN"},
         "wiley": {"enabled": False, "prefixes": ["10.1002/", "10.1111/", "10.1029/", "10.1113/"],
@@ -291,6 +293,7 @@ DEFAULTS: dict[str, Any] = {
         "limits": {},
         "global_limits": {},
         "host_caps": {},
+        "host_hourly_caps": {},             # per download host: hourly attempt cap overriding the channel default
         "meta_limits": {},                  # per metadata host: daily_calls / hourly_calls / gap_s / jitter_s
     },
     # Order in which active items are stepped (pipeline.Pipeline.order).  Matters for the expensive model stages:
