@@ -162,7 +162,7 @@ def sqlite_wait(db, operation, deadline, resource):
 class DownloadLedger:
     def __init__(self, path: str | Path, limits: dict | None = None, global_limits: dict | None = None,
                  host_caps: dict | None = None, clock=time.time, sleep=time.sleep, *, init_deadline=None,
-                 meta_limits: dict | None = None):
+                 meta_limits: dict | None = None, host_hourly_caps: dict | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.limits = {k: dict(v) for k, v in DEFAULT_LIMITS.items()}
@@ -170,6 +170,9 @@ class DownloadLedger:
             self.limits[ch] = {**self.limits.get(ch, DEFAULT_LIMITS["oa"]), **v}
         self.g = {**DEFAULT_GLOBAL, **(global_limits or {})}
         self.host_caps = {**DEFAULT_HOST_CAPS, **(host_caps or {})}
+        # per-host overrides of a channel's host_hourly_attempts (e.g. {"arxiv.org": 120}) for hosts that serve
+        # bulk text-mining traffic; unlisted hosts keep the channel default
+        self.host_hourly_caps = dict(host_hourly_caps or {})
         # per-host overrides of META_LIMITS, e.g. {"api.unpaywall.org": {"daily_calls": 20000}} (Unpaywall asks
         # for at most 100,000 calls/day); unlisted hosts keep META_LIMITS
         self.meta = dict(META_LIMITS)
@@ -338,8 +341,9 @@ class DownloadLedger:
         host_day = self.host_caps.get(host, lim.get("host_daily_attempts") or self.g["per_host_daily_attempts"])
         if self._n(f"day=? and {self._in(keys)} and {_SENT}", (day, *keys)) >= host_day:
             raise LimitReached(f"{host} daily attempt cap {host_day} reached", "cap", "host", until=mid)
-        if self._n(f"ts>? and {self._in(keys)} and {_SENT}", (now - 3600, *keys)) >= lim["host_hourly_attempts"]:
-            raise LimitReached(f"{host} hourly attempt cap {lim['host_hourly_attempts']} reached", "cap", "host",
+        host_hour = self.host_hourly_caps.get(host, lim["host_hourly_attempts"])
+        if self._n(f"ts>? and {self._in(keys)} and {_SENT}", (now - 3600, *keys)) >= host_hour:
+            raise LimitReached(f"{host} hourly attempt cap {host_hour} reached", "cap", "host",
                                until=self._hour_reset(self._in(keys), keys))
 
     def acquire_meta(self, host: str) -> None:
@@ -476,7 +480,8 @@ class DownloadLedger:
             if self._n(f"day=? and host=? and {_SENT}", (day, host)) >= cap:
                 raise LimitReached(f"{host}: daily attempt cap reached (redirect target)", "cap", "host",
                                    until=next_midnight(slot))
-            if self._n(f"ts>? and host=? and {_SENT}", (now - 3600, host)) >= lim["host_hourly_attempts"]:
+            if self._n(f"ts>? and host=? and {_SENT}", (now - 3600, host)) >= \
+                    self.host_hourly_caps.get(host, lim["host_hourly_attempts"]):
                 raise LimitReached(f"{host}: hourly attempt cap reached (redirect target)", "cap", "host",
                                    until=self._hour_reset(f"host=? and {_SENT}", (host,)))
             self.db.execute("insert or replace into hosts values(?,?)",
