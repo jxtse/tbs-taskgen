@@ -352,7 +352,8 @@ def test(cfg: dict, task: Path, gen: Path, outd: Path, work: Path, tag: str) -> 
     logs.mkdir(parents=True)
     logs.chmod(0o777)
     settle = float(cfg["gen"].get("verifier_settle_sec", 1.0))
-    probe_env = "TBSGEN_PROBE_REPORT=1 " if tag.startswith(("exploit__one_confident__", "exploit__hidden_garbage__")) else ""
+    probe_env = "TBSGEN_PROBE_REPORT=1 " if tag.startswith(("exploit__one_confident__", "exploit__hidden_garbage__",
+                                                            "robust")) else ""
     r = taskimage.run(cfg, task.parent, [(outd, "/src/output", "ro"), (tests, "/src/tests", "ro"), (logs, "/logs/verifier", "rw"),
                           (gen / "environment" / "data", "/src/data", "ro")],
                     verifier_pre(task.parent) + f"cd /tests && {probe_env}bash /tests/test.sh; rc=$?; sleep {settle:g}; exit $rc",
@@ -580,3 +581,139 @@ def output_probe(cfg, task, gen, ref_out, work, arm, prog):
         per[scope] = trial
     return dict(ok=not accepted, na=all(v["status"] == "na" for v in per.values()), accepted_scopes=accepted,
                 scopes=per, control=control, inconclusive=any(v["status"] == "inconclusive" for v in per.values()))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2026-12-03 grader audit: robustness probes (robust_probes.py).  Unlike the coverage / hidden_garbage arms these
+# are BLOCKING (gate "grader_robust"); see robust_probes.py for the probe list.
+
+
+def _robust_verdict(t, prog, hidden_names, public_changed):
+    """(status, why) of one probe verifier run.
+    accepted     reward 1 although the probe changed a scored value (public output, or a hidden run's report)
+    rejected     reward 0 with a failed non-resource check that the probe can be blamed for: a public check when the
+                 public output changed, or any check once every hidden set ran the wrapper successfully
+    na           nothing changed anywhere (an already-constant deliverable): no verdict
+    inconclusive anything else (no reward, crashed wrapper, missing hidden runs, only resource checks failed)"""
+    from .spec import is_resource_metric
+    if t.get("rc") != 0 or t.get("reward") not in ("0", "1"):
+        return "inconclusive", "verifier gave no reward"
+    hidden_ok, hidden_changed, why = True, False, ""
+    if prog:
+        seen, bad = {}, []
+        for m in t.get("metrics", []):
+            if m.get("name") != "_solution_cli_run":
+                continue
+            tail = (m.get("stderr_tail") or "").strip().splitlines()
+            if m.get("rc") != 0 or not tail or not tail[-1].startswith("TBSGEN_PROBE "):
+                bad.append(m.get("rc"))
+                continue
+            try:
+                name, changed = json.loads(tail[-1].removeprefix("TBSGEN_PROBE "))["robust"]
+                seen[name] = bool(changed)
+            except (ValueError, TypeError, KeyError):
+                bad.append("record")
+        missing = set(hidden_names) - set(seen)
+        hidden_changed = any(seen.values())
+        hidden_ok = not bad and not missing
+        if bad:
+            why = f"wrapper CLI failed: {bad[:3]}"
+        elif missing:
+            why = f"hidden sets not run: {sorted(missing)[:3]}"
+    if not public_changed and not hidden_changed and (hidden_ok or not prog):
+        return "na", ""
+    if t["reward"] == "1":
+        return ("accepted", "") if (public_changed or hidden_changed) else ("inconclusive", why)
+    quality = [m for m in t.get("metrics", [])
+               if m.get("passed") is False and not m.get("aux") and not is_resource_metric(m)]
+    names = set(t.get("failed", []))
+    quality = [m for m in quality if not names or m["name"] in names] or \
+        [{"name": n} for n in names if not is_resource_metric({"name": n})
+         and not any(m.get("name") == n for m in t.get("metrics", []))]
+    public_q = [m for m in quality if not (m["name"].startswith("hidden") or "_hidden" in m["name"]
+                                           or m["name"] in hidden_names or m.get("hidden_sets"))]
+    if public_changed and public_q:
+        return "rejected", ""
+    if quality and hidden_ok:
+        return "rejected", ""
+    return "inconclusive", why or "only resource checks failed"
+
+
+def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, prog: bool) -> dict:
+    """Run robust_probes.plan() through the packaged verifier.  ok = every BLOCKING probe that changed something was
+    validly rejected (an inconclusive blocking probe also fails the gate: unproven is not robust).  Advisory
+    acceptances are returned for the S9R reviewer; advisory probes have their own cap and never crowd out blocking
+    ones.  For PROG tasks the transform is applied in the public output AND inside every hidden run."""
+    from .codeagent import safe_copytree
+    from .statement import declared_outputs
+    script = Path(__file__).with_name("robust_probes.py")
+    mod = _load_robust()
+    statement = task / "instruction.md"
+    declared = declared_outputs(task_spec(task) or {}, statement.read_text() if statement.is_file() else "")
+    probes, coverage = mod.plan(ref_out, declared)
+    blocking = [p for p in probes if p[1].get("blocking")]
+    advisory = [p for p in probes if not p[1].get("blocking")][:int(cfg["gates"].get("robust_max_advisory", 12))]
+    hidden_names = hidden_set_names(gen) if prog else []
+    clash = [n for n in (mod.REF_NAME, mod.MOD_NAME) if (ref_out / n).exists()]
+    per, accepted, adv_acc, unproven = {}, [], [], []
+    for index, (pid, spec) in enumerate(blocking + advisory):
+        tag = f"robust{index}"
+        if clash:
+            per[pid] = dict(status="inconclusive", error=f"reference output already has {clash}")
+            (unproven if spec.get("blocking") else []).append(pid)
+            continue
+        out = work / f"out-{tag}"
+        if out.exists():
+            shutil.rmtree(out)
+        out.mkdir(parents=True)
+        refused = safe_copytree(ref_out, out)
+        if refused:
+            per[pid] = dict(status="inconclusive", error=f"invalid reference outputs: {refused[:3]}")
+            (unproven if spec.get("blocking") else []).append(pid)
+            continue
+        cli = out / "solution_cli.py"
+        keep = cli.read_bytes() if cli.is_file() else None
+        if keep is not None:
+            cli.unlink()
+        cmd = "cd / && python /robust_probes.py apply /app/output " + shlex.quote(json.dumps(spec))
+        prep = taskimage.run(cfg, task.parent, [(out, "/app/output", "rw"), (script, "/robust_probes.py", "ro")],
+                             cmd, cfg["gen"]["baseline_timeout"], f"tbsgen-robust-{tag}")
+        public_changed = (prep.get("out") or "").strip().splitlines()[-1:] == ["true"]
+        if prep["rc"] != 0:
+            per[pid] = dict(status="inconclusive", error="transform failed: " + (prep.get("err") or "")[-300:])
+            (unproven if spec.get("blocking") else []).append(pid)
+            continue
+        if keep is not None:
+            if prog:
+                (out / mod.REF_NAME).write_bytes(keep)
+                (out / mod.MOD_NAME).write_text(script.read_text())
+                cli.write_text("import sys, os\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                               f"from {mod.MOD_NAME[:-3]} import hidden_main\n"
+                               f"hidden_main({json.dumps(json.dumps(spec))})\n")
+            else:
+                cli.write_bytes(keep)
+        if not public_changed and not prog:
+            per[pid] = dict(status="na")        # nothing to score: the public output is all there is
+            continue
+        t = test(cfg, task, gen, out, work, tag)
+        status, why = _robust_verdict(t, prog, hidden_names, public_changed or spec["kind"] == "drop_one")
+        rec = dict(status=status, rc=t["rc"], reward=t.get("reward"), failed=t.get("failed", [])[:8],
+                   public_changed=public_changed)
+        if why:
+            rec["error"] = why
+        if status == "accepted":
+            (accepted if spec.get("blocking") else adv_acc).append(pid)
+        elif status == "inconclusive" and spec.get("blocking"):
+            unproven.append(pid)
+        per[pid] = rec
+    return dict(ok=not accepted and not unproven, accepted=accepted, unproven=unproven, advisory_accepted=adv_acc,
+                declared=sorted(declared), coverage=coverage, n_blocking=len(blocking),
+                n_advisory=len(advisory), scopes=per)
+
+
+def _load_robust():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tbsgen_robust_probes", Path(__file__).with_name("robust_probes.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod

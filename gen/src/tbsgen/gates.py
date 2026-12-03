@@ -39,7 +39,7 @@ from .state import read_json
 from .statement import FILE_TOKEN, assumptions_stated, output_relative_path, statement_clean, threshold_format
 
 
-PROBE_POLICY_VERSION = "s7-probes-v1"
+PROBE_POLICY_VERSION = "s7-probes-v2"   # v2 (2026-12-03): + grader_robust, separating_hidden
 
 
 def current_probe_report(report):
@@ -333,6 +333,7 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         det["hidden_parity"], det["hidden_shift"] = {}, {}
     det["oracle_margin"] = {}
     det["seeds"] = {}
+    mid_hidden_fail = None
     for s in seeds:
         gen = work / "detA" if s == seeds[0] else work / f"gen{s}"
         if s != seeds[0]:
@@ -364,6 +365,12 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         n_mid = len({metric_family(n) for n in sd["mid"]["failed"]})   # public/hidden twins = one criterion
         ok["mid"] &= (not sd["mid"]["passed"]) and 1 <= n_mid <= 2 and \
             sd["mid"]["n_checks"] >= ref["n_checks"]
+        # hidden (non-resource) checks the mid baseline fails in THIS round, at the thresholds in force now
+        hid_fail = {m["name"] for m in sd["mid"]["metrics"]
+                    if m.get("passed") is False and not m.get("aux") and not is_resource_metric(m)
+                    and (m["name"].startswith("hidden") or "_hidden" in m["name"] or m["name"] in hidden_names
+                         or m.get("hidden_sets"))}
+        mid_hidden_fail = hid_fail if mid_hidden_fail is None else (mid_hidden_fail & hid_fail)
         ok["exploit"] &= all(not sd[Path(e).stem]["passed"] for e in exploits) and bool(exploits)
         for e in exploits:
             v = exploit_validity(sd[Path(e).stem], ref, sd["nop"], spec.get("form"))
@@ -428,6 +435,22 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         det["seeds"][seed][f"exploit__{arm}"] = result
         g[gate] = result["ok"]
         det[gate] = result
+    # 2026-12-03 grader audit: constant-per-deliverable, dropped-file and constant+duplicate-key probes (blocking)
+    if not cfg["gates"].get("robust_probes", True):
+        rob = dict(ok=True, skipped="disabled by gates.robust_probes", scopes={})
+    elif reference_ok and isolated:
+        rob = runner.robust_probe(cfg, task, gen, ref_out, work, prog)
+    else:
+        rob = dict(ok=False, error=f"seed {seed} reference failed" if not reference_ok else
+                   "not run: truth isolation failed", scopes={})
+    g["grader_robust"], det["grader_robust"] = rob["ok"], rob
+    # a PROG task needs at least one hidden check that the mid baseline fails on every seed of THIS round (measured
+    # at the thresholds in force, so a locked v1 threshold record without `separating` is judged on evidence):
+    # otherwise every hidden check is a loose ref x (1 + margin) bound that a simplified answer can meet
+    if prog:
+        hsep = sorted(mid_hidden_fail or ())
+        g["separating_hidden"] = bool(hsep)
+        det["separating_hidden"] = dict(metrics=hsep)
     g.update(ok)
     # thresholds stated
     ins = (task / "instruction.md").read_text() if (task / "instruction.md").exists() else ""
@@ -516,7 +539,8 @@ OUTPUT_PROBES = {"coverage", "one_confident", "hidden_garbage"}
 
 # gates added after the 2026-11-23 colleague review: blocking even when a run config pins an older gates.blocking
 # list (otherwise a fixable failure lands in nonblocking and S7 drops the item without an S8 round)
-REVIEW_GATES = {"threshold_format", "statement_clean", "hidden_parity", "assumptions_stated"}
+REVIEW_GATES = {"threshold_format", "statement_clean", "hidden_parity", "assumptions_stated",
+                "grader_robust", "separating_hidden"}
 
 
 def _blocking(cfg) -> set[str]:

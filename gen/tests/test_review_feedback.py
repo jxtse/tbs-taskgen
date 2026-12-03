@@ -230,6 +230,7 @@ def wired_gates(tmp_path, monkeypatch):
         arms.append((arm, gen.name))
         return {"ok": True, "na": arm == "one_confident"}
     monkeypatch.setattr(runner, "output_probe", probe)
+    monkeypatch.setattr(runner, "robust_probe", lambda *a, **k: {"ok": True, "accepted": [], "scopes": {}})
     monkeypatch.setattr(gates, "leak_report", lambda *a, **k: {"verdict": "ok"})
     task = tmp_path / "task"
     (task / "baselines").mkdir(parents=True)
@@ -1393,7 +1394,9 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     it.save()
     task.rename(it.p("task"))
     write_json(it.p("_spec/spec.json"), spec)
-    write_json(it.p("thresholds.json"), {"thresholds": {"score": {"threshold": 0.9, "direction": ">="}}})
+    write_json(it.p("thresholds.json"), {"thresholds": {"score": {"threshold": 0.9, "direction": ">="},
+                                                        "mae_hidden": {"threshold": 1, "direction": "<=",
+                                                                       "separating": True}}})
     (tmp_path / "S6A_measure.json").rename(it.p("S6A_measure.json"))
     it.state.update(stage="S7", post_revision=True, thresholds_locked=True, attempts={"S7": attempt - 1})
     P = SimpleNamespace(store=store, cfg=cfg)
@@ -1402,3 +1405,225 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     assert it.state["autofix_done_for"] == hashlib.sha256(it.p("task/instruction.md").read_bytes()).hexdigest()
     stages_b.s7(P, it)
     assert it.state["stage"] == "PKG" and it.state["gates_attempt"] == attempt + 1
+
+
+
+# --- 2026-12-03 grader audit: robustness probes and the separating-hidden rule --------------------------------
+from tbsgen import robust_probes
+
+
+def _table(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_robust_plan_blocks_only_declared_whole_deliverables(tmp_path):
+    _table(tmp_path / "scores.csv", "site_id,effect,se\n" + "".join(f"s{i},{i*0.1},{0.05+i*0.01}\n" for i in range(6)))
+    _table(tmp_path / "diag.csv", "step,loss\n1,0.5\n2,0.4\n3,0.3\n")
+    (tmp_path / "res.json").write_text('{"shift": 0.4, "p": 0.01, "call": "up"}')
+    (tmp_path / "solution_cli.py").write_text("print(1)\n")
+    probes, coverage = robust_probes.plan(tmp_path, {"scores.csv", "res.json", "missing.csv"})
+    plan = dict(probes)
+    assert plan["const_each/scores.csv"]["blocking"] is True
+    assert plan["const_each/scores.csv:effect"]["blocking"] is False      # column-level: advisory
+    assert plan["dup_rows/scores.csv"]["blocking"] is False
+    assert plan["const_dup/scores.csv"]["blocking"] is True
+    assert plan["const_each/diag.csv"]["blocking"] is False                # not a declared deliverable
+    assert plan["const_each/res.json"]["blocking"] is True                 # JSON deliverables are probed
+    assert plan["drop_one/scores.csv"]["blocking"] and plan["drop_one/res.json"]["blocking"]
+    assert "drop_one/diag.csv" not in plan                                 # an undeclared helper is never deleted
+    assert coverage == {"scores.csv": "probed", "res.json": "probed", "missing.csv": "not in the reference output"}
+    assert not any(k.endswith("solution_cli.py") for k in plan)
+
+
+def test_robust_value_columns_keep_counts_and_labels(tmp_path):
+    # distinct integer counts are values (not row ids) once a key column exists; class labels are probed by mode
+    _table(tmp_path / "a.csv", "id,count,label\n" + "".join(f"x{i},{i+3},{'ab'[i % 2]}\n" for i in range(6)))
+    plan = dict(robust_probes.plan(tmp_path, {"a.csv"})[0])
+    assert {"const_each/a.csv:count", "const_each/a.csv:label"} <= set(plan)
+
+
+def test_robust_integer_index_columns_are_keys(tmp_path):
+    # ladders: (instance_id, k) identify a row; making k constant would break the join, not test the grader
+    _table(tmp_path / "l.csv", "instance_id,k,T,acc\nP0,0,0.1,0.6\nP0,1,0.7,0.3\nP1,0,0.2,0.5\nP1,1,0.9,0.2\n")
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "l.csv"})
+    rows = (tmp_path / "l.csv").read_text().splitlines()[1:]
+    assert [r.split(",")[:2] for r in rows] == [["P0", "0"], ["P0", "1"], ["P1", "0"], ["P1", "1"]]
+
+
+def test_robust_apply_changes_only_real_values(tmp_path):
+    _table(tmp_path / "a.csv", "id,v,call\nx,1.0,up\ny,3.0,down\nz,2.0,up\n")
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "a.csv"})
+    assert (tmp_path / "a.csv").read_text().splitlines()[1:] == ["x,2,up", "y,2,up", "z,2.0,up"]  # equal kept
+    _table(tmp_path / "same.csv", "id,v\nx,1.0\ny,1.0\nz,1.0\n")      # already constant: 1.0 -> 1 is no change
+    assert not robust_probes.apply(tmp_path, {"kind": "const", "file": "same.csv"})
+    assert not robust_probes.apply(tmp_path, {"kind": "const_dup", "file": "same.csv"})   # no pure-duplicate block
+    np.save(tmp_path / "m.npy", np.asfortranarray(np.arange(1.0, 13.0).reshape(3, 4)))
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "m.npy"})
+    assert np.all(np.load(tmp_path / "m.npy") == 6.5)                     # Fortran-ordered input is changed too
+    with (tmp_path / "u.NPY").open("wb") as fh:
+        np.save(fh, np.array([1.0, 2.0, 4.0]))
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "u.NPY"})
+    assert np.all(np.load(tmp_path / "u.NPY") == 2.0) and not (tmp_path / "u.NPY.npy").exists()
+    np.save(tmp_path / "n.npy", np.array([np.nan, 2.0, 2.0, 0.0]))
+    assert not robust_probes.apply(tmp_path, {"kind": "const", "file": "n.npy"})   # NaN-equal: unchanged
+    (tmp_path / "r.json").write_text('{"a": 1.0, "b": [3.0, 5.0], "ok": true}')
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "r.json"})
+    assert json.loads((tmp_path / "r.json").read_text()) == {"a": 3.0, "b": [3.0, 3.0], "ok": True}
+    _table(tmp_path / "c.csv", "id,v\nx,1\ny,3\n")
+    assert robust_probes.apply(tmp_path, {"kind": "const_dup", "file": "c.csv"})
+    body = (tmp_path / "c.csv").read_text().splitlines()[1:]
+    assert len(body) == 2 + robust_probes.DUP_WEIGHT and set(body) == {"x,2", "y,2"}
+    assert robust_probes.apply(tmp_path, {"kind": "drop_one", "file": "c.csv"}) and not (tmp_path / "c.csv").exists()
+    assert (tmp_path / "a.csv").exists()
+
+
+def test_robust_wrapper_requires_dropped_privileges(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "argv", ["wrapper", "A", str(tmp_path)])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("started reference"))
+    with pytest.raises(PermissionError):
+        robust_probes.hidden_main(json.dumps({"kind": "const", "file": "a.csv"}))
+
+
+def _robust_env(tmp_path, monkeypatch, verifier, const=False):
+    """real runner.robust_probe with the sandbox replaced by local execution of the transform"""
+    cfg = load_config()
+    task = tmp_path / "task"
+    task.mkdir(parents=True)
+    (task / "instruction.md").write_text("Write `/app/output/a.csv` and `/app/output/b.csv`.\n"
+                                         "python /app/output/solution_cli.py <input_dir> <output_dir>\n")
+    ref = tmp_path / "ref"
+    _table(ref / "a.csv", "id,v\nx,3\ny,3\nz,3\n" if const else "id,v\nx,1\ny,3\nz,5\n")
+    _table(ref / "b.csv", "id,w\nx,0.1\ny,0.2\nz,0.4\n")
+    (ref / "solution_cli.py").write_text("print('ref')\n")
+    gen = tmp_path / "gen"
+    (gen / "tests/hidden/h1").mkdir(parents=True)
+    (gen / "tests/hidden/h2").mkdir(parents=True)
+
+    def run(cfg, item_dir, mounts, cmd, *a, **k):
+        out = mounts[0][0]
+        spec = json.loads(shlex.split(cmd.split("&&", 1)[1])[-1])
+        return dict(rc=0, out=json.dumps(robust_probes.apply(out, spec)) + "\n", err="")
+    import shlex
+    monkeypatch.setattr(runner.taskimage, "run", run)
+    monkeypatch.setattr(runner, "test", verifier)
+    work = tmp_path / "work"
+    work.mkdir()
+    return runner.robust_probe(cfg, task, gen, ref, work, True)
+
+
+def _hidden_runs(changed=True, sets=("h1", "h2"), rc=0):
+    return [dict(name="_solution_cli_run", rc=rc, aux=True,
+                 stderr_tail="TBSGEN_PROBE " + json.dumps({"robust": [s, changed]})) for s in sets]
+
+
+def test_robust_probe_rejects_only_with_quality_failure_and_all_hidden_sets(tmp_path, monkeypatch):
+    def strict(cfg, task, gen, out, work, tag):
+        return dict(rc=0, reward="0", failed=["hidden_rmse"], metrics=_hidden_runs())
+    r = _robust_env(tmp_path / "a", monkeypatch, strict)
+    assert r["ok"] and not r["accepted"] and not r["unproven"] and r["n_blocking"] >= 4
+
+    def lax_on_b(cfg, task, gen, out, work, tag):
+        accept = not (out / "b.csv").exists() or (out / "b.csv").read_text().count("0.2") == 3
+        return dict(rc=0, reward="1" if accept else "0", failed=[] if accept else ["x"], metrics=_hidden_runs())
+    r = _robust_env(tmp_path / "b", monkeypatch, lax_on_b)
+    assert not r["ok"] and {"const_each/b.csv", "drop_one/b.csv"} <= set(r["accepted"])
+
+    def crashing_wrapper(cfg, task, gen, out, work, tag):     # reward 0 from a crash is not a rejection
+        return dict(rc=0, reward="0", failed=["hidden_rmse"], metrics=_hidden_runs(rc=1))
+    r = _robust_env(tmp_path / "c", monkeypatch, crashing_wrapper)
+    assert not r["ok"] and r["unproven"] and not r["accepted"]
+
+    def one_set_missing(cfg, task, gen, out, work, tag):
+        return dict(rc=0, reward="0", failed=["hidden_rmse"], metrics=_hidden_runs(sets=("h1",)))
+    assert _robust_env(tmp_path / "d", monkeypatch, one_set_missing)["unproven"]
+
+    def resource_only(cfg, task, gen, out, work, tag):
+        return dict(rc=0, reward="0", failed=["hidden_runtime_sec"], metrics=_hidden_runs())
+    assert _robust_env(tmp_path / "e", monkeypatch, resource_only)["unproven"]
+
+    def spec_resource(cfg, task, gen, out, work, tag):      # resource declared by kind, not by name
+        return dict(rc=0, reward="0", failed=["custom_cpu"],
+                    metrics=_hidden_runs() + [dict(name="custom_cpu", kind="resource", passed=False)])
+    assert _robust_env(tmp_path / "f", monkeypatch, spec_resource)["unproven"]
+
+    def public_reject_stops_early(cfg, task, gen, out, work, tag):   # missing public file: no hidden runs at all
+        return dict(rc=0, reward="0", failed=["public_files_present"],
+                    metrics=[dict(name="public_files_present", passed=False)])
+    r = _robust_env(tmp_path / "g", monkeypatch, public_reject_stops_early)
+    assert r["scopes"]["drop_one/b.csv"]["status"] == "rejected"
+
+
+def test_robust_probe_no_change_anywhere_is_na(tmp_path, monkeypatch):
+    def lenient(cfg, task, gen, out, work, tag):
+        return dict(rc=0, reward="1", failed=[], metrics=_hidden_runs(changed=False))
+    r = _robust_env(tmp_path, monkeypatch, lenient, const=True)
+    assert r["scopes"]["const_each/a.csv"]["status"] == "na" and "const_each/a.csv" not in r["accepted"]
+
+
+def test_robust_probe_blocks_s7(tmp_path, monkeypatch, wired_gates):
+    cfg, spec, _, task = wired_gates
+    monkeypatch.setattr(runner, "robust_probe",
+                        lambda *a, **k: {"ok": False, "accepted": ["const_each/out.csv"], "scopes": {}})
+    rep = gates.run_gates(cfg, tmp_path, spec, {}, 1)
+    assert "grader_robust" in rep["blocking"] and not rep["ok"]
+    monkeypatch.setattr(runner, "robust_probe", lambda *a, **k: {"ok": True, "accepted": [], "scopes": {}})
+    assert "grader_robust" not in gates.run_gates(cfg, tmp_path, spec, {}, 2)["blocking"]
+    cfg["gates"]["robust_probes"] = False                     # disabled: skipped, never a false block
+    rep = gates.run_gates(cfg, tmp_path, spec, {}, 3)
+    assert rep["gates"]["grader_robust"] and rep["details"]["grader_robust"]["skipped"]
+
+
+def test_separating_hidden_is_measured_on_this_round(tmp_path, monkeypatch, wired_gates):
+    cfg, spec, _, task = wired_gates
+    # the fixture's mid fails every metric -> the hidden ones separate, whatever the (locked) record says
+    rep = gates.run_gates(cfg, tmp_path, spec, {"mae_hidden": {"threshold": 1, "separating": False}}, 1)
+    assert rep["gates"]["separating_hidden"]
+    assert rep["details"]["separating_hidden"]["metrics"] == ["hidden_score", "mae_hidden"]
+    real_test = runner.test
+
+    def mid_passes_hidden(cfg, task, gen, out, work, tag):
+        t = real_test(cfg, task, gen, out, work, tag)
+        if tag.startswith("mid"):
+            for m in t["metrics"]:
+                if "hidden" in m.get("name", ""):
+                    m["passed"] = True
+            t["failed"] = [m["name"] for m in t["metrics"] if m.get("passed") is False]
+        return t
+    monkeypatch.setattr(runner, "test", mid_passes_hidden)
+    rep = gates.run_gates(cfg, tmp_path, spec, {}, 2)
+    assert "separating_hidden" in rep["blocking"] and rep["details"]["separating_hidden"]["metrics"] == []
+
+
+def test_probe_policy_v2_regates_v1_reports():
+    assert gates.PROBE_POLICY_VERSION == "s7-probes-v2"
+    assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v1"})
+
+
+def test_upgrade_v1_verifier_refuses_overlap_and_links(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("upg", Path(__file__).resolve().parents[1] / "scripts/upgrade_v1_verifier.py")
+    upg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(upg)
+    task = tmp_path / "t"
+    (task / "tests").mkdir(parents=True)
+    (task / "tests/_metrics.py").write_text("x")
+    (task / "tests/test.sh").write_text("y")
+    with pytest.raises(SystemExit, match="overlapping"):
+        upg.upgrade(task, task)
+    with pytest.raises(SystemExit, match="overlapping"):
+        upg.upgrade(task, tmp_path)
+    with pytest.raises(SystemExit, match="not a known v1"):
+        upg.upgrade(task, tmp_path / "copy")
+    out = upg.upgrade(task, tmp_path / "copy", force=True)
+    assert "finalize-reward" in (out / "tests/test.sh").read_text() and (task / "tests/test.sh").read_text() == "y"
+    assert "RESOURCE_GATING = True" in (out / "tests/_metrics.py").read_text()
+    (tmp_path / "outside").write_text("keep")
+    link = tmp_path / "linked"
+    (link / "tests").mkdir(parents=True)
+    (link / "tests/test.sh").symlink_to(tmp_path / "outside")
+    (link / "tests/_metrics.py").write_text("x")
+    with pytest.raises(SystemExit, match="symlink"):
+        upg.upgrade(link, tmp_path / "copy2", force=True)
+    assert (tmp_path / "outside").read_text() == "keep"
