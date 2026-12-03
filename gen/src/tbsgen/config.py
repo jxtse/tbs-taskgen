@@ -177,6 +177,8 @@ DEFAULTS: dict[str, Any] = {
                   "token_env": "WILEY_TDM_TOKEN"},
         # Publisher PDF URLs the institution's IP range is entitled to, e.g.
         # {prefix = "10.1007/", url = "https://link.springer.com/content/pdf/{doi}.pdf"}.  Empty by default.
+        # cookies = true keeps Set-Cookie answers for that one download's redirect chain (nature.com sends every
+        # PDF request through idp.nature.com and loops until its session cookie comes back).
         "inst": {"enabled": False, "routes": []},
         "browser": {
             "enabled": False,               # needs a local ego-browser (Ego Lite) with a logged-in profile

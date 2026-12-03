@@ -181,6 +181,76 @@ def test_inst_routes_from_config_only(tmp_path, monkeypatch):
     assert out.rec["source"] == "inst" and net.calls[0][0] == "https://link.springer.com/content/pdf/10.1007/s1-2.pdf"
 
 
+def _idp_routes(seen):
+    """nature.com-like gateway: the PDF URL bounces through an IdP that sets a session cookie, then back; without
+    the cookie the article URL loops through the IdP again."""
+    def article(url):
+        seen.append(("article", url))
+        return None
+    def route(url, headers):
+        ck = headers.get("Cookie", "")
+        if url.startswith("https://www.nature.com/articles/"):
+            if "idp_session=abc" in ck:
+                return Resp(200, {"Content-Type": "application/pdf"}, FAKE_PDF, url)
+            return Resp(303, {"Location": "https://idp.nature.com/authorize?x=1"}, b"", url)
+        if url.startswith("https://idp.nature.com/authorize"):
+            return Resp(302, {"Location": "https://idp.nature.com/transit?y=2"}, b"", url,
+                        set_cookies=["idp_session=abc; Domain=.nature.com; Path=/; Secure; HttpOnly",
+                                     "idp_marker=m; Domain=.nature.com; Path=/; Max-Age=34560000; HttpOnly"])
+        if url.startswith("https://idp.nature.com/transit"):
+            return Resp(302, {"Location": "https://www.nature.com/articles/s41567-019-0648-8.pdf"}, b"", url)
+        return Resp(404, {}, b"", url)
+    return route
+
+
+class HeaderNet(FakeNet):
+    def __init__(self, fn):
+        super().__init__({})
+        self.fn = fn
+
+    def __call__(self, url, headers, timeout, max_bytes):
+        self.calls.append((url, dict(headers)))
+        return self.fn(url, headers)
+
+
+def _inst_fetcher(tmp_path, cookies):
+    cfg = mkcfg(tmp_path, inst={"enabled": True, "routes": [
+        {"prefix": "10.1038/", "url": "https://www.nature.com/articles/{suffix}.pdf", "cookies": cookies}]})
+    clock = FakeClock()
+    led = DownloadLedger(cfg["fulltext"]["ledger_path"], cfg["fulltext"]["limits"], cfg["fulltext"]["global_limits"],
+                         cfg["fulltext"]["host_caps"], clock=clock, sleep=clock.sleep)
+    net = HeaderNet(_idp_routes([]))
+    return Fetcher(cfg, ledger=led, transport=net, secrets=SECRETS), net
+
+
+def test_inst_route_cookies_follow_idp_redirect_loop(tmp_path):
+    # without cookies: the gateway loops -> too many redirects (the pre-fix production failure)
+    f, net = _inst_fetcher(tmp_path / "a", False)
+    out = f.fetch(dict(doi="10.1038/s41567-019-0648-8", title=TITLE), channels=["inst"])
+    assert out.text is None and "too many redirects" in out.rec["errors"][-1]
+    # with cookies: IdP cookie set on .nature.com is sent back to www.nature.com -> PDF
+    f, net = _inst_fetcher(tmp_path / "b", True)
+    out = f.fetch(dict(doi="10.1038/s41567-019-0648-8", title=TITLE), channels=["inst"])
+    assert out.rec["source"] == "inst", out.rec
+    sent = [h.get("Cookie") for u, h in net.calls]
+    assert sent[0] is None                                   # nothing sent before the gateway set it
+    assert "idp_session=abc" in (sent[-1] or "") and len(net.calls) == 4
+
+
+def test_cookie_jar_scoping():
+    jar = fulltext.CookieJar()
+    jar.update("https://idp.nature.com/a", ["s=1; Domain=.nature.com; Path=/; Secure",
+                                            "h=2; Path=/",                     # host-only
+                                            "evil=3; Domain=.springer.com",    # other site: ignored
+                                            "p=4; Domain=nature.com; Path=/articles"])
+    assert jar.header("https://www.nature.com/articles/x.pdf") == "s=1; p=4"
+    assert jar.header("https://idp.nature.com/b") == "s=1; h=2"
+    assert jar.header("http://www.nature.com/x") is None             # Secure cookie not over http; path /articles not matched
+    assert jar.header("https://link.springer.com/x") is None
+    jar.update("https://idp.nature.com/a", ["s=gone; Domain=.nature.com; Path=/; Max-Age=0"])
+    assert "s=" not in (jar.header("https://www.nature.com/") or "")
+
+
 def test_europepmc_jats(tmp_path):
     routes = {"rest/search": json.dumps({"resultList": {"result": [
         {"pmcid": "PMC123", "inEPMC": "Y", "isOpenAccess": "Y"}]}}).encode(),

@@ -240,6 +240,53 @@ def _atomic_write(path: Path, data: bytes | str):
 
 
 # ------------------------------------------------------------------------------------------- HTTP
+class CookieJar:
+    """In-memory cookies for ONE download's redirect chain (never persisted, never shared between papers).
+
+    Publisher subscription gateways (e.g. nature.com -> idp.nature.com -> back) set a session cookie on a redirect
+    hop and loop until it is sent back; without it the chain ends in "too many redirects".  Domain/host-only, path
+    and Secure are honoured, so a cookie only goes to the hosts that set it (or their Domain= scope)."""
+
+    def __init__(self):
+        self._c: dict[tuple[str, str, str], tuple[str, bool, bool]] = {}   # (domain, path, name) -> (value, secure, host_only)
+
+    def update(self, url: str, set_cookies: list) -> None:
+        sp = urllib.parse.urlsplit(url)
+        host = (sp.hostname or "").lower()
+        for raw in set_cookies or []:
+            parts = [x.strip() for x in raw.split(";")]
+            if not parts or "=" not in parts[0]:
+                continue
+            name, value = parts[0].split("=", 1)
+            attrs = {}
+            for a in parts[1:]:
+                k, _, v = a.partition("=")
+                attrs[k.strip().lower()] = v.strip()
+            dom = attrs.get("domain", "").lstrip(".").lower()
+            if dom and not (host == dom or host.endswith("." + dom)):
+                continue                                     # a site may not set cookies for another site
+            path = attrs.get("path") or "/"
+            key = (dom or host, path, name.strip())
+            if attrs.get("max-age") in ("0", "-1"):
+                self._c.pop(key, None)
+                continue
+            self._c[key] = (value, "secure" in attrs, not dom)
+
+    def header(self, url: str) -> str | None:
+        sp = urllib.parse.urlsplit(url)
+        host, path = (sp.hostname or "").lower(), sp.path or "/"
+        out = []
+        for (dom, cpath, name), (value, secure, host_only) in self._c.items():
+            if host_only and host != dom:
+                continue
+            if not host_only and not (host == dom or host.endswith("." + dom)):
+                continue
+            if not path.startswith(cpath) or (secure and sp.scheme != "https"):
+                continue
+            out.append(f"{name}={value}")
+        return "; ".join(out) or None
+
+
 @dataclass
 class Resp:
     status: int
@@ -248,6 +295,7 @@ class Resp:
     url: str
     error: str = ""
     truncated: bool = False
+    set_cookies: list = field(default_factory=list)     # every Set-Cookie header (dict(headers) keeps only one)
 
 
 Transport = Callable[[str, dict, float, int], Resp]
@@ -303,7 +351,8 @@ def make_transport(use_env_proxy: bool = False, ca_file: str | None = None) -> T
                     chunks.append(b)
                     n += len(b)
                 body = b"".join(chunks)
-                return Resp(r.status, dict(r.headers), body[:max_bytes], r.geturl(), truncated=len(body) > max_bytes)
+                return Resp(r.status, dict(r.headers), body[:max_bytes], r.geturl(), truncated=len(body) > max_bytes,
+                            set_cookies=list(r.headers.get_all("Set-Cookie") or []))
         except urllib.error.HTTPError as e:
             body = b""
             with contextlib.suppress(Exception):
@@ -312,7 +361,8 @@ def make_transport(use_env_proxy: bool = False, ca_file: str | None = None) -> T
                     if not b:
                         break
                     body += b
-            return Resp(e.code, dict(e.headers or {}), body, url)
+            return Resp(e.code, dict(e.headers or {}), body, url,
+                        set_cookies=list(e.headers.get_all("Set-Cookie") or []) if e.headers else [])
         except Exception as e:  # noqa: BLE001
             return Resp(0, {}, b"", url, f"{type(e).__name__}: {str(e)[:200]}")
     return transport
@@ -664,13 +714,20 @@ class Fetcher:
         keys, others = publisher_of_host(host)
         return tuple(keys + others)
 
-    def _get(self, url: str, headers: dict, rec: dict) -> Resp:
+    def _get(self, url: str, headers: dict, rec: dict, cookies: bool = False) -> Resp:
         """GET with manual redirects: at most 5 hops, never https -> http, credential headers only sent to the
-        original origin, and every hop's host must not be in cooldown."""
+        original origin, and every hop's host must not be in cooldown.  With `cookies`, Set-Cookie answers along
+        the chain are kept for this one download and sent back to the hosts they belong to (CookieJar)."""
         origin = urllib.parse.urlsplit(url)[:2]
         hdr = dict(headers)
+        jar = CookieJar() if cookies else None
         for _ in range(6):
-            r = self.transport(url, hdr, float(self.ft["timeout"]), self._max_bytes())
+            send = dict(hdr)
+            if jar is not None and (ck := jar.header(url)):
+                send["Cookie"] = ck
+            r = self.transport(url, send, float(self.ft["timeout"]), self._max_bytes())
+            if jar is not None:
+                jar.update(url, r.set_cookies)
             if r.status not in (301, 302, 303, 307, 308):
                 return r
             loc = {k.lower(): v for k, v in r.headers.items()}.get("location")
@@ -712,7 +769,7 @@ class Fetcher:
         return getattr(self._tl, "c", {})
 
     def _download(self, channel: str, key: str, doi: str, title: str, url: str, headers: dict, kind: str,
-                  rec: dict, ledger_host: str | None = None) -> str | None:
+                  rec: dict, ledger_host: str | None = None, cookies: bool = False) -> str | None:
         """One booked download.  Returns text on success; appends to rec['tried'/'errors']."""
         host = ledger_host or urllib.parse.urlsplit(url).hostname or ""
         if self.ledger is None:
@@ -723,7 +780,7 @@ class Fetcher:
         r = Resp(0, {}, b"", url, "not started")
         txt = None
         try:
-            r = self._get(url, {"User-Agent": self._ua(), **headers}, rec)
+            r = self._get(url, {"User-Agent": self._ua(), **headers}, rec, cookies=cookies)
             cool = block_signal(r.status, r.body)
             why = f"HTTP {r.status} {r.error}".strip()
             tm = None
@@ -928,7 +985,8 @@ class Fetcher:
             if doi.startswith(r["prefix"]):
                 url = r["url"].format(doi=doi, suffix=doi.split("/", 1)[1] if "/" in doi else doi)
                 try:
-                    return self._download("inst", key, doi, title, url, {"User-Agent": UA_BROWSERISH}, "pdf", rec)
+                    return self._download("inst", key, doi, title, url, {"User-Agent": UA_BROWSERISH}, "pdf", rec,
+                                          cookies=bool(r.get("cookies")))
                 except LimitReached as e:
                     self._host_scoped(e, rec, "inst")
                     return None
