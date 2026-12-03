@@ -1461,6 +1461,10 @@ def test_robust_apply_changes_only_real_values(tmp_path):
     np.save(tmp_path / "m.npy", np.asfortranarray(np.arange(1.0, 13.0).reshape(3, 4)))
     assert robust_probes.apply(tmp_path, {"kind": "const", "file": "m.npy"})
     assert np.all(np.load(tmp_path / "m.npy") == 6.5)                     # Fortran-ordered input is changed too
+    with (tmp_path / "u.NPY").open("wb") as fh:
+        np.save(fh, np.array([1.0, 2.0, 4.0]))
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "u.NPY"})
+    assert np.all(np.load(tmp_path / "u.NPY") == 2.0) and not (tmp_path / "u.NPY.npy").exists()
     np.save(tmp_path / "n.npy", np.array([np.nan, 2.0, 2.0, 0.0]))
     assert not robust_probes.apply(tmp_path, {"kind": "const", "file": "n.npy"})   # NaN-equal: unchanged
     (tmp_path / "r.json").write_text('{"a": 1.0, "b": [3.0, 5.0], "ok": true}')
@@ -1482,7 +1486,7 @@ def test_robust_wrapper_requires_dropped_privileges(tmp_path, monkeypatch):
         robust_probes.hidden_main(json.dumps({"kind": "const", "file": "a.csv"}))
 
 
-def _robust_env(tmp_path, monkeypatch, verifier):
+def _robust_env(tmp_path, monkeypatch, verifier, const=False):
     """real runner.robust_probe with the sandbox replaced by local execution of the transform"""
     cfg = load_config()
     task = tmp_path / "task"
@@ -1490,7 +1494,7 @@ def _robust_env(tmp_path, monkeypatch, verifier):
     (task / "instruction.md").write_text("Write `/app/output/a.csv` and `/app/output/b.csv`.\n"
                                          "python /app/output/solution_cli.py <input_dir> <output_dir>\n")
     ref = tmp_path / "ref"
-    _table(ref / "a.csv", "id,v\nx,1\ny,3\nz,5\n")
+    _table(ref / "a.csv", "id,v\nx,3\ny,3\nz,3\n" if const else "id,v\nx,1\ny,3\nz,5\n")
     _table(ref / "b.csv", "id,w\nx,0.1\ny,0.2\nz,0.4\n")
     (ref / "solution_cli.py").write_text("print('ref')\n")
     gen = tmp_path / "gen"
@@ -1538,6 +1542,24 @@ def test_robust_probe_rejects_only_with_quality_failure_and_all_hidden_sets(tmp_
     def resource_only(cfg, task, gen, out, work, tag):
         return dict(rc=0, reward="0", failed=["hidden_runtime_sec"], metrics=_hidden_runs())
     assert _robust_env(tmp_path / "e", monkeypatch, resource_only)["unproven"]
+
+    def spec_resource(cfg, task, gen, out, work, tag):      # resource declared by kind, not by name
+        return dict(rc=0, reward="0", failed=["custom_cpu"],
+                    metrics=_hidden_runs() + [dict(name="custom_cpu", kind="resource", passed=False)])
+    assert _robust_env(tmp_path / "f", monkeypatch, spec_resource)["unproven"]
+
+    def public_reject_stops_early(cfg, task, gen, out, work, tag):   # missing public file: no hidden runs at all
+        return dict(rc=0, reward="0", failed=["public_files_present"],
+                    metrics=[dict(name="public_files_present", passed=False)])
+    r = _robust_env(tmp_path / "g", monkeypatch, public_reject_stops_early)
+    assert r["scopes"]["drop_one/b.csv"]["status"] == "rejected"
+
+
+def test_robust_probe_no_change_anywhere_is_na(tmp_path, monkeypatch):
+    def lenient(cfg, task, gen, out, work, tag):
+        return dict(rc=0, reward="1", failed=[], metrics=_hidden_runs(changed=False))
+    r = _robust_env(tmp_path, monkeypatch, lenient, const=True)
+    assert r["scopes"]["const_each/a.csv"]["status"] == "na" and "const_each/a.csv" not in r["accepted"]
 
 
 def test_robust_probe_blocks_s7(tmp_path, monkeypatch, wired_gates):

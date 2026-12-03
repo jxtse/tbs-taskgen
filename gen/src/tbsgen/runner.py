@@ -588,14 +588,19 @@ def output_probe(cfg, task, gen, ref_out, work, arm, prog):
 # are BLOCKING (gate "grader_robust"); see robust_probes.py for the probe list.
 
 
-def _robust_verdict(t, prog, hidden_names):
-    """(status, why) of one probe verifier run.  rejected = the verifier gave reward 0 because a non-resource
-    quality check failed and (PROG) every hidden set ran the wrapper successfully; anything else is inconclusive."""
+def _robust_verdict(t, prog, hidden_names, public_changed):
+    """(status, why) of one probe verifier run.
+    accepted     reward 1 although the probe changed a scored value (public output, or a hidden run's report)
+    rejected     reward 0 with a failed non-resource check that the probe can be blamed for: a public check when the
+                 public output changed, or any check once every hidden set ran the wrapper successfully
+    na           nothing changed anywhere (an already-constant deliverable): no verdict
+    inconclusive anything else (no reward, crashed wrapper, missing hidden runs, only resource checks failed)"""
     from .spec import is_resource_metric
     if t.get("rc") != 0 or t.get("reward") not in ("0", "1"):
         return "inconclusive", "verifier gave no reward"
+    hidden_ok, hidden_changed, why = True, False, ""
     if prog:
-        seen, bad = set(), []
+        seen, bad = {}, []
         for m in t.get("metrics", []):
             if m.get("name") != "_solution_cli_run":
                 continue
@@ -604,18 +609,34 @@ def _robust_verdict(t, prog, hidden_names):
                 bad.append(m.get("rc"))
                 continue
             try:
-                seen.add(json.loads(tail[-1].removeprefix("TBSGEN_PROBE "))["robust"][0])
-            except (ValueError, IndexError, TypeError, KeyError):
+                name, changed = json.loads(tail[-1].removeprefix("TBSGEN_PROBE "))["robust"]
+                seen[name] = bool(changed)
+            except (ValueError, TypeError, KeyError):
                 bad.append("record")
+        missing = set(hidden_names) - set(seen)
+        hidden_changed = any(seen.values())
+        hidden_ok = not bad and not missing
         if bad:
-            return "inconclusive", f"wrapper CLI failed: {bad[:3]}"
-        missing = set(hidden_names) - seen
-        if missing:
-            return "inconclusive", f"hidden sets not run: {sorted(missing)[:3]}"
+            why = f"wrapper CLI failed: {bad[:3]}"
+        elif missing:
+            why = f"hidden sets not run: {sorted(missing)[:3]}"
+    if not public_changed and not hidden_changed and (hidden_ok or not prog):
+        return "na", ""
     if t["reward"] == "1":
-        return "accepted", ""
-    quality = [n for n in t.get("failed", []) if not is_resource_metric({"name": n})]
-    return ("rejected", "") if quality else ("inconclusive", "only resource checks failed")
+        return ("accepted", "") if (public_changed or hidden_changed) else ("inconclusive", why)
+    quality = [m for m in t.get("metrics", [])
+               if m.get("passed") is False and not m.get("aux") and not is_resource_metric(m)]
+    names = set(t.get("failed", []))
+    quality = [m for m in quality if not names or m["name"] in names] or \
+        [{"name": n} for n in names if not is_resource_metric({"name": n})
+         and not any(m.get("name") == n for m in t.get("metrics", []))]
+    public_q = [m for m in quality if not (m["name"].startswith("hidden") or "_hidden" in m["name"]
+                                           or m["name"] in hidden_names or m.get("hidden_sets"))]
+    if public_changed and public_q:
+        return "rejected", ""
+    if quality and hidden_ok:
+        return "rejected", ""
+    return "inconclusive", why or "only resource checks failed"
 
 
 def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, prog: bool) -> dict:
@@ -675,7 +696,7 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
             per[pid] = dict(status="na")        # nothing to score: the public output is all there is
             continue
         t = test(cfg, task, gen, out, work, tag)
-        status, why = _robust_verdict(t, prog, hidden_names)
+        status, why = _robust_verdict(t, prog, hidden_names, public_changed or spec["kind"] == "drop_one")
         rec = dict(status=status, rc=t["rc"], reward=t.get("reward"), failed=t.get("failed", [])[:8],
                    public_changed=public_changed)
         if why:

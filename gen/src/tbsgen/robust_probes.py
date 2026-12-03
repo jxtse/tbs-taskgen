@@ -320,7 +320,8 @@ def apply(root, spec):
         a = np.load(path, allow_pickle=False)
         b, changed = _const_array(a)
         if changed:
-            np.save(path, b)
+            with path.open("wb") as fh:        # np.save(path) appends .npy to any other suffix (e.g. .NPY)
+                np.save(fh, b)
         return changed
     if low.endswith(".npz"):
         with np.load(path, allow_pickle=False) as z:
