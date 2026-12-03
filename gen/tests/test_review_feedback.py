@@ -1443,6 +1443,14 @@ def test_robust_value_columns_keep_counts_and_labels(tmp_path):
     assert {"const_each/a.csv:count", "const_each/a.csv:label"} <= set(plan)
 
 
+def test_robust_integer_index_columns_are_keys(tmp_path):
+    # ladders: (instance_id, k) identify a row; making k constant would break the join, not test the grader
+    _table(tmp_path / "l.csv", "instance_id,k,T,acc\nP0,0,0.1,0.6\nP0,1,0.7,0.3\nP1,0,0.2,0.5\nP1,1,0.9,0.2\n")
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "l.csv"})
+    rows = (tmp_path / "l.csv").read_text().splitlines()[1:]
+    assert [r.split(",")[:2] for r in rows] == [["P0", "0"], ["P0", "1"], ["P1", "0"], ["P1", "1"]]
+
+
 def test_robust_apply_changes_only_real_values(tmp_path):
     _table(tmp_path / "a.csv", "id,v,call\nx,1.0,up\ny,3.0,down\nz,2.0,up\n")
     assert robust_probes.apply(tmp_path, {"kind": "const", "file": "a.csv"})

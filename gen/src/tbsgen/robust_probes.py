@@ -75,12 +75,27 @@ def _write_table(path, delim, rows):
         csv.writer(fh, delimiter=delim, lineterminator="\n").writerows(rows)
 
 
+INDEX_WORDS = {"k", "i", "j", "pos", "position", "start", "end", "stop", "bin", "step", "rank", "row", "col",
+               "frame", "slice", "level", "day", "t", "chunk", "block", "replicate", "rep", "fold"}
+
+
+def _ints(cells):
+    return bool(cells) and all(_float(c) is not None and float(c).is_integer() for c in cells)
+
+
 def key_columns(header, body):
-    """key-named columns, plus the first column when it is non-numeric-or-integer and unique (a row identifier)"""
-    keys = [j for j, n in enumerate(header) if _is_key_name(n)]
+    """row-identity columns, which every probe leaves untouched: key-named columns, integer index / coordinate
+    columns (k, position, start, ...), and -- when nothing else identifies the rows -- the first column if unique.
+    A value column mistaken for a key only weakens a probe; a key mistaken for a value breaks the join and turns a
+    probe into a trivial rejection, so integer coordinates err on the key side."""
+    keys = []
+    for j, n in enumerate(header):
+        cells = [r[j] for r in body if j < len(r)]
+        if _is_key_name(n) or (n.strip().lower() in INDEX_WORDS and _ints(cells)):
+            keys.append(j)
     if not keys and header and body:
         first = [r[0] for r in body if r]
-        if len(set(first)) == len(first) and all(_float(c) is None or float(c).is_integer() for c in first):
+        if len(set(first)) == len(first) and (_ints(first) or all(_float(c) is None for c in first)):
             keys = [0]
     return keys
 
