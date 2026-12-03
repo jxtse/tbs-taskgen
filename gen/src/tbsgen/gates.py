@@ -39,7 +39,7 @@ from .state import read_json
 from .statement import FILE_TOKEN, assumptions_stated, output_relative_path, statement_clean, threshold_format
 
 
-PROBE_POLICY_VERSION = "s7-probes-v1"
+PROBE_POLICY_VERSION = "s7-probes-v2"   # v2 (2026-12-03): + grader_robust, separating_hidden
 
 
 def current_probe_report(report):
@@ -428,6 +428,20 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         det["seeds"][seed][f"exploit__{arm}"] = result
         g[gate] = result["ok"]
         det[gate] = result
+    # 2026-12-03 grader audit: constant-per-deliverable, duplicated-key and dropped-file probes (blocking)
+    if reference_ok and isolated and cfg["gates"].get("robust_probes", True):
+        rob = runner.robust_probe(cfg, task, gen, ref_out, work, prog)
+    else:
+        rob = dict(ok=False, error=f"seed {seed} reference failed" if not reference_ok else
+                   "not run: truth isolation failed", scopes={})
+    g["grader_robust"], det["grader_robust"] = rob["ok"], rob
+    # a PROG task needs at least one hidden metric that separates the reference from the mid baseline: otherwise
+    # every hidden check is a loose ref x (1 + margin) bound that a constant or simplified answer can meet
+    if prog and isinstance(thresholds, dict) and thresholds:
+        hsep = sorted(k for k, t in thresholds.items() if isinstance(t, dict) and t.get("separating")
+                      and (k.startswith("hidden") or "_hidden" in k or k in hidden_names))
+        g["separating_hidden"] = bool(hsep)
+        det["separating_hidden"] = dict(metrics=hsep)
     g.update(ok)
     # thresholds stated
     ins = (task / "instruction.md").read_text() if (task / "instruction.md").exists() else ""
@@ -516,7 +530,8 @@ OUTPUT_PROBES = {"coverage", "one_confident", "hidden_garbage"}
 
 # gates added after the 2026-11-23 colleague review: blocking even when a run config pins an older gates.blocking
 # list (otherwise a fixable failure lands in nonblocking and S7 drops the item without an S8 round)
-REVIEW_GATES = {"threshold_format", "statement_clean", "hidden_parity", "assumptions_stated"}
+REVIEW_GATES = {"threshold_format", "statement_clean", "hidden_parity", "assumptions_stated",
+                "grader_robust", "separating_hidden"}
 
 
 def _blocking(cfg) -> set[str]:

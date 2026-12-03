@@ -230,6 +230,7 @@ def wired_gates(tmp_path, monkeypatch):
         arms.append((arm, gen.name))
         return {"ok": True, "na": arm == "one_confident"}
     monkeypatch.setattr(runner, "output_probe", probe)
+    monkeypatch.setattr(runner, "robust_probe", lambda *a, **k: {"ok": True, "accepted": [], "scopes": {}})
     monkeypatch.setattr(gates, "leak_report", lambda *a, **k: {"verdict": "ok"})
     task = tmp_path / "task"
     (task / "baselines").mkdir(parents=True)
@@ -1393,7 +1394,9 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     it.save()
     task.rename(it.p("task"))
     write_json(it.p("_spec/spec.json"), spec)
-    write_json(it.p("thresholds.json"), {"thresholds": {"score": {"threshold": 0.9, "direction": ">="}}})
+    write_json(it.p("thresholds.json"), {"thresholds": {"score": {"threshold": 0.9, "direction": ">="},
+                                                        "mae_hidden": {"threshold": 1, "direction": "<=",
+                                                                       "separating": True}}})
     (tmp_path / "S6A_measure.json").rename(it.p("S6A_measure.json"))
     it.state.update(stage="S7", post_revision=True, thresholds_locked=True, attempts={"S7": attempt - 1})
     P = SimpleNamespace(store=store, cfg=cfg)
@@ -1402,3 +1405,70 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     assert it.state["autofix_done_for"] == hashlib.sha256(it.p("task/instruction.md").read_bytes()).hexdigest()
     stages_b.s7(P, it)
     assert it.state["stage"] == "PKG" and it.state["gates_attempt"] == attempt + 1
+
+
+
+# --- 2026-12-03 grader audit: robustness probes and the separating-hidden rule --------------------------------
+from tbsgen import robust_probes
+
+
+def _table(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_robust_plan_blocks_only_declared_whole_deliverables(tmp_path):
+    _table(tmp_path / "scores.csv", "site_id,effect,se\n" + "".join(f"s{i},{i*0.1},{0.05+i*0.01}\n" for i in range(6)))
+    _table(tmp_path / "diag.csv", "step,loss\n1,0.5\n2,0.4\n3,0.3\n")
+    (tmp_path / "solution_cli.py").write_text("print(1)\n")
+    plan = dict(robust_probes.plan(tmp_path, {"scores.csv"}))
+    assert plan["const_each/scores.csv"]["blocking"] is True
+    assert plan["const_each/scores.csv:effect"]["blocking"] is False      # column-level: advisory
+    assert plan["dup_rows/scores.csv"]["blocking"] is False
+    assert plan["const_each/diag.csv"]["blocking"] is False                # not a declared deliverable
+    assert "drop_files/scores.csv" not in plan                            # only one declared file
+    assert not any(k.endswith("solution_cli.py") for k in plan)
+
+
+def test_robust_apply_constant_duplicate_and_drop(tmp_path):
+    _table(tmp_path / "a.csv", "id,v,call\nx,1.0,up\ny,3.0,down\nz,2.0,up\n")
+    np.save(tmp_path / "m.npy", np.asfortranarray(np.arange(1.0, 13.0).reshape(3, 4)))
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "a.csv"})
+    rows = (tmp_path / "a.csv").read_text().splitlines()
+    assert rows[1:] == ["x,2,up", "y,2,up", "z,2,up"]                 # keys kept, values -> median / mode
+    assert robust_probes.apply(tmp_path, {"kind": "const", "file": "m.npy"})
+    m = np.load(tmp_path / "m.npy")
+    assert m.shape == (3, 4) and np.all(m == 6.5)                         # Fortran-ordered input is changed too
+    _table(tmp_path / "b.csv", "id,v\nx,1\ny,2\n")
+    assert robust_probes.apply(tmp_path, {"kind": "dup_rows", "file": "b.csv"})
+    assert (tmp_path / "b.csv").read_text().splitlines()[1:4] == ["x,1000000.0"] * 3
+    assert robust_probes.apply(tmp_path, {"kind": "drop_others", "keep": "b.csv"})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b.csv"]
+
+
+def test_robust_probe_blocks_s7(tmp_path, monkeypatch, wired_gates):
+    cfg, spec, _, task = wired_gates
+    thresholds = {"mae_hidden": {"threshold": 1, "direction": "<=", "separating": True}}
+    monkeypatch.setattr(runner, "robust_probe",
+                        lambda *a, **k: {"ok": False, "accepted": ["const_each/out.csv"], "scopes": {}})
+    rep = gates.run_gates(cfg, tmp_path, spec, thresholds, 1)
+    assert "grader_robust" in rep["blocking"] and not rep["ok"]
+    monkeypatch.setattr(runner, "robust_probe", lambda *a, **k: {"ok": True, "accepted": [], "scopes": {}})
+    assert "grader_robust" not in gates.run_gates(cfg, tmp_path, spec, thresholds, 2)["blocking"]
+
+
+def test_prog_without_separating_hidden_metric_blocks(tmp_path, wired_gates):
+    cfg, spec, _, task = wired_gates
+    loose = {"mae_hidden": {"threshold": 1, "direction": "<=", "separating": False},
+             "score": {"threshold": 1, "direction": "<=", "separating": True}}
+    rep = gates.run_gates(cfg, tmp_path, spec, loose, 1)
+    assert "separating_hidden" in rep["blocking"]
+    assert rep["details"]["separating_hidden"] == {"metrics": []}
+    tight = dict(loose, mae_hidden=dict(loose["mae_hidden"], separating=True))
+    rep = gates.run_gates(cfg, tmp_path, spec, tight, 2)
+    assert "separating_hidden" not in rep["blocking"] and rep["details"]["separating_hidden"]["metrics"] == ["mae_hidden"]
+
+
+def test_probe_policy_v2_regates_v1_reports():
+    assert gates.PROBE_POLICY_VERSION == "s7-probes-v2"
+    assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v1"})

@@ -580,3 +580,79 @@ def output_probe(cfg, task, gen, ref_out, work, arm, prog):
         per[scope] = trial
     return dict(ok=not accepted, na=all(v["status"] == "na" for v in per.values()), accepted_scopes=accepted,
                 scopes=per, control=control, inconclusive=any(v["status"] == "inconclusive" for v in per.values()))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2026-12-03 grader audit: robustness probes (robust_probes.py).  Unlike the coverage / hidden_garbage arms these
+# are BLOCKING (gate "grader_robust"): a reference output with one deliverable replaced by a constant, garbage rows
+# prepended to a keyed table, or all other deliverables deleted must not score reward 1.
+
+
+def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, prog: bool) -> dict:
+    """Run every robust_probes.plan() probe through the packaged verifier.  ok = no BLOCKING probe got reward 1
+    (a whole declared deliverable constant, or every other declared deliverable deleted); column-level and
+    duplicate-row acceptances are returned as advisory_accepted for the S9R reviewer.
+    For PROG tasks the transform is also applied inside every hidden run (wrapper solution_cli.py)."""
+    from .codeagent import safe_copytree
+    from .statement import declared_outputs
+    script = Path(__file__).with_name("robust_probes.py")
+    spec_mod = _load_robust()
+    statement = task / "instruction.md"
+    declared = declared_outputs(task_spec(task) or {}, statement.read_text() if statement.is_file() else "")
+    probes = spec_mod.plan(ref_out, declared)
+    limit = int(cfg["gates"].get("robust_max_probes", 24))
+    per, accepted, advisory = {}, [], []
+    for index, (pid, spec) in enumerate(probes[:limit]):
+        tag = f"robust{index}"
+        out = work / f"out-{tag}"
+        if out.exists():
+            shutil.rmtree(out)
+        out.mkdir(parents=True)
+        refused = safe_copytree(ref_out, out)
+        if refused:
+            per[pid] = dict(status="inconclusive", error=f"invalid reference outputs: {refused[:3]}")
+            continue
+        cli = out / "solution_cli.py"
+        keep = cli.read_bytes() if cli.is_file() else None
+        if keep is not None:
+            cli.unlink()
+        # transform inside the task image (its numpy / nibabel), like probe_outputs' public scope
+        cmd = "cd / && python /robust_probes.py apply /app/output " + shlex.quote(json.dumps(spec))
+        prep = taskimage.run(cfg, task.parent, [(out, "/app/output", "rw"), (script, "/robust_probes.py", "ro")],
+                             cmd, cfg["gen"]["baseline_timeout"], f"tbsgen-robust-{tag}")
+        if prep["rc"] != 0:
+            per[pid] = dict(status="inconclusive", error="transform failed: " + prep.get("err", "")[-300:])
+            continue
+        changed = (prep.get("out") or "").strip().splitlines()[-1:] == ["true"]
+        if keep is not None:
+            if prog:
+                (out / "_probe_reference.py").write_bytes(keep)
+                (out / "robust_probes.py").write_text(script.read_text())
+                cli.write_text("import sys\nsys.path.insert(0, __import__('os').path.dirname(__file__))\n"
+                               "from robust_probes import hidden_main\n"
+                               f"hidden_main({json.dumps(json.dumps(spec))})\n")
+            else:
+                cli.write_bytes(keep)
+        if not changed:
+            per[pid] = dict(status="na")
+            continue
+        t = test(cfg, task, gen, out, work, tag)
+        rec = dict(rc=t["rc"], reward=t.get("reward"), failed=t.get("failed", [])[:8])
+        if t["rc"] == 0 and t.get("reward") == "1":
+            rec["status"] = "accepted"
+            (accepted if spec.get("blocking") else advisory).append(pid)
+        elif t.get("reward") == "0":
+            rec["status"] = "rejected"
+        else:
+            rec["status"] = "inconclusive"
+        per[pid] = rec
+    return dict(ok=not accepted, accepted=accepted, advisory_accepted=advisory, declared=sorted(declared),
+                n_probes=len(probes), n_run=min(len(probes), limit), truncated=len(probes) > limit, scopes=per)
+
+
+def _load_robust():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tbsgen_robust_probes", Path(__file__).with_name("robust_probes.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
