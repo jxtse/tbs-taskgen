@@ -54,18 +54,36 @@ def helper_text():
     return src
 
 
+def _plain_file(p: Path) -> bool:
+    return p.is_file() and not p.is_symlink()
+
+
 def upgrade(task: Path, dest: Path, force=False):
+    """Copy task to dest (must not exist, must not overlap task) and swap in the v2 verifier helper + test.sh."""
     import hashlib
+    import os
+    task, dest = Path(task), Path(dest)
+    rt, rd = task.resolve(), dest.resolve()
+    if rd == rt or rt in rd.parents or rd in rt.parents:
+        raise SystemExit(f"refusing overlapping paths: {task} -> {dest}")
+    if dest.exists() or dest.is_symlink():
+        raise SystemExit(f"{dest} exists")
+    for rel in ("tests", "tests/_metrics.py", "tests/test.sh"):
+        if (task / rel).is_symlink():
+            raise SystemExit(f"{task.name}: {rel} is a symlink")
     m = hashlib.md5((task / "tests/_metrics.py").read_bytes()).hexdigest()
     t = hashlib.md5((task / "tests/test.sh").read_bytes()).hexdigest()
     if not force and (m not in V1_MD5 or t not in V1_TEST_SH_MD5):
         raise SystemExit(f"{task.name}: not a known v1 verifier (_metrics {m}, test.sh {t})")
-    if dest.exists():
-        shutil.rmtree(dest)
     shutil.copytree(task, dest, symlinks=True)
-    (dest / "tests/_metrics.py").write_text(helper_text())
-    (dest / "tests/test.sh").write_text(TEST_SH)
-    (dest / "tests/test.sh").chmod(0o755)
+    for rel, text, mode in (("tests/_metrics.py", helper_text(), 0o644), ("tests/test.sh", TEST_SH, 0o755)):
+        p = dest / rel
+        if not _plain_file(p) or p.parent.is_symlink():
+            raise SystemExit(f"{dest.name}: {rel} is not a plain file in the copy")
+        tmp = p.with_name(p.name + ".tbsgen-new")
+        tmp.write_text(text)
+        tmp.chmod(mode)
+        os.replace(tmp, p)                  # replaces the directory entry; never writes through a link
     return dest
 
 
