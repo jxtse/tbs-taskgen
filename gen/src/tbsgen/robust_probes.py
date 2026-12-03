@@ -5,9 +5,11 @@ Three checks that the earlier S7 probes (coverage / hidden_garbage, probe_output
   * const_each   -- each declared deliverable alone (and each numeric column of a table alone) replaced by its own
                     median; every other output keeps the reference's values.  A metric that cannot tell the
                     reference from a constant answer does not measure that deliverable.  Rows / keys are untouched.
-  * dup_rows     -- three garbage-valued copies of the first row are PREPENDED to every keyed table.  A grader that
-                    keeps the first occurrence of a key (pandas drop_duplicates default), merges and averages, or
-                    never checks key uniqueness scores the garbage copy.
+  * dup_rows     -- three garbage-valued copies of the first row are PREPENDED to every keyed table (advisory: a
+                    grader that keeps the first occurrence of a key scores the garbage copy).
+  * const_dup    -- the table's values set to their median AND the first row appended 1000 times.  A grader that
+                    joins without checking key uniqueness lets the copies dominate a mean or a centring (the
+                    st-batch1-018 exploit: zero scales + duplicates passed the centred-RMSE check).
   * drop_files   -- every deliverable file except one deleted, one at a time (only for packages with >= 2 output
                     files).  A grader that never opens a deliverable does not score it.
 
@@ -33,6 +35,7 @@ KEY_WORDS = {"id", "name", "key", "index", "idx", "label", "study", "site", "lib
              "set", "seed", "chrom", "pair", "group", "unit", "k", "t", "time", "day", "step", "node", "star",
              "target", "file", "filename", "path"}
 MAX_COLUMN_PROBES = 8
+DUP_WEIGHT = 1000
 
 
 def _is_key_name(name):
@@ -128,6 +131,10 @@ def plan(root, declared=None):
             keys = [tuple(r[j] for j in keyc if j < len(r)) for r in body]
             if vc and keyc and len(set(keys)) == len(keys):
                 probes.append((f"dup_rows/{rel}", {"kind": "dup_rows", "file": rel, "blocking": False}))
+                # constant answer + one row repeated DUP_WEIGHT times: a grader that joins without checking key
+                # uniqueness lets the copies dominate a mean / centring (st-batch1-018 exploit). Only meaningful
+                # when the constant alone is rejected, so it is reported next to const_each/<file>.
+                probes.append((f"const_dup/{rel}", {"kind": "const_dup", "file": rel, "blocking": rel in declared}))
         elif low.endswith(ARRAY_EXT) or low.endswith(NIFTI_EXT):
             probes.append((f"const_each/{rel}", {"kind": "const", "file": rel, "blocking": rel in declared}))
     scored = [rel for rel in files if rel in declared]
@@ -173,6 +180,12 @@ def apply(root, spec):
             return False
         header, body = rows[0], [list(r) for r in rows[1:]]
         vc = value_columns(header, body)
+        if kind == "const_dup":
+            changed = apply(root, {"kind": "const", "file": spec["file"]})
+            delim, rows = _read_table(path)
+            header, body = rows[0], [list(r) for r in rows[1:]]
+            _write_table(path, delim, [header] + body + [body[0]] * DUP_WEIGHT)
+            return True
         if kind == "dup_rows":
             r0 = list(body[0])
             for j in vc:

@@ -1425,6 +1425,7 @@ def test_robust_plan_blocks_only_declared_whole_deliverables(tmp_path):
     assert plan["const_each/scores.csv"]["blocking"] is True
     assert plan["const_each/scores.csv:effect"]["blocking"] is False      # column-level: advisory
     assert plan["dup_rows/scores.csv"]["blocking"] is False
+    assert plan["const_dup/scores.csv"]["blocking"] is True              # constant + 1000 duplicate keys
     assert plan["const_each/diag.csv"]["blocking"] is False                # not a declared deliverable
     assert "drop_files/scores.csv" not in plan                            # only one declared file
     assert not any(k.endswith("solution_cli.py") for k in plan)
@@ -1442,6 +1443,11 @@ def test_robust_apply_constant_duplicate_and_drop(tmp_path):
     _table(tmp_path / "b.csv", "id,v\nx,1\ny,2\n")
     assert robust_probes.apply(tmp_path, {"kind": "dup_rows", "file": "b.csv"})
     assert (tmp_path / "b.csv").read_text().splitlines()[1:4] == ["x,1000000.0"] * 3
+    _table(tmp_path / "c.csv", "id,v\nx,1\ny,3\n")
+    assert robust_probes.apply(tmp_path, {"kind": "const_dup", "file": "c.csv"})
+    body = (tmp_path / "c.csv").read_text().splitlines()[1:]
+    assert len(body) == 2 + robust_probes.DUP_WEIGHT and set(body) == {"x,2", "y,2"}
+    (tmp_path / "c.csv").unlink()
     assert robust_probes.apply(tmp_path, {"kind": "drop_others", "keep": "b.csv"})
     assert sorted(p.name for p in tmp_path.iterdir()) == ["b.csv"]
 
