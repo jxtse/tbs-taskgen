@@ -318,6 +318,19 @@ python = "python3"
 Agent 并发数乘以 `agent_memory_mb` 应在构建机可用内存以内，另给同机教师、审核作业及系统留出内存。
 校准同时受总上限和角色上限约束。按云沙箱容量设置 `glm`，按构建机剩余容量设置 `teacher` 和 `review`。
 
+运行中的 `run --loop` 和 `calib watch` 每一遍开始时读取 `$run_dir/limits.override.toml`，可在不重启 worker
+的情况下调整作业上限（例如夜间放宽共用模型线路的并发）。文件只接受下面三个键，取值为 0–64 的整数；
+`max_concurrent_jobs_by_who` 按角色合并到 `config.toml` 的表上，未列出的角色保持原值。删除文件即在下一遍恢复
+`config.toml` 的值；文件无效时保留上一份有效值。调低上限不会中止运行中的作业，新作业等占用降到上限以下再启动。
+每次生效或拒绝都会在 `events.jsonl` 记一条 `live_caps`（含 worker 的 pid 和阶段），可据此确认各 worker 已采用新值。
+
+```toml
+[code]
+max_concurrent_agent_jobs = 8
+[calib]
+max_concurrent_jobs_by_who = { teacher = 2 }
+```
+
 单台抓取主机每次运行一个批次。`tbsgen fetch --loop` 收回结果后立即提交下一批，作业结算前由本地账本保留额度。
 
 预算窗口从指定的北京时间日期起累计实际支出和未结算预留。`days = 7` 只计含当天的最近七个日历日。

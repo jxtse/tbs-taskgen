@@ -1,0 +1,123 @@
+"""Live job caps: change a few concurrency limits of a running `tbsgen run --loop` / `calib watch` worker without a
+restart (e.g. a night profile for the shared Opus route).
+
+The worker reads <run>/limits.override.toml at the start of every pass.  Only these keys are accepted:
+
+    [code]
+    max_concurrent_agent_jobs = 8                # shared S4c/S5G pool (stages with their own agent_job_caps excluded)
+    [calib]
+    max_concurrent_jobs = 16                     # all S9 / S9R jobs
+    max_concurrent_jobs_by_who = { teacher = 2 } # merged over config.toml's table (other roles keep their caps)
+
+Semantics:
+  * the file overrides config.toml's values; deleting it restores them at the next pass;
+  * an unreadable or invalid file changes nothing (the last good values stay) and is reported once per file version;
+  * lowering a cap never stops a running job: admission simply waits until occupancy falls below the new cap.
+Every change of the effective caps (and every rejected file version) is written to events.jsonl as `live_caps`
+with the worker's pid and stage filter; each worker also keeps <run>/livecaps-status/<pid>.json with the caps it
+currently enforces, so a scheduler can verify that every live worker took a new profile.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import time
+import tomllib
+from pathlib import Path
+
+FILE_NAME = "limits.override.toml"
+MAX_CAP = 64
+ALLOWED = {"code": ("max_concurrent_agent_jobs",), "calib": ("max_concurrent_jobs", "max_concurrent_jobs_by_who")}
+
+
+def _cap(v, where: str):
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_CAP:
+        raise ValueError(f"{where} must be an integer in 0..{MAX_CAP}")
+    return v
+
+
+def parse(text: str) -> dict:
+    """The override table, validated (ValueError on any unknown key or bad value)."""
+    data = tomllib.loads(text)
+    out: dict = {}
+    for section, body in data.items():
+        if section not in ALLOWED or not isinstance(body, dict):
+            raise ValueError(f"unsupported section [{section}]")
+        for key, v in body.items():
+            if key not in ALLOWED[section]:
+                raise ValueError(f"unsupported key {section}.{key}")
+            if key == "max_concurrent_jobs_by_who":
+                if not isinstance(v, dict) or not v:
+                    raise ValueError(f"{section}.{key} must be a non-empty table")
+                v = {str(who): _cap(n, f"{section}.{key}.{who}") for who, n in v.items()}
+            else:
+                v = _cap(v, f"{section}.{key}")
+            out.setdefault(section, {})[key] = v
+    return out
+
+
+def _effective(base: dict, override: dict) -> dict:
+    eff = copy.deepcopy(base)
+    for section, body in override.items():
+        for key, v in body.items():
+            if key == "max_concurrent_jobs_by_who":
+                eff[section][key] = {**(eff[section].get(key) or {}), **v}
+            else:
+                eff[section][key] = v
+    return eff
+
+
+class LiveCaps:
+    """Owned by one worker process; call apply() at a pass boundary (never while holding an admission lock)."""
+
+    def __init__(self, cfg: dict, root: str | Path, event=None, worker: str = ""):
+        self.cfg = cfg
+        self.path = Path(root) / FILE_NAME
+        self.status_path = Path(root) / "livecaps-status" / f"{os.getpid()}.json"
+        self.event = event
+        self.worker = worker
+        # the config.toml values this process started with: what a missing file means
+        self.base = {s: {k: copy.deepcopy(cfg.get(s, {}).get(k)) for k in keys} for s, keys in ALLOWED.items()}
+        self.current = copy.deepcopy(self.base)
+        self._seen = None          # (mtime_ns, size) of the last file version handled, or "absent"
+
+    def _emit(self, **data):
+        if self.event:
+            self.event("live_caps", pid=os.getpid(), worker=self.worker, file=str(self.path), **data)
+        try:                                     # best effort: a status file must never stop a worker
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.status_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(pid=os.getpid(), worker=self.worker, ts=time.time(), **data)))
+            os.replace(tmp, self.status_path)
+        except OSError:
+            pass
+
+    def apply(self) -> dict | None:
+        """Re-read the override if it changed; returns the new effective caps when they changed, else None."""
+        try:
+            st = self.path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            stamp = "absent"
+        if stamp == self._seen:
+            return None
+        self._seen = stamp
+        if stamp == "absent":
+            override = {}
+        else:
+            try:
+                override = parse(self.path.read_text())
+            except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+                self._emit(status="rejected", error=f"{type(exc).__name__}: {exc}", caps=self.current)
+                return None
+        eff = _effective(self.base, override)
+        if eff == self.current:
+            self._emit(status="unchanged", source="override" if override else "config", caps=eff)
+            return None
+        for section, body in eff.items():
+            for key, v in body.items():
+                self.cfg.setdefault(section, {})[key] = copy.deepcopy(v)
+        self.current = eff
+        self._emit(status="applied", source="override" if override else "config", caps=eff)
+        return eff

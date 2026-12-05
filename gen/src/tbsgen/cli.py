@@ -261,7 +261,11 @@ def main(argv=None):
             cs = cs[: a.top]
         print(json.dumps(dict(ingested=len(P.ingest(cs))), ensure_ascii=False))
     elif a.cmd == "run":
+        from .livecaps import LiveCaps
+        caps = LiveCaps(P.cfg, P.store.root, P.store.event, worker=f"run:{','.join(sorted(a.stages)) if a.stages else 'all'}")
+
         def run_pass(stopping):
+            caps.apply()                    # <run>/limits.override.toml: job caps without a restart
             P.stopped_models.clear()
             result = P.run(a.max_steps, _ids(a.only), until=a.until, stages=a.stages, stopping=stopping,
                            poll_calib=a.loop is not None or a.stages is not None)
@@ -516,7 +520,10 @@ def _calib(P: Pipeline, a) -> int:
     only = _ids(a.only)
     interval = a.interval if a.interval is not None else float(P.cfg["calib"].get("watch_interval_s") or 120)
     t_end = time.time() + a.max_hours * 3600 if a.max_hours else None
+    from .livecaps import LiveCaps
+    caps = LiveCaps(P.cfg, P.store.root, P.store.event, worker="calib-watch")
     while True:
+        caps.apply()
         out = watch_tick(P, only)
         print(json.dumps(out, ensure_ascii=False), flush=True)
         running = [i for i, v in out["open"].items() if v["status"] == "waiting" and _running(P, i)]
