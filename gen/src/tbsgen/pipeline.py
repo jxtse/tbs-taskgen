@@ -81,6 +81,7 @@ class Pipeline:
         self._jev = None
         self.jev_transport = None           # tests inject a fake HTTP transport here
         self.stopped_models: set[str] = set()
+        self.live_caps = None               # livecaps.LiveCaps of a --loop worker: re-checked before every step
 
     # ------------------------------------------------------------------ helpers
     def client(self, role: str):
@@ -435,6 +436,8 @@ class Pipeline:
                     break
                 if not runnable(it):            # its status may have changed since the snapshot
                     continue
+                if self.live_caps is not None:
+                    self.live_caps.apply()      # a stat per step: a long pass still takes a new cap within seconds
                 if B.harden_needs_step(it):
                     polled.add(it.item_id)
                 elif it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:

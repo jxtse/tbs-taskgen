@@ -263,6 +263,8 @@ def main(argv=None):
     elif a.cmd == "run":
         from .livecaps import LiveCaps
         caps = LiveCaps(P.cfg, P.store.root, P.store.event, worker=f"run:{','.join(sorted(a.stages)) if a.stages else 'all'}")
+        if a.loop is not None:
+            P.live_caps = caps              # also between items: one pass over a long queue can take most of an hour
 
         def run_pass(stopping):
             caps.apply()                    # <run>/limits.override.toml: job caps without a restart

@@ -156,3 +156,30 @@ def test_run_loop_rereads_the_file_every_pass(tmp_path, monkeypatch):
     applied = [e for e in ev if e["kind"] == "live_caps" and e["status"] == "applied"]
     assert [e["caps"]["code"]["max_concurrent_agent_jobs"] for e in applied] == [7, 4]
     assert applied[0]["worker"] == "run:S5G"
+
+
+def test_a_long_pass_takes_a_new_cap_between_items(tmp_path, monkeypatch):
+    """One pass can step >1000 waiting items; the cap must change mid-pass, not at the next pass."""
+    P, it, fl = _agent_item(tmp_path, monkeypatch, _files(design=None), stage="S5G")
+    monkeypatch.setattr("tbsgen.stages_a.validate_spec", lambda s, c: [])
+    P.cfg["code"]["max_concurrent_agent_jobs"] = 0
+    P.live_caps = LiveCaps(P.cfg, P.store.root, P.store.event)
+    seen = []
+    real_step = Pipeline.step
+
+    def step(self, item):
+        seen.append(self.cfg["code"]["max_concurrent_agent_jobs"])
+        if len(seen) == 1:
+            _write(self.store.root, "[code]\nmax_concurrent_agent_jobs = 3\n")
+        return real_step(self, item)
+
+    monkeypatch.setattr(Pipeline, "step", step)
+    [b] = P.ingest([{"doi": "10.1/b", "title": "Other"}])
+    itb = P.store.item(b)
+    itb.p("fulltext.txt").write_text("paper")
+    write_json(itb.p("S3c_code.json"), {"ok": True, "pin": "p", "remote_dir": "/r/y"})
+    itb.state["stage"] = "S5G"
+    itb.save()
+    P.run(max_steps=2, until="S5G")
+    assert seen == [0, 3]                    # the second item of the same pass already sees the new cap
+    assert len(fl.calls) == 1

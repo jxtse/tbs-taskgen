@@ -1,7 +1,8 @@
 """Live job caps: change a few concurrency limits of a running `tbsgen run --loop` / `calib watch` worker without a
 restart (e.g. a night profile for the shared Opus route).
 
-The worker reads <run>/limits.override.toml at the start of every pass.  Only these keys are accepted:
+The worker reads <run>/limits.override.toml at the start of every pass and (run --loop) before every item step;
+an unchanged file costs one stat().  Only these keys are accepted:
 
     [code]
     max_concurrent_agent_jobs = 8                # shared S4c/S5G pool (stages with their own agent_job_caps excluded)

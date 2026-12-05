@@ -318,7 +318,7 @@ python = "python3"
 Agent 并发数乘以 `agent_memory_mb` 应在构建机可用内存以内，另给同机教师、审核作业及系统留出内存。
 校准同时受总上限和角色上限约束。按云沙箱容量设置 `glm`，按构建机剩余容量设置 `teacher` 和 `review`。
 
-运行中的 `run --loop` 和 `calib watch` 每一遍开始时读取 `$run_dir/limits.override.toml`，可在不重启 worker
+运行中的 `run --loop`（每处理一个条目前）和 `calib watch`（每一遍开始时）检查 `$run_dir/limits.override.toml`，可在不重启 worker
 的情况下调整作业上限（例如夜间放宽共用模型线路的并发）。文件只接受下面三个键，取值为 0–64 的整数；
 `max_concurrent_jobs_by_who` 按角色合并到 `config.toml` 的表上，未列出的角色保持原值。删除文件即在下一遍恢复
 `config.toml` 的值；文件无效时保留上一份有效值。调低上限不会中止运行中的作业，新作业等占用降到上限以下再启动。
