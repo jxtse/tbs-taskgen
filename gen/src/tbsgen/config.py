@@ -496,6 +496,11 @@ DEFAULTS: dict[str, Any] = {
         "student_agent": None,
         "teacher_model": "claude-opus-5-5",
         "teacher_agent": None,
+        # Claude Code --effort of the S9 agents.  2026-12-05 Richard: Opus (teacher, and S9R review via
+        # review.effort) runs at "high" (was hard-coded "max"); the DeepSeek student stays at "max" so student
+        # labels keep their meaning.
+        "student_effort": "max",
+        "teacher_effort": "high",
         "environment": None,
         # Launchers: scripts under harbor_root called as `./<launcher> run <job-config.json>`.  Unset -> the
         # manual launch uses Harbor directly, and allow_submit=true refuses to launch.
@@ -610,6 +615,7 @@ DEFAULTS: dict[str, Any] = {
         "launcher": None,                   # None = calib.teacher_launcher
         "jobs_dir": None,                   # None = calib.jobs_dir
         "est_usd_per_run": None,            # ledger reservation (stage S9R); None = calib.est_usd_per_run
+        "effort": None,                     # Claude Code --effort of the review agent; None = calib.teacher_effort
         "timeout_sec": 3600,                # agent timeout of the review task
         "max_revisions": 3,                 # review revisions per item; after the limit -> drop
         "allow_human": False,               # explicit opt-in: park for an operator instead of dropping

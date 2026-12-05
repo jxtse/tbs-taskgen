@@ -320,14 +320,38 @@ def _ref(import_path: str | None, builtin_key: str, builtin: str) -> dict:
     return {"import_path": import_path} if import_path else {builtin_key: builtin}
 
 
+def agent_effort(cfg: dict, who: str) -> str:
+    """Claude Code --effort of an S9 role: student (glm) calib.student_effort, teacher calib.teacher_effort, review
+    review.effort (None = the teacher's).  Works on the plain cfg and on review_cfg(cfg)."""
+    c = cfg["calib"]
+    if who == "glm":
+        return c.get("student_effort") or "max"
+    if who == "review":
+        return (cfg.get("review") or {}).get("effort") or c.get("teacher_effort") or "high"
+    return c.get("teacher_effort") or "high"
+
+
+def apply_current_effort(cfg: dict, who: str, conf: dict) -> bool:
+    """An unsent job config prepared before an effort change takes the current effort.  True if changed."""
+    changed = False
+    for a in conf.get("agents") or []:
+        kw = a.get("kwargs")
+        if isinstance(kw, dict) and "reasoning_effort" in kw and kw["reasoning_effort"] != agent_effort(cfg, who):
+            kw["reasoning_effort"] = agent_effort(cfg, who)
+            changed = True
+    return changed
+
+
 def job_config(cfg: dict, pkg: Path, who: str, job_name: str) -> dict:
     c = cfg["calib"]
     if who == "glm":
         agent = {**_ref(c.get("student_agent"), "name", c["harness"]), "model_name": c["student_model"],
-                 "kwargs": {"version": c["cc_version"], "reasoning_effort": "max"}, "env": dict(AGENT_ENV)}
+                 "kwargs": {"version": c["cc_version"], "reasoning_effort": agent_effort(cfg, who)},
+                 "env": dict(AGENT_ENV)}
     else:
         agent = {**_ref(c.get("teacher_agent"), "name", c["harness"]), "model_name": c["teacher_model"],
-                 "kwargs": {"version": c["cc_version"], "reasoning_effort": "max", "thinking_display": "summarized"},
+                 "kwargs": {"version": c["cc_version"], "reasoning_effort": agent_effort(cfg, who),
+                            "thinking_display": "summarized"},
                  "env": dict(AGENT_ENV)}
     hosts = [str(h) for h in role(c, who, "agent_allowed_hosts") or []]
     if hosts:
@@ -792,6 +816,7 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
                 a["extra_allowed_hosts"] = hosts
             else:
                 a.pop("extra_allowed_hosts", None)
+        apply_current_effort(cfg, rec["who"], conf)
         tmp = Path(rec["config"] + ".tmp")
         tmp.write_text(json.dumps(conf, indent=1))
         os.replace(tmp, rec["config"])                     # atomic: an interrupted write leaves the old config

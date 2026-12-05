@@ -414,6 +414,55 @@ def test_teacher_has_its_own_environment_hosts_and_launcher_root(tmp_path):
     assert t2["environment"]["import_path"] == "ext:E" and t2["agents"][0]["extra_allowed_hosts"] == ["h"]
 
 
+def test_s9_agent_effort_per_role(tmp_path):
+    from tbsgen import review
+    cfg = load_config(None, {"calib": {"jobs_dir": str(tmp_path / "jobs")}})
+    s = calib.job_config(cfg, tmp_path, "glm", "j")["agents"][0]["kwargs"]
+    t = calib.job_config(cfg, tmp_path, "teacher", "j")["agents"][0]["kwargs"]
+    r = calib.job_config(review.review_cfg(cfg), tmp_path, "review", "j")["agents"][0]["kwargs"]
+    # defaults: DeepSeek student max, Opus teacher and review high
+    assert (s["reasoning_effort"], t["reasoning_effort"], r["reasoning_effort"]) == ("max", "high", "high")
+    assert t["thinking_display"] == r["thinking_display"] == "summarized"
+    cfg2 = load_config(None, {"calib": {"jobs_dir": str(tmp_path / "jobs"), "student_effort": "high",
+                                        "teacher_effort": "medium"}, "review": {"effort": "max"}})
+    assert calib.job_config(cfg2, tmp_path, "glm", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "high"
+    assert calib.job_config(cfg2, tmp_path, "teacher", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "medium"
+    rc2 = review.review_cfg(cfg2)
+    assert calib.job_config(rc2, tmp_path, "review", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "max"
+    # review.effort unset -> the teacher's
+    cfg3 = load_config(None, {"calib": {"jobs_dir": str(tmp_path / "jobs"), "teacher_effort": "medium"}})
+    rc3 = review.review_cfg(cfg3)
+    assert calib.job_config(rc3, tmp_path, "review", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "medium"
+
+
+def test_unsent_job_takes_current_effort(tmp_path):
+    """A job config prepared before an effort change is sent with the current effort; the student keeps max."""
+    P, [iid], counter, _ = _env(tmp_path, allow_submit=False)
+    P.run(only=[iid])
+    [rec] = _runs(P, iid)
+    assert rec["state"] == "intent" and rec["who"] == "glm"
+    conf = json.loads(Path(rec["config"]).read_text())
+    assert conf["agents"][0]["kwargs"]["reasoning_effort"] == "max"
+    conf["agents"][0]["kwargs"]["reasoning_effort"] = "low"          # prepared under another setting
+    Path(rec["config"]).write_text(json.dumps(conf))
+    P2 = Pipeline(load_config(None, dict(P.cfg, calib=dict(P.cfg["calib"], allow_submit=True))), clients={})
+    P2.run(only=[iid])
+    [launched] = _runs(P2, iid)
+    assert launched["state"] == "launched" and counter.exists()
+    assert json.loads(Path(launched["config"]).read_text())["agents"][0]["kwargs"]["reasoning_effort"] == "max"
+    # teacher: an unsent intent written with max goes out at high
+    rec = dict(launched, who="teacher", state="intent", job_name=launched["job_name"] + "-t", submitted=False)
+    for k in ("ledger_call", "launch_attempted", "started_ts", "launched_ts"):
+        rec.pop(k, None)
+    conf = json.loads(Path(launched["config"]).read_text())
+    conf["agents"][0]["kwargs"]["reasoning_effort"] = "max"
+    conf["job_name"] = rec["job_name"]
+    rec["config"] = launched["config"][:-5] + "-t.json"
+    Path(rec["config"]).write_text(json.dumps(conf))
+    out = calib.launch(P2.cfg, rec, P2.ledger, lambda r: None, started=False)
+    assert json.loads(Path(out["config"]).read_text())["agents"][0]["kwargs"]["reasoning_effort"] == "high"
+
+
 def test_teacher_launch_rewrites_its_own_hosts(tmp_path):
     P, [iid], counter, jobs = _env(tmp_path, teacher_agent_allowed_hosts=["teacher.example"])
     P.run(only=[iid])
