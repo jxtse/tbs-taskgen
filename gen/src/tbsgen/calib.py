@@ -331,6 +331,17 @@ def agent_effort(cfg: dict, who: str) -> str:
     return c.get("teacher_effort") or "high"
 
 
+def apply_current_effort(cfg: dict, who: str, conf: dict) -> bool:
+    """An unsent job config prepared before an effort change takes the current effort.  True if changed."""
+    changed = False
+    for a in conf.get("agents") or []:
+        kw = a.get("kwargs")
+        if isinstance(kw, dict) and "reasoning_effort" in kw and kw["reasoning_effort"] != agent_effort(cfg, who):
+            kw["reasoning_effort"] = agent_effort(cfg, who)
+            changed = True
+    return changed
+
+
 def job_config(cfg: dict, pkg: Path, who: str, job_name: str) -> dict:
     c = cfg["calib"]
     if who == "glm":
@@ -805,9 +816,7 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
                 a["extra_allowed_hosts"] = hosts
             else:
                 a.pop("extra_allowed_hosts", None)
-            # an unsent job takes the current effort (configs prepared before an effort change)
-            if isinstance(a.get("kwargs"), dict) and "reasoning_effort" in a["kwargs"]:
-                a["kwargs"]["reasoning_effort"] = agent_effort(cfg, rec["who"])
+        apply_current_effort(cfg, rec["who"], conf)
         tmp = Path(rec["config"] + ".tmp")
         tmp.write_text(json.dumps(conf, indent=1))
         os.replace(tmp, rec["config"])                     # atomic: an interrupted write leaves the old config

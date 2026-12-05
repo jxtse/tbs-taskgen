@@ -1180,6 +1180,8 @@ def manual_launch(P, it, job, attempt):
             stale = calib.bind_launch_task(cfg, it.dir, rec, conf)
         if stale:
             raise ValueError(stale)
+        if calib.apply_current_effort(cfg, rec["who"], conf):   # prepared before an effort change
+            write_json(Path(rec["config"]), conf)
         why = calib.network_problem(cfg, Path(rec["task"]), conf) or _slots_full(P, job, rec["who"])
         if why or _cap_reached(P) is not None:
             raise ValueError(why or "run budget exhausted")

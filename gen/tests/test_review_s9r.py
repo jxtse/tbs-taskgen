@@ -2520,6 +2520,31 @@ def test_old_review_intent_adds_worker_hash_before_submission(tmp_path, manual):
     assert submitted["agents"][0]["env"]["TBSGEN_REVIEW_TASK_SHA"] == rec["review_task_sha"]
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_old_review_intent_takes_current_effort(tmp_path, manual):
+    from tbsgen import stages_b
+
+    P, iid, jobs = _env(tmp_path, allow_submit=False, remote_launchers=None)
+    it = P.store.item(iid)
+    it.state.update(review_round=1, calib_label="hard")
+    it.goto("S9R", "calibrated")
+    stages_b.s9r(P, it)
+    [rec] = _runs(P, iid, "review")
+    config = Path(rec["config"])
+    conf = read_json(config)
+    assert conf["agents"][0]["kwargs"]["reasoning_effort"] == "high"
+    conf["agents"][0]["kwargs"]["reasoning_effort"] = "max"          # prepared before the change
+    write_json(config, conf)
+    if manual:
+        stages_b.manual_launch(P, it, rec["job_name"], rec["attempt"])
+    else:
+        P.cfg["calib"]["allow_submit"] = True
+        it.goto("S9R", "enable submission")
+        stages_b.s9r(P, it)
+    submitted = read_json(jobs / rec["job_name"] / "config.json")
+    assert submitted["agents"][0]["kwargs"]["reasoning_effort"] == "high"
+
+
 def test_migration_of_eight_unsubmitted_intents_holds_no_slots(tmp_path):
     from tbsgen import calib, stages_b
 
