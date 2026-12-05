@@ -320,16 +320,26 @@ def _ref(import_path: str | None, builtin_key: str, builtin: str) -> dict:
     return {"import_path": import_path} if import_path else {builtin_key: builtin}
 
 
+def agent_effort(cfg: dict, who: str) -> str:
+    """Claude Code --effort of an S9 role: student (glm) calib.student_effort, teacher calib.teacher_effort, review
+    review.effort (None = the teacher's).  Works on the plain cfg and on review_cfg(cfg)."""
+    c = cfg["calib"]
+    if who == "glm":
+        return c.get("student_effort") or "max"
+    if who == "review":
+        return (cfg.get("review") or {}).get("effort") or c.get("teacher_effort") or "high"
+    return c.get("teacher_effort") or "high"
+
+
 def job_config(cfg: dict, pkg: Path, who: str, job_name: str) -> dict:
     c = cfg["calib"]
     if who == "glm":
         agent = {**_ref(c.get("student_agent"), "name", c["harness"]), "model_name": c["student_model"],
-                 "kwargs": {"version": c["cc_version"], "reasoning_effort": c.get("student_effort") or "max"},
+                 "kwargs": {"version": c["cc_version"], "reasoning_effort": agent_effort(cfg, who)},
                  "env": dict(AGENT_ENV)}
     else:
-        # teacher and review (review_cfg maps review.effort onto teacher_effort)
         agent = {**_ref(c.get("teacher_agent"), "name", c["harness"]), "model_name": c["teacher_model"],
-                 "kwargs": {"version": c["cc_version"], "reasoning_effort": c.get("teacher_effort") or "high",
+                 "kwargs": {"version": c["cc_version"], "reasoning_effort": agent_effort(cfg, who),
                             "thinking_display": "summarized"},
                  "env": dict(AGENT_ENV)}
     hosts = [str(h) for h in role(c, who, "agent_allowed_hosts") or []]
@@ -795,6 +805,9 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
                 a["extra_allowed_hosts"] = hosts
             else:
                 a.pop("extra_allowed_hosts", None)
+            # an unsent job takes the current effort (configs prepared before an effort change)
+            if isinstance(a.get("kwargs"), dict) and "reasoning_effort" in a["kwargs"]:
+                a["kwargs"]["reasoning_effort"] = agent_effort(cfg, rec["who"])
         tmp = Path(rec["config"] + ".tmp")
         tmp.write_text(json.dumps(conf, indent=1))
         os.replace(tmp, rec["config"])                     # atomic: an interrupted write leaves the old config
