@@ -120,6 +120,7 @@ def review_cfg(cfg: dict) -> dict:
     c["jobs_dir"] = r.get("jobs_dir") or src["jobs_dir"]
     c["est_usd_per_run"] = float(r.get("est_usd_per_run") if r.get("est_usd_per_run") is not None
                                  else src["est_usd_per_run"])
+    c["teacher_effort"] = r.get("effort") or src.get("teacher_effort")
     return out
 
 

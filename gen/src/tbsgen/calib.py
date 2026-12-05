@@ -324,10 +324,13 @@ def job_config(cfg: dict, pkg: Path, who: str, job_name: str) -> dict:
     c = cfg["calib"]
     if who == "glm":
         agent = {**_ref(c.get("student_agent"), "name", c["harness"]), "model_name": c["student_model"],
-                 "kwargs": {"version": c["cc_version"], "reasoning_effort": "max"}, "env": dict(AGENT_ENV)}
+                 "kwargs": {"version": c["cc_version"], "reasoning_effort": c.get("student_effort") or "max"},
+                 "env": dict(AGENT_ENV)}
     else:
+        # teacher and review (review_cfg maps review.effort onto teacher_effort)
         agent = {**_ref(c.get("teacher_agent"), "name", c["harness"]), "model_name": c["teacher_model"],
-                 "kwargs": {"version": c["cc_version"], "reasoning_effort": "max", "thinking_display": "summarized"},
+                 "kwargs": {"version": c["cc_version"], "reasoning_effort": c.get("teacher_effort") or "high",
+                            "thinking_display": "summarized"},
                  "env": dict(AGENT_ENV)}
     hosts = [str(h) for h in role(c, who, "agent_allowed_hosts") or []]
     if hosts:

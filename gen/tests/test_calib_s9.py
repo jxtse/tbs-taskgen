@@ -414,6 +414,27 @@ def test_teacher_has_its_own_environment_hosts_and_launcher_root(tmp_path):
     assert t2["environment"]["import_path"] == "ext:E" and t2["agents"][0]["extra_allowed_hosts"] == ["h"]
 
 
+def test_s9_agent_effort_per_role(tmp_path):
+    from tbsgen import review
+    cfg = load_config(None, {"calib": {"jobs_dir": str(tmp_path / "jobs")}})
+    s = calib.job_config(cfg, tmp_path, "glm", "j")["agents"][0]["kwargs"]
+    t = calib.job_config(cfg, tmp_path, "teacher", "j")["agents"][0]["kwargs"]
+    r = calib.job_config(review.review_cfg(cfg), tmp_path, "review", "j")["agents"][0]["kwargs"]
+    # defaults: DeepSeek student max, Opus teacher and review high
+    assert (s["reasoning_effort"], t["reasoning_effort"], r["reasoning_effort"]) == ("max", "high", "high")
+    assert t["thinking_display"] == r["thinking_display"] == "summarized"
+    cfg2 = load_config(None, {"calib": {"jobs_dir": str(tmp_path / "jobs"), "student_effort": "high",
+                                        "teacher_effort": "medium"}, "review": {"effort": "max"}})
+    assert calib.job_config(cfg2, tmp_path, "glm", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "high"
+    assert calib.job_config(cfg2, tmp_path, "teacher", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "medium"
+    rc2 = review.review_cfg(cfg2)
+    assert calib.job_config(rc2, tmp_path, "review", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "max"
+    # review.effort unset -> the teacher's
+    cfg3 = load_config(None, {"calib": {"jobs_dir": str(tmp_path / "jobs"), "teacher_effort": "medium"}})
+    rc3 = review.review_cfg(cfg3)
+    assert calib.job_config(rc3, tmp_path, "review", "j")["agents"][0]["kwargs"]["reasoning_effort"] == "medium"
+
+
 def test_teacher_launch_rewrites_its_own_hosts(tmp_path):
     P, [iid], counter, jobs = _env(tmp_path, teacher_agent_allowed_hosts=["teacher.example"])
     P.run(only=[iid])
