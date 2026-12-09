@@ -122,6 +122,12 @@ def daily_report(P, day: str | None = None) -> Path:
              "## 条目状态", "", "| 状态 | 数 |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(st["by_status"].items())]
     lines += ["", f"待人工核实的远端作业（remote_unknown）：{st['remote_unknown']}"]
+    rt = st.get("retry") or {}
+    if rt.get("waiting") or rt.get("exhausted"):
+        lines += ["", "## 自动重试（retry.py）", ""]
+        lines += [f"- 等待自动重试：{k} {v}" for k, v in sorted(rt.get("waiting", {}).items())] or ["- 等待自动重试：无"]
+        lines += [f"- 已放弃（需人工）：{k} {v}" for k, v in sorted(rt.get("exhausted", {}).items())] or ["- 已放弃：无"]
+        lines.append(f"- 今日已用的付费重试：{rt.get('paid_today', 0)}")
     lines += ["", "## 当前阶段 × 状态", "", "| 阶段/状态 | 数 |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(st["by_stage"].items())]
     lines += ["", "## 丢弃 / 暂停 / 暂存原因", "", "| 原因 | 数 |", "|---|---|"]
