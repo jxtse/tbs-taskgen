@@ -1266,7 +1266,10 @@ def trial_cost(trial: Path, model: str | None, prices: dict, r: dict | None = No
     # which can be several times the provider's actual charge.  A model whose prices entry sets prefer_tokens = true
     # is priced from its token usage even when Harbor reported a cost (the reported figure is kept as reported_usd).
     p = (prices.get(model) or prices.get(model.split(":")[0]) or {}) if model else {}
-    if model and usage and p.get("prefer_tokens"):
+    # Only when the entry really carries rates and the usage really counts tokens: a flag-only entry or an all-zero
+    # usage (e.g. a stream message with "usage": {}) must not turn a positive reported cost into $0.
+    if (model and p.get("prefer_tokens") and "in" in p and "out" in p
+            and usage and any(int(v or 0) > 0 for v in usage.values())):
         return dict(cost_usd=round(price_usd(prices, model, usage), 4), cost_kind="tokens", cost_source=src,
                     usage=usage, **({"reported_usd": float(cost)} if cost is not None else {}))
     if cost is not None:
