@@ -974,3 +974,17 @@ def test_prefer_tokens_overrides_reported_cost(tmp_path):
     assert abs(c["cost_usd"] - (0.5 * 1.0 + 0.5 * 0.1 + 1.0 * 4.0)) < 1e-9
     c = calib.trial_cost(t, "glm-5.3", PRICES)                     # no prefer_tokens: reported cost still wins
     assert c["cost_kind"] == "reported" and c["cost_usd"] == 12.5
+
+
+def test_prefer_tokens_needs_rates_and_nonzero_usage(tmp_path):
+    t = _trial(tmp_path / "j", reward=1.0, cost=12.5, tokens=(1_000_000, 0, 100))
+    c = calib.trial_cost(t, "ds", {"ds": {"prefer_tokens": True}})            # flag-only entry: no rates
+    assert c["cost_kind"] == "reported" and c["cost_usd"] == 12.5
+    t0 = tmp_path / "j0" / "trial__a"
+    (t0 / "agent").mkdir(parents=True)
+    (t0 / "result.json").write_text(json.dumps({"agent_result": {"cost_usd": 3.0}}))
+    (t0 / "agent" / "claude-code.txt").write_text(json.dumps(
+        {"type": "assistant", "message": {"id": "m1", "usage": {}}}) + "\n")
+    prices = {"ds": {"in": 1.0, "out": 4.0, "prefer_tokens": True}}
+    c = calib.trial_cost(t0, "ds", prices)                                    # all-zero usage
+    assert c["cost_kind"] == "reported" and c["cost_usd"] == 3.0
