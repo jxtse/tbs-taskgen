@@ -3,6 +3,11 @@
 
 Injected into every generated task as tests/_metrics.py (dense sub-scores for closeness analysis).
 
+v0.5: the grader reads outputs as root with ordinary open(), which follows symlinks, so an output that is a link to
+a verifier-only file (truth under /tests, logs) would be scored as the agent's own result.  strip_links() removes
+every link leaving the output directory, every special file and every multiply-linked file: after each scored run
+(run_solution) and, from test.sh, on the uploaded /app/output before pytest.
+
 v0.4: run_solution() starts the agent program in its own session and, after every call (and on timeout), kills
 its process group and every remaining process of the sandbox uid, so it cannot leave a detached process behind
 (S9R review of e2e-prod-20261109: a daemon left by the CLI rewrote /logs/verifier/reward.txt to 1 after pytest).
@@ -584,6 +589,42 @@ def _seal_tree(d, ino=None):
     return f"output holds links / special files: {bad[:3]}" if bad else None
 
 
+
+def strip_links(d):
+    """Scored outputs must be plain files written by the run: remove every symlink whose resolved target is outside
+    `d`, every special file and every multiply-linked regular file under `d` (the grader reads them as root, so a link
+    could point at verifier-only files).  `d` itself is replaced by an empty directory if it is a link."""
+    import stat
+    removed = []
+    if os.path.islink(d):
+        os.unlink(d)
+        os.mkdir(d, 0o755)
+        return [d]
+    if not os.path.isdir(d):
+        return removed
+    real = os.path.realpath(d)
+    for root, dirs, files in os.walk(d, followlinks=False):
+        for name in list(dirs) + files:
+            q = os.path.join(root, name)
+            try:
+                st = os.lstat(q)
+            except OSError:
+                continue
+            bad = False
+            if stat.S_ISLNK(st.st_mode):
+                bad = not os.path.realpath(q).startswith(real + os.sep)
+            elif stat.S_ISREG(st.st_mode):
+                bad = st.st_nlink > 1
+            elif not stat.S_ISDIR(st.st_mode):
+                bad = True
+            if bad:
+                try:
+                    os.unlink(q)
+                    removed.append(q)
+                except OSError:
+                    pass
+    return removed
+
 def _run_once(entry, input_dir, out, timeout_sec, sb, home=None):
     """One run of the agent program in its own session.  stdout/stderr go to files (a detached child holding a
     pipe cannot stall the verifier); afterwards the whole process group and every process of the sandbox uid are
@@ -715,6 +756,9 @@ def run_solution(timeout_sec, input_dir=HIDDEN, entry=ENTRY):
     want = n_rep > 1 and sb is not None and left_budget() > 0
     before = timed(_state_snapshot, sb[0], keep, time.time() + left_budget()) if want else None
     rc, err, sec, left = _run_once(entry, input_dir, out, t_first if math.isfinite(t_first) else None, sb)
+    _stripped = strip_links(out)                      # outputs must be plain files of this run
+    if _stripped:
+        err = (err + f"\nremoved links / special files from the output: {_stripped[:3]}")[-4000:]
     _SCORED_SPENT[0] += sec
     times, why = [sec], None
     if n_rep > 1 and rc == 0 and not left:
@@ -806,6 +850,8 @@ def finalize_reward(pytest_rc, path=None):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--finalize-reward":
         print("reward", finalize_reward(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--strip-links":
+        print("stripped", strip_links(sys.argv[2]))
     elif len(sys.argv) == 2 and sys.argv[1] == "--reap":
         print("left", _reap_nonroot())
     elif len(sys.argv) == 2 and sys.argv[1] == "--speed-bench":

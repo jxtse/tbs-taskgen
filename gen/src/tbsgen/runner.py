@@ -110,6 +110,7 @@ set -uo pipefail
 mkdir -p /logs/verifier
 cd /tests
 python /tests/_metrics.py --reap >/dev/null 2>&1
+python /tests/_metrics.py --strip-links /app/output
 rm -rf /logs/verifier/reward.txt /logs/verifier/reward.json /logs/verifier/metrics.jsonl
 python -m pytest -q -p no:cacheprovider /tests/test_outputs.py
 rc=$?
