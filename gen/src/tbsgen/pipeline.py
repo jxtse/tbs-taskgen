@@ -525,13 +525,18 @@ class Pipeline:
 
     def status(self) -> dict:
         from collections import Counter
+        from . import pools
         items = self.store.items()
-        return dict(n=len(items), by_status=dict(Counter(i.state["status"] for i in items)),
-                    by_stage=dict(Counter(f"{i.state['stage']}/{i.state['status']}" for i in items)),
-                    reasons=dict(Counter(i.state.get("reason") for i in items if i.state.get("reason"))),
-                    remote_unknown=sum(r.get("state") == "remote_unknown" and r.get("outcome") is None
-                                       for i in items for directory in ("calib", "review")
-                                       for r in read_json(i.p(directory, "runs.json"), []))
-                                   + sum(read_json(i.p(stage, "run.json"), {}).get("state") == "remote_unknown"
-                                         for i in items for stage in AGENT_STAGES),
-                    ledger_today=self.ledger.summary(today()), window_caps=self.ledger.window_usage())
+        out = dict(n=len(items), by_status=dict(Counter(i.state["status"] for i in items)),
+                   by_stage=dict(Counter(f"{i.state['stage']}/{i.state['status']}" for i in items)),
+                   reasons=dict(Counter(i.state.get("reason") for i in items if i.state.get("reason"))),
+                   remote_unknown=sum(r.get("state") == "remote_unknown" and r.get("outcome") is None
+                                      for i in items for directory in ("calib", "review")
+                                      for r in read_json(i.p(directory, "runs.json"), []))
+                                  + sum(read_json(i.p(stage, "run.json"), {}).get("state") == "remote_unknown"
+                                        for i in items for stage in AGENT_STAGES),
+                   ledger_today=self.ledger.summary(today()), window_caps=self.ledger.window_usage())
+        # [concurrency]: per-pool used / cap, used by role and the items queued on it (only when configured)
+        if pools.enabled(self.cfg):
+            out["pools"] = pools.usage(self)
+        return out

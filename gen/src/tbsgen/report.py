@@ -138,6 +138,13 @@ def daily_report(P, day: str | None = None) -> Path:
               "价格为占位值（config.py models.prices），以实际账单为准。"]
     lines += ["", "## 熔断"]
     lines += [f"- {x['model']}: {x['reason']}" for x in led["breakers_open"]] or ["- 无"]
+    if st.get("pools"):                     # [concurrency]: per-pool usage
+        lines += ["", "## 并发池", "", "| 池 | 已用/上限 | 按角色 | 预留 | 排队 |", "|---|---|---|---|---|"]
+        for name, pool in sorted(st["pools"].items()):
+            cap = pool["cap"] or "∞"
+            by = ", ".join(f"{role} {n}" for role, n in sorted(pool["by_role"].items())) or "–"
+            reserve = ", ".join(f"{role} {n}" for role, n in sorted(pool["reserve"].items())) or "–"
+            lines.append(f"| {name} | {pool['used']}/{cap} | {by} | {reserve} | {pool['queued']} |")
     lines += ["", "## 待人工提交的校准与审核作业"]
     commands = []
     for it in P.store.items():

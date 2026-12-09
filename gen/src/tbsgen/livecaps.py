@@ -2,9 +2,13 @@
 restart (e.g. a night profile for the shared Opus route).
 
 The worker reads <run>/limits.override.toml at the start of every pass and (run --loop) before every item step;
-an unchanged file costs one stat().  Only these keys are accepted:
+an unchanged file costs one stat().  These keys are accepted:
 
-    [code]
+    [concurrency.pools.opus]
+    cap = 8                         # provider pool size (0 = unlimited)
+    reserve = { teacher = 2 }       # merged over config.toml's reserves (other roles keep theirs)
+
+    [code]                          # older per-module caps, still honoured for runs without [concurrency]
     max_concurrent_agent_jobs = 8                # shared S4c/S5G pool (stages with their own agent_job_caps excluded)
     [calib]
     max_concurrent_jobs = 16                     # all S9 / S9R jobs
@@ -30,6 +34,8 @@ from pathlib import Path
 FILE_NAME = "limits.override.toml"
 MAX_CAP = 64
 ALLOWED = {"code": ("max_concurrent_agent_jobs",), "calib": ("max_concurrent_jobs", "max_concurrent_jobs_by_who")}
+#: [concurrency.pools.<name>] keys
+POOL_KEYS = ("cap", "reserve")
 
 
 def _cap(v, where: str):
@@ -38,11 +44,38 @@ def _cap(v, where: str):
     return v
 
 
+def _pool(body, name: str) -> dict:
+    if not isinstance(body, dict):
+        raise ValueError(f"concurrency.pools.{name} must be a table")
+    out: dict = {}
+    for key, v in body.items():
+        if key not in POOL_KEYS:
+            raise ValueError(f"unsupported key concurrency.pools.{name}.{key}")
+        if key == "reserve":
+            if not isinstance(v, dict):
+                raise ValueError(f"concurrency.pools.{name}.reserve must be a table")
+            v = {str(who): _cap(n, f"concurrency.pools.{name}.reserve.{who}") for who, n in v.items()}
+        else:
+            v = _cap(v, f"concurrency.pools.{name}.cap")
+        out[key] = v
+    if not out:
+        raise ValueError(f"concurrency.pools.{name} has no cap or reserve")
+    return out
+
+
 def parse(text: str) -> dict:
     """The override table, validated (ValueError on any unknown key or bad value)."""
     data = tomllib.loads(text)
     out: dict = {}
     for section, body in data.items():
+        if section == "concurrency":
+            if not isinstance(body, dict) or set(body) - {"pools"}:
+                raise ValueError("unsupported key under [concurrency] (only [concurrency.pools.<name>])")
+            pools = body.get("pools") or {}
+            if not isinstance(pools, dict) or not pools:
+                raise ValueError("[concurrency] needs at least one [concurrency.pools.<name>] table")
+            out["concurrency"] = {"pools": {str(n): _pool(b, str(n)) for n, b in pools.items()}}
+            continue
         if section not in ALLOWED or not isinstance(body, dict):
             raise ValueError(f"unsupported section [{section}]")
         for key, v in body.items():
@@ -61,6 +94,15 @@ def parse(text: str) -> dict:
 def _effective(base: dict, override: dict) -> dict:
     eff = copy.deepcopy(base)
     for section, body in override.items():
+        if section == "concurrency":
+            for name, pool in (body.get("pools") or {}).items():
+                cur = eff.setdefault("concurrency", {}).setdefault("pools", {}).setdefault(name, {"cap": 0,
+                                                                                               "reserve": {}})
+                if "cap" in pool:
+                    cur["cap"] = pool["cap"]
+                if "reserve" in pool:
+                    cur["reserve"] = {**(cur.get("reserve") or {}), **pool["reserve"]}
+            continue
         for key, v in body.items():
             if key == "max_concurrent_jobs_by_who":
                 eff[section][key] = {**(eff[section].get(key) or {}), **v}
@@ -80,6 +122,8 @@ class LiveCaps:
         self.worker = worker
         # the config.toml values this process started with: what a missing file means
         self.base = {s: {k: copy.deepcopy(cfg.get(s, {}).get(k)) for k in keys} for s, keys in ALLOWED.items()}
+        if isinstance(cfg.get("concurrency"), dict) and cfg["concurrency"]:
+            self.base["concurrency"] = copy.deepcopy(cfg["concurrency"])
         self.current = copy.deepcopy(self.base)
         self._seen = None          # (mtime_ns, size) of the last file version handled, or "absent"
 
@@ -104,11 +148,14 @@ class LiveCaps:
         if stamp == self._seen:
             return None
         self._seen = stamp
-        if stamp == "absent":
-            override = {}
-        else:
+        override: dict = {}
+        if stamp != "absent":
             try:
                 override = parse(self.path.read_text())
+                if "concurrency" in override and not (self.base.get("concurrency") or {}).get("pools"):
+                    # a pool override for a run that does not configure [concurrency]: switching the run into pool
+                    # mode is a config.toml change (it replaces the old caps), never a live tweak
+                    raise ValueError("concurrency.pools.* needs a [concurrency] section in config.toml")
             except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
                 self._emit(status="rejected", error=f"{type(exc).__name__}: {exc}", caps=self.current)
                 return None
@@ -117,6 +164,11 @@ class LiveCaps:
             self._emit(status="unchanged", source="override" if override else "config", caps=eff)
             return None
         for section, body in eff.items():
+            if section == "concurrency":
+                # the effective [concurrency] table (config.toml's, plus the file's cap/reserve changes); a pool the
+                # config did not have is introduced here, and pools.config() fills the documented defaults
+                self.cfg["concurrency"] = copy.deepcopy(body)
+                continue
             for key, v in body.items():
                 self.cfg.setdefault(section, {})[key] = copy.deepcopy(v)
         self.current = eff
