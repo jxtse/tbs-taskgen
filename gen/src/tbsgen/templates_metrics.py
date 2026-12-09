@@ -762,7 +762,9 @@ def run_solution(timeout_sec, input_dir=HIDDEN, entry=ENTRY):
     _SCORED_SPENT[0] += sec
     times, why = [sec], None
     if n_rep > 1 and rc == 0 and not left:
-        if sb is None:
+        if _stripped:     # the run left links / special files in its output: never time repeats against it
+            why = f"output held links / special files (removed before scoring): {_stripped[:3]}"
+        elif sb is None:
             why = "not sandboxed (no root): single run"
         elif before is None or left_budget() < sec * (n_rep - 1) * 1.2:
             why = f"first run {sec:.1f}s: repeats would exceed the {TIMING_BUDGET_SEC:.0f}s timing budget"
