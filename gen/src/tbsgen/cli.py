@@ -70,9 +70,10 @@ from . import calib
 from .budget import BudgetStop
 from .config import load_config
 from .models import ModelError, TeacherClient
-from .pipeline import DEFAULT_RESUME_REASONS, Pipeline, parse_stages
+from .pipeline import DEFAULT_RESUME_REASONS, Pipeline, parse_stages, stage_name_ids, until_stage
 from .report import daily_report, throughput
-from .state import STAGES, read_json, write_json
+from .stages import reset_id
+from .state import read_json, write_json
 
 
 def _pipeline(a, overrides=None) -> Pipeline:
@@ -100,14 +101,16 @@ def main(argv=None):
         if name in ("run", "fetch"):
             s.add_argument("--loop", type=float, metavar="SECONDS")
         if name == "run":
-            s.add_argument("--stages", type=parse_stages)
+            s.add_argument("--stages", type=_stages_arg)
             s.add_argument("--max-steps", type=int, default=10000)
             s.add_argument("--only", default="")
-            s.add_argument("--until", default=None, choices=STAGES,
-                           help="last stage to run (e.g. S4): later stages are not started, nothing is paused")
+            s.add_argument("--until", default=None, type=_until_arg,
+                           help="last stage to run (e.g. S4, or the module/phase name 'probe'): later stages are "
+                                "not started, nothing is paused")
         if name == "resume":
             s.add_argument("--only", default="", help="ID[,ID]: just these items")
-            s.add_argument("--stage", default="", help="STAGE[,STAGE]: just items paused at these stages")
+            s.add_argument("--stage", default="", type=_stage_ids_arg,
+                           help="STAGE[,STAGE] or module/phase name: just items paused at these stages")
             s.add_argument("--reason", default=",".join(DEFAULT_RESUME_REASONS),
                            help="reason prefixes (comma-separated)")
         if name == "taskimage":
@@ -175,7 +178,8 @@ def main(argv=None):
             s.add_argument("--item", default=None)
         if name == "reset":
             s.add_argument("--item", required=True)
-            s.add_argument("--stage", required=True)
+            s.add_argument("--stage", required=True, type=_reset_arg,
+                           help="STAGE or a module name that covers exactly one stage (e.g. package)")
             s.add_argument("--regen", action="store_true")
         if name == "remote":
             s.add_argument("action", choices=["deploy", "status"])
@@ -284,7 +288,7 @@ def main(argv=None):
         reasons = tuple(x.strip() for x in a.reason.split(",") if x.strip())
         if not reasons:
             sys.exit("tbsgen resume: --reason needs at least one prefix")
-        print(json.dumps(dict(resumed=P.resume(reasons, only=_ids(a.only), stages=_ids(a.stage))),
+        print(json.dumps(dict(resumed=P.resume(reasons, only=_ids(a.only), stages=a.stage or None)),
                          ensure_ascii=False))
     elif a.cmd == "calib":
         return _calib(P, a)
@@ -472,6 +476,42 @@ def _worker_loop(root, interval, run_pass):
 
 def _ids(v: str) -> list[str] | None:
     return [x.strip() for x in (v or "").split(",") if x.strip()] or None
+
+
+def _arg_error(exc: ValueError):
+    raise argparse.ArgumentTypeError(str(exc))
+
+
+def _stages_arg(value: str) -> set[str]:
+    """`run --stages`: worker groups, stage ids and module/phase names (a group name wins)."""
+    try:
+        return parse_stages(value)
+    except ValueError as e:
+        return _arg_error(e)
+
+
+def _until_arg(value: str) -> str:
+    """`run --until`: an internal stage id, or a module/phase name mapped to its last stage."""
+    try:
+        return until_stage(value)
+    except ValueError as e:
+        return _arg_error(e)
+
+
+def _stage_ids_arg(value: str) -> list[str]:
+    """`resume --stage`: stage ids and module/phase names, expanded to their ids."""
+    try:
+        return stage_name_ids(value)
+    except ValueError as e:
+        return _arg_error(e)
+
+
+def _reset_arg(value: str) -> str:
+    """`reset --stage`: one stage id, or a module name that covers exactly one stage."""
+    try:
+        return reset_id(value)
+    except ValueError as e:
+        return _arg_error(e)
 
 
 def _calib(P: Pipeline, a) -> int:

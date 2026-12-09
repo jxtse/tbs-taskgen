@@ -15,6 +15,7 @@ import traceback
 from pathlib import Path
 
 from . import blocklist, intake, prereview_flow, screen_jev, stages_a as A, stages_b as B, taskimage
+from . import stages as registry
 from .budget import EXCLUDE_UNSTARTED_JOBS, BudgetStop, Ledger, harden_scope, today, variant_scope
 from .calib import migrate_manual_commands, pending_launcher
 from .config import resolve_role
@@ -45,15 +46,55 @@ STAGE_GROUPS = {
 
 
 def parse_stages(value: str) -> set[str]:
+    """A `--stages` list: worker group names, internal ids, and (since the stage registry) module and phase
+    names.
+
+    A worker group name always wins, because the production drivers pass the same words with the group meaning:
+    `--stages intake,code` is the supply + code worker (S1..S4 and S3b/S3c), not modules 01-04.  Module and phase
+    names are looked up only when the word is not a group name, so `--stages screen` is `S2a,S2` and
+    `--stages verify` is S6A_run..S8.  Legacy ids (module 07's S5 and S6A) are included: a worker given
+    `--stages author` also picks up items an earlier run left at S5 or S6A.
+    """
     selected = set()
     for name in map(str.strip, value.split(",")):
         if name in STAGE_GROUPS:
             selected.update(STAGE_GROUPS[name])
         elif name in HANDLERS:
             selected.add(name)
+        elif _known(name):
+            selected.update(registry.ids_of(name))
         else:
-            raise ValueError(f"unknown worker stage or group: {name!r}")
+            raise ValueError(f"unknown worker stage, group or module: {name!r}")
     return selected
+
+
+def _known(name: str) -> bool:
+    try:
+        registry.ids_of(name)
+    except ValueError:
+        return False
+    return True
+
+
+def until_stage(value: str) -> str:
+    """`run --until`: an internal id or a module/phase name, mapped to the last internal id it covers."""
+    if value in STAGES:
+        return value
+    if not _known(value):
+        raise ValueError(f"unknown stage or module: {value!r}")
+    return registry.until_id(value)
+
+
+def stage_name_ids(value: str) -> list[str]:
+    """A `resume --stage` list: internal ids and module/phase names expanded to their ids."""
+    out: list[str] = []
+    for name in map(str.strip, value.split(",")):
+        if not name:
+            continue
+        if not _known(name):
+            raise ValueError(f"unknown stage or module: {name!r}")
+        out.extend(sorted(registry.ids_of(name), key=registry.order_key))
+    return out
 
 
 def _stage_pos(stage: str) -> float:
@@ -363,7 +404,7 @@ class Pipeline:
     def run(self, max_steps: int = 10000, only: list[str] | None = None, until: str | None = None,
             stages: set[str] | None = None, stopping=None, poll_calib=False) -> dict:
         """until: last stage to run (e.g. "S4"); items that reach a later stage are left active there, untouched."""
-        if until is not None and until not in STAGES:
+        if until is not None and until not in registry.ORDER:
             raise ValueError(f"unknown stage {until!r}")
         poll_calib = poll_calib or stages is not None
         last = _stage_pos(until) if until else None
@@ -526,8 +567,10 @@ class Pipeline:
     def status(self) -> dict:
         from collections import Counter
         items = self.store.items()
+        by_stage = Counter((i.state["stage"], i.state["status"]) for i in items)
+        ordered_stage = sorted(by_stage.items(), key=lambda kv: (registry.order_key(kv[0][0]), kv[0][1]))
         return dict(n=len(items), by_status=dict(Counter(i.state["status"] for i in items)),
-                    by_stage=dict(Counter(f"{i.state['stage']}/{i.state['status']}" for i in items)),
+                    by_stage={f"{registry.display(stage)}/{status}": n for (stage, status), n in ordered_stage},
                     reasons=dict(Counter(i.state.get("reason") for i in items if i.state.get("reason"))),
                     remote_unknown=sum(r.get("state") == "remote_unknown" and r.get("outcome") is None
                                        for i in items for directory in ("calib", "review")

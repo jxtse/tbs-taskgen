@@ -240,6 +240,8 @@ src/tbsgen/
   budget.py        sqlite 预算账本：按 模型×阶段×条目 记 token/美元/次数；日预算、调用上限、单条目上限；熔断
   models.py        模型调用层：TeacherClient（Anthropic 兼容端点）/ FakeClient（脚本化）/ RecordingClient（录制）
   state.py         每条目一个状态目录 + state.json 状态机；events.jsonl
+  stages.py        阶段注册表：16 个模块（01 intake … 16 release）、五个阶段分组（supply/author/verify/calibrate/
+                   release）、内部阶段 id 的单一来源；模块名可用于 --stages / --until / reset --stage / resume --stage 和报表
   pipeline.py      编排：逐条推进、断点续跑、预算/熔断暂停、resume
   codegate.py      代码驱动出题：S2a 代码信号预筛、S3b 作者代码确认与仓库解析（§0）
   codeagent.py     代码驱动出题：S3c 构建机获取代码、S4c / S5G 构建机 Claude Code agent 作业（§0）
@@ -296,6 +298,31 @@ items/<item_id>/
 ```
 
 条目状态：`active`（还有下一阶段）、`waiting`（S9 等校准结果 / S9R 等审核结果）、`paused`（预算或熔断暂停，`resume` 后从原阶段继续）、`done`、`dropped`（带原因码）、`parked`（需要人工处理）。每个阶段先写完产物，再原子地更新 `state.json`；进程在阶段中途被杀，重跑时从该阶段重新开始。
+
+### 1b. 模块（`stages.py`）
+
+`stages.py` 是有序模块表，也是内部阶段 id 的单一来源。每个模块占一个或多个内部阶段 id；这些 id 写在 `state.json`、预算账本、`events.jsonl`、产物文件名和远端作业名里，**为兼容性保持原样**（生产中有上千个条目和全部历史账本在使用），模块只给它们命名、不重命名。
+
+| # | 模块 | 内部阶段 id | 做什么 |
+|---|---|---|---|
+| 01 | intake | S1 | 建立论文记录 |
+| 02 | screen | S2a, S2 | 代码信号预筛 + 摘要 LLM 筛选 |
+| 03 | fulltext | S3 | 下载全文 |
+| 04 | code | S3b, S3c | 确认作者代码存在，获取并锁定版本 |
+| 05 | probe | S4 | 全文可行性探针（LLM） |
+| 06 | runcheck | S4c | agent 作业：安装并运行作者代码 |
+| 07 | author | S5G（历史路径 S5、S6A） | agent 作业写规格与任务文件（S5/S6A 是旧的模型写作出题路径） |
+| 08 | image | S6I | 构建任务镜像 |
+| 09 | measure | S6A_run, S6B, S6M | 跑参考/中间/朴素基线，定阈值，重写中间基线 |
+| 10 | tests | S6C | 写判分测试与题面 |
+| 11 | gates | S7 | 自动质量门 |
+| 12 | repair | S8 | 模型修复回路 |
+| 13 | package | PKG | 打包任务 |
+| 14 | calibrate | S9 | 难度校准（学生/教师） |
+| 15 | review | S9R | 审核 agent |
+| 16 | release | S10 | 发布 |
+
+五个阶段分组：**supply**（01–05）、**author**（06–08）、**verify**（09–12）、**calibrate**（13–14）、**release**（15–16）。`--stages` 仍接受生产驱动使用的组名（`intake`、`code`、`agent`、`build`、`sandbox`、`calib`、`harden`），且组名优先于同名的模块名：`--stages intake` 仍是供给 worker（S1、S2a、S2、S3、S4），不是只剩模块 01。`--stages screen`、`--stages measure`、`--stages verify` 这类模块/阶段名可用于更窄的 worker。`--until` 里的模块名取它的最后一个内部 id；`reset --stage` 遇到覆盖多个 id 的模块名会报错并列出可选 id。
 
 ## 2. 各阶段输入输出
 
