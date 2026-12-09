@@ -753,8 +753,9 @@ def needs_restore(cfg, item_dir, state):
 
 
 def package_identity(item_dir):
+    from . import official
     state = read_json(item_dir / "state.json", {})
-    prov = read_json(item_dir / "pkg/provenance.json", {})
+    prov = read_json(official.provenance_path(item_dir / "pkg"), {})
     if not (is_task(state) or is_task(prov)):
         return None
     for k in ("image_digest", "image_tag", "image_manifest"):
@@ -764,6 +765,11 @@ def package_identity(item_dir):
 
 
 def package_matches(item_dir):
+    """The packaged Dockerfile is the verified data recipe.  A package in the official layout is self-contained
+    instead: it states the public base and the pinned stack, so it needs no verified image of its own."""
+    from . import official
+    if official.is_official(item_dir / "pkg"):
+        return True
     prov = package_identity(item_dir)
     return bool(prov and (item_dir / "pkg/environment/Dockerfile").read_text() ==
                 data_recipe(harbor_tag(item_dir, prov["image_digest"])))

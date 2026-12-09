@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import blocklist, intake, prereview_flow, screen_jev, stages_a as A, stages_b as B, taskimage
+from . import blocklist, intake, official, prereview_flow, screen_jev, stages_a as A, stages_b as B, taskimage
 from .budget import EXCLUDE_UNSTARTED_JOBS, BudgetStop, Ledger, harden_scope, today, variant_scope
 from .calib import migrate_manual_commands, pending_launcher
 from .config import resolve_role
@@ -230,7 +230,7 @@ class Pipeline:
             return True
         if stage not in ("S9", "S9R", "S10"):
             return False
-        prov = read_json(it.p("pkg/provenance.json"), {})
+        prov = read_json(official.provenance_path(it.p("pkg")), {})
         if (not prov.get("image_manifest") and prov.get("image_digest") == it.state["image_digest"]
                 and prov.get("image_tag") == it.state["image_tag"]):
             # Pre-OCI calibration builds did not attest the dependency layers used by the teacher/student.

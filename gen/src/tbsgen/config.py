@@ -645,6 +645,14 @@ DEFAULTS: dict[str, Any] = {
     },
     "package": {
         "dockerfile_mode": "selfcontained",  # "selfcontained" (pip in Dockerfile, portable) | "local_base"
+        # Layout of pkg/: "tbsgen" (this pipeline's own layout; Harbor accepts it as is) or "official" (the
+        # released Terminal-Bench-Science layout: separate verifier image, canary in every code file, official
+        # task.toml metadata, README, answer material under authoring/; see official.py).  The official layout is
+        # written directly, so no second format conversion is needed downstream.
+        "layout": "tbsgen",
+        # package.layout = "official" only: overrides of official.DEFAULTS (canary GUID, author block, closing
+        # sentence, resources, taxonomy by item id or "<domain>/<field>", ...).
+        "official": {},
         "agent_hours": 2,
         # packaged task resources ([environment] of task.toml; the verifier time note states task_cpus).  The
         # training library standard (Richard 2026-12-08): agent_hours 8, task_cpus 4, task_memory_mb 8192.

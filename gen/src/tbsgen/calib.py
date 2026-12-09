@@ -36,8 +36,8 @@ from collections.abc import Callable
 import uuid
 from pathlib import Path
 
-from . import taskimage
-from .package import task_cpus, task_memory_mb
+from . import official, taskimage
+from .package import agent_hours, task_cpus, task_memory_mb
 from .state import item_lock, read_json, write_json
 from .taskhash import pkg_sha
 
@@ -281,8 +281,7 @@ def effective_label(cfg: dict, state: dict) -> str | None:
 
 def policy_tag(cfg: dict) -> str:
     """Recorded on every run: the policy and the task limits it ran under (a run under another tag is stale)."""
-    return (f"{policy(cfg)}:{float(cfg['package'].get('agent_hours', 2)):g}h:{task_cpus(cfg)}c:"
-            f"{task_memory_mb(cfg)}m")
+    return (f"{policy(cfg)}:{agent_hours(cfg):g}h:{task_cpus(cfg)}c:{task_memory_mb(cfg)}m")
 
 
 def task_limits(pkg: Path) -> dict | None:
@@ -296,8 +295,8 @@ def task_limits(pkg: Path) -> dict | None:
 
 
 def wanted_limits(cfg: dict) -> dict:
-    return dict(agent_sec=float(cfg["package"]["agent_hours"] * 3600), cpus=task_cpus(cfg),
-                memory_mb=task_memory_mb(cfg))
+    """The agent time limit and resources the next package will carry (package.task_* / the official standard)."""
+    return dict(agent_sec=float(agent_hours(cfg) * 3600), cpus=task_cpus(cfg), memory_mb=task_memory_mb(cfg))
 
 
 def current_runs(runs: list[dict], cfg: dict) -> list[dict]:
@@ -526,7 +525,9 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
         env.pop(key, None)
     t0 = time.time()
     try:
-        if image:
+        if image and not official.is_official(pkg):
+            # a package in the pipeline layout reuses the verified image's OCI base; an official package is
+            # self-contained (public base + pinned stack), so there is nothing to publish
             env["TBSGEN_PKG_SHA"] = sha
             env.update(taskimage.publish(cfg, item_dir))
         with log.open("w") as fh:
@@ -732,7 +733,9 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
     if not directory:
         return None
     out = (Path(directory) / item_dir.name).resolve()
-    image = taskimage.package_identity(item_dir)
+    pkg = item_dir / "pkg"
+    # a package in the official layout is self-contained (public base + pinned stack): no verified image to push
+    image = None if official.is_official(pkg) else taskimage.package_identity(item_dir)
     recp = item_dir / "calib" / ("prepare.json" if who == "glm" else f"prepare-{who}.json")
     prev = _prepare_receipt(recp)
     if (not epoch and not image and not cfg["calib"].get("prepare_command") and not recp.exists()
@@ -740,7 +743,6 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
         return None
     if image and not _push_matches(item_dir, prev):
         return "prepared task has no matching verified OCI digest; run calib prepare"
-    pkg = item_dir / "pkg"
     if prev.get("pkg_sha") == pkg_sha(pkg) and _prepared_matches(prev, out, pkg, recp):
         return None
     return (f"the prepared {who} copy may predate the current package (no calib/{recp.name} for the current pkg/): "

@@ -6,7 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import calib, repair, review
+from . import calib, official, repair, review
 from .prereview import edit_adds_answer
 from .runner import format_note_bindings, format_notes, regular_file, tree_hash
 from .state import passed_gate_attempt, read_json, write_json
@@ -292,7 +292,7 @@ def finish_package(it, out, validation):
     # Provenance includes the build timestamp and cumulative ledger spend. Keep the original bytes.
     if not set(patch) <= {"instruction.md", *format_notes(pkg)}:
         return reject(it, "file outside the allowed documents")
-    skip = {"provenance.json", *PIPELINE_FILES, *patch}
+    skip = {"provenance.json", official.provenance_path(pkg).relative_to(pkg).as_posix(), *PIPELINE_FILES, *patch}
     if (hashlib.sha256(it.p("thresholds.json").read_bytes()).hexdigest() != rec["threshold_hash"]
             or calib.pkg_sha(out, exclude=skip) != calib.pkg_sha(pkg, exclude=skip)):
         return reject(it, "protected files changed during rebuild")

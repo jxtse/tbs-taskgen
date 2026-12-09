@@ -1,0 +1,36 @@
+{
+ "_source": "Official Terminal-Bench-Science taxonomy: the closed set of [metadata].domain / [metadata].field pairs used by the released benchmark (5 domains, 20 fields). A domain name always ends in '-sciences'; check-task-path.sh validates the field against the reviewer pool.",
+ "domains": {
+  "earth-sciences": [
+   "atmospheric-sciences",
+   "environmental-sciences",
+   "geosciences",
+   "ocean-sciences"
+  ],
+  "engineering-sciences": [
+   "chemical-engineering",
+   "civil-engineering",
+   "electrical-engineering",
+   "mechanical-engineering"
+  ],
+  "life-sciences": [
+   "biology",
+   "ecology",
+   "medicine",
+   "neuroscience"
+  ],
+  "mathematical-sciences": [
+   "applied-mathematics",
+   "formal-mathematics",
+   "operations-research",
+   "statistics"
+  ],
+  "physical-sciences": [
+   "astronomy",
+   "chemistry",
+   "materials-science",
+   "physics"
+  ]
+ },
+ "_keywords": "Ordered rules mapping pipeline vocabulary (spec.domain / spec.field / method_names / competencies) onto one domain/field pair. Longest token match wins; ties go to the earlier rule, so put the more specific vocabulary first."
+}
