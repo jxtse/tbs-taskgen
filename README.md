@@ -369,6 +369,11 @@ The key is read from the named variable at call time, sent only in a request hea
 from error messages. Without `key_env`, no key is sent (useful behind a local gateway that holds
 credentials). The built-in price table is a placeholder; set prices for your model.
 
+For a non-Anthropic model run through Claude Code (e.g. a DeepSeek student), Claude Code's own
+`total_cost_usd` is computed at Anthropic list prices. Add `prefer_tokens = true` to that model's
+price entry to settle its Harbor runs from token usage × your prices instead
+(`"my-student" = { in = 1.0, out = 5.0, cache_read = 0.05, prefer_tokens = true }`).
+
 ### Code-grounded generation (`code.grounded`)
 
 With `[code] grounded = true` a task is built from the paper **and its authors' published code**; a paper without
