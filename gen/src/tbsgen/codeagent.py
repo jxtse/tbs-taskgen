@@ -969,6 +969,9 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         from .spec import spec_checker_script
         (work / "contract" / "check_spec.py").write_text(spec_checker_script(
             cfg["spec"]["allowed_forms"], CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION, images))
+        # the lessons' mechanical rules (verifier safety, statement limits, exploit count); S7 runs the same code
+        from .lessons import self_check_script
+        (work / "contract" / "self_check.py").write_text(self_check_script())
     return dict(work=str(work))
 
 

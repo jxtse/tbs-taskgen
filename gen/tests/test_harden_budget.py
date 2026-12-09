@@ -349,7 +349,8 @@ def test_hardening_prompt_asks_for_an_edit_not_a_rewrite():
     for p in (S5G_HARDEN, S5G_VARIANT):
         assert "Edit the previous version, do not rewrite it" in p and "review_issues.json" in p
         p.format(round=1, max_rounds=2, preferred="")
-    assert CODE_PROMPT_VERSION.startswith("cg-v9")
+    from tbsgen.spec import image_prompt
+    assert image_prompt(CODE_PROMPT_VERSION)        # cg-v7+ (the image-authoring contract) or later
 
 
 def test_reclassify_earlier_connection_deaths(tmp_path, monkeypatch):

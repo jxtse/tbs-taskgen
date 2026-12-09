@@ -3,7 +3,7 @@
 from .prompts import ASSUMPTION_RULES, GRADING_RULES
 
 LEGACY_CODE_PROMPT_VERSION = "cg-v6-2026-11-25"
-CODE_PROMPT_VERSION = "cg-v9-2026-12-02"
+CODE_PROMPT_VERSION = "cg-v10-lessons-v1"
 
 S4C_RUNNABILITY = """# Runnability check of a paper's published code ({item})
 
@@ -164,6 +164,8 @@ whole job on any error it reports.  Run `python3 /work/contract/check_spec.py /a
 last edit of spec.json (and after any Dockerfile change), fix every reported error, and finish only when it prints
 `OK`.  Write image.packages as bare import names (`numpy`, not `numpy==2.1.3`); versions belong in the Dockerfile.
 """
+# what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
+S5G_AUTHOR += __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
 
 # appended to S5G_AUTHOR when difficulty.profile_path is set (difficulty.py)
 S5G_DIFFICULTY = """
