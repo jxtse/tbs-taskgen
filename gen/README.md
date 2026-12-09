@@ -487,7 +487,7 @@ timeout_s = 30
 | `fulltext.remote.require_clean_tree / preflight` | True / True | 远程模式：本地包有未提交改动或远端指纹不一致时，在租约和提交之前拒绝（退出码 3） |
 | `fulltext.remote.code_dir / deploy_sync` | None / `uv sync -q --no-dev` | `tbsgen remote deploy` 的远端仓库目录与依赖同步命令 |
 | `calib.quick_pass_minutes` | None | GLM 首次通过且用时短时直接记 easy（**待定**，默认关） |
-| `calib.keep_labels` | hard, unstable | 保留的难度标签 |
+| `calib.keep_labels` | hard, unstable | sequential 策略保留的难度标签；`calib.policy = "ds4"` 固定保留 hard / medium / frontier（easy 丢弃），不受此项影响 |
 | `calib.variant_depth` | 0 | S9b 更难变体（**待定**，MVP 关闭） |
 | `calib.infra_retries` | 2 | API/沙箱异常不计入校准次数 |
 | `calib.allow_submit` | **False** | True 时：账本预留 → tmux 后台运行启动脚本；预留超总额则拒绝；没配 `harbor_root` 和启动脚本时拒绝提交 |
@@ -534,7 +534,7 @@ hard 和 unstable 保留。reward=1 一律算通过，即使之后报了 API 错
 
 ## 5b. S9R 审核（校准之后、发布之前）
 
-S9 打出标签后，**hard / unstable**（`calib.keep_labels`）必须先过审核才进 S10；**parked:teacher_failed** 也审核（`review.review_parked`，只作诊断，不会因此放行）；easy 不审。
+S9 打出标签后，**hard / unstable**（`calib.keep_labels`；`calib.policy = "ds4"` 时为 **hard / medium / frontier**，ds4 不跑 hardening 与 S9b 变体）必须先过审核才进 S10；**parked:teacher_failed** 也审核（`review.review_parked`，只作诊断，不会因此放行）；easy 不审。
 
 **frontier**（没有任何模型做对的题）必须通过审核，且审核比一般题更严，才能进 S10：
 - verdict 为 pass；

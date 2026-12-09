@@ -127,7 +127,7 @@ def reviewable(cfg: dict, label: str | None) -> bool:
     r = cfg.get("review") or {}
     if not r.get("enabled") or not label:
         return False
-    return label in cfg["calib"]["keep_labels"] or label == "frontier" or label in (r.get("review_parked") or [])
+    return label in calib.keep_labels(cfg) or label == "frontier" or label in (r.get("review_parked") or [])
 
 
 def frontier_problems(norm: dict, gates_ok: bool) -> list[str]:

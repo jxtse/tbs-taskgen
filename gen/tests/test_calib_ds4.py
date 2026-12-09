@@ -63,7 +63,8 @@ def test_ds4_ignores_runs_of_another_policy_or_package():
 
 
 def test_ds4_parks_an_infra_streak():
-    runs = _g("pass") + [_r("glm", "infra") for _ in range(5)]
+    # one launch wave is one infra attempt: infra_retries 4 parks on the fifth all-infra wave
+    runs = [_r("glm", "infra", wave=w) for w in range(1, 6)]
     assert calib.ds4_plan(runs, _cfg(infra_retries=4))[1] == "parked:infra"
 
 

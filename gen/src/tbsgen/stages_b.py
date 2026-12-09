@@ -278,6 +278,13 @@ def _settle_not_launched(P, it, rec, save, why, *, confirmed=False):
     save(it, rec)
 
 
+def _siblings_live(P, it, stage, rec) -> bool:
+    """Other runs of this item's stage are still out: an ambiguous run of one of them must not park the item while
+    the rest of its wave can still be ingested (calib.policy ds4 launches several runs at once)."""
+    return any(r.get("job_name") != rec.get("job_name") and calib.pending_launcher(r, P.ledger)
+               for r in _job_runs(P.cfg, it, stage))
+
+
 def _reconcile_remote(P, it, rec, save):
     cfg = review.review_cfg(P.cfg) if save is _save_review else P.cfg
     stage = "S9R" if save is _save_review else "S9"
@@ -285,7 +292,10 @@ def _reconcile_remote(P, it, rec, save):
     rec.setdefault("ledger_stage", stage)
     action = calib.reconcile_remote(cfg, rec, P.ledger, lambda r: save(it, r))
     if action == "remote_unknown":
-        it.finish("parked", f"remote_unknown: {rec['job_name']}")
+        if not _siblings_live(P, it, stage, rec):
+            it.finish("parked", f"remote_unknown: {rec['job_name']}")
+        else:
+            P.store.event("remote_unknown_deferred", item=it.item_id, stage=stage, job=rec["job_name"])
     elif action == "not_started":
         # launcher ended and no Harbor job ran: zero-model job settled, the stage schedules the next attempt
         if (rec.get("ledger_stage") or "S9") not in ("S4c", "S5G"):
@@ -346,7 +356,50 @@ def finish_job_stage(P, it, status, reason, **info):
                 if _reconcile_remote(P, it, rec, save) == "remote_unknown":
                     return
                 return it.finish("waiting", f"awaiting remote job {rec['job_name']}")
+    if status in ("dropped", "parked"):
+        # terminal: a run launched before this decision would otherwise stay outcome=None forever, holding a slot
+        # (calib.max_concurrent_jobs) and its ledger reservation at the estimate
+        _abandon_runs(P, it, status)
     return it.finish(status, reason, **info)
+
+
+def _abandon_runs(P, it, status):
+    """Settle every run of this item that is still without an outcome, for an item that just became terminal.
+    A launched run is stopped and recorded as an infra / abandoned run, its ledger reservation is settled (its real
+    cost when a result.json exists, else as abandoned), and its job dir stays for the record."""
+    for job_stage_name, save in (("S9", _save_run), ("S9R", _save_review)):
+        for rec in _job_runs(P.cfg, it, job_stage_name):
+            if rec.get("outcome") is not None:
+                continue
+            _abandon_run(P, it, rec, save, job_stage_name, status)
+
+
+def _abandon_run(P, it, rec, save, stage, status):
+    if calib.pending_launcher(rec, P.ledger) and not calib.remote_job(rec, P.ledger):
+        rec["stopped"] = calib.stop_job(P.cfg, rec)
+    usd, kind = _abandoned_cost(P, rec)
+    if rec.get("ledger_call"):
+        P.ledger.settle(rec["ledger_call"], usd, status="error", kind=kind,
+                        note=f"S9 item {status}: run abandoned before its result was collected")
+    rec.update(outcome="infra", result_type="infra", cost_usd=usd, cost_kind=kind, abandoned=True,
+               error=f"item {status} while this run was outstanding")
+    save(it, rec)
+    P.store.event("calib_run_abandoned", item=it.item_id, stage=stage, job=rec.get("job_name"), cost_kind=kind,
+                  stopped=bool(rec.get("stopped")))
+
+
+def _abandoned_cost(P, rec) -> tuple[float, str]:
+    """What an abandoned run cost: its real cost when the job wrote a result.json (tokens / reported), else 0.0 with
+    kind "abandoned" (the reservation is released, never booked as a full run)."""
+    jd = Path(rec.get("job_dir") or "")
+    if not (jd.is_dir() and (jd / "result.json").exists()):
+        return 0.0, "abandoned"
+    try:
+        trials = _unfinished_job_cost(P, rec, jd, confirmed=True)
+    except (OSError, ValueError, TypeError):
+        return 0.0, "abandoned"
+    usd, kind = trials[0], trials[1]
+    return (0.0, "abandoned") if usd is None else (usd, kind or "tokens")
 
 
 def _received_drop(it, rec):
@@ -867,6 +920,14 @@ def job_stage(it):
             or it.state.get("probe_migration_job_stage") or it.state.get("stage"))
 
 
+def _holds_slots(it) -> bool:
+    """An item whose rounds can still be running: an item dropped or finished holds none whatever its records say
+    (finish_job_stage settles them; a crash may leave one behind).  A parked item does -- a remote_unknown job is
+    parked exactly because it is unresolved."""
+    return not (it.state.get("status") in ("dropped", "done") or
+                it.state.get("status") == "parked" and not _remote_parked(it))
+
+
 def _occupied_slots(P):
     """Harbor jobs holding a calib.max_concurrent_jobs slot: records of the item's current stage (S9 -> calibration
     runs, S9R -> review runs; the stage's watcher is what settles them) without an outcome that are launched,
@@ -874,7 +935,7 @@ def _occupied_slots(P):
     out = []
     for it in P.store.items():
         st = job_stage(it)
-        if st not in ("S9", "S9R"):
+        if st not in ("S9", "S9R") or not _holds_slots(it):
             continue
         for r in _job_runs(P.cfg, it, st):
             if r.get("outcome") is None and (r.get("state") in ("launched", "reserved") or calib.job_started(r)
@@ -979,6 +1040,10 @@ def _s9(P, it):
             return it.finish("waiting", "calib:infra_backoff", job=runs[-1].get("job_name"), backoff_until=until)
     if not runs and prereview_flow.start(P, it):
         return
+    if calib.policy(P.cfg) == "ds4" and _ds4_repackage(P, it, runs):
+        # The package the runs must measure is decided before anything is launched: a leftover intent of another
+        # policy / package would be launched on the old package first (money spent on the wrong task).
+        return None
     for rec in runs:                                         # reconcile interrupted submissions
         if rec.get("outcome") is None and calib.remote_job(rec, P.ledger):
             if _reconcile_remote(P, it, rec, _save_run) == "remote_unknown":
@@ -1027,6 +1092,9 @@ def _s9(P, it):
             elif calib.launcher_died(rec, c):
                 _settle_dead_job(P, it, rec)
         if rec.get("state") == "remote_unknown":
+            if calib.policy(P.cfg) == "ds4" and _siblings_live(P, it, "S9", rec):
+                # one ambiguous run of a wave: the others can still be launched / ingested, so keep going
+                continue
             return it.finish("parked", f"remote_unknown: {rec['job_name']}")
     runs = read_json(it.p("calib", "runs.json"), [])
     pending = [r for r in runs if r.get("outcome") is None]
@@ -1048,16 +1116,52 @@ def _s9(P, it):
     return ret
 
 
+DS4_REPACKAGE_TRIES = 2       # PKG trips on one package whose limits never match: park instead of looping
+
+
+def _ds4_repackage(P, it, runs) -> bool:
+    """Before any launch: False when pkg/ carries the configured limits; True when the item was moved (back to PKG,
+    or parked when the package limits cannot be read / the repackage kept failing).  Unstarted and mismatched runs
+    are cancelled instead of being launched on the old package (money spent on the wrong task)."""
+    have, want = calib.task_limits(it.p("pkg")), calib.wanted_limits(P.cfg)
+    if have is not None and have == want:
+        return False
+    if have is None:
+        finish_job_stage(P, it, "parked", "calib:pkg_limits_unreadable")
+        return True
+    live = [r for r in runs if r.get("outcome") is None and calib.remote_job(r, P.ledger)]
+    if live:
+        it.finish("waiting", f"awaiting {len(live)} remote run(s) under the old package limits, then PKG")
+        return True
+    tries = int(it.state.get("calib_repackage_tries", 0))
+    if tries >= DS4_REPACKAGE_TRIES:
+        finish_job_stage(P, it, "parked",
+                         f"calib:repackage_failed (task limits {have} -> {want} after {tries} tries)")
+        return True
+    for rec in runs:
+        if rec.get("outcome") is not None or (rec.get("limits") == want and rec.get("policy") == "ds4"):
+            continue
+        if _unstarted(rec) or rec.get("state") in ("intent", "reserved"):
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+        elif calib.pending_launcher(rec, P.ledger):
+            it.finish("waiting", f"awaiting {rec['job_name']} under the old package limits, then PKG")
+            return True
+    it.state["calib_repackage_tries"] = tries + 1
+    P.store.event("calib_repackage", item=it.item_id, have=have, want=want, tries=tries + 1)
+    it.goto("PKG", f"repackage: task limits {have} -> {want} (ds4)")
+    return True
+
+
 def _s9_ds4(P, it, runs, pending):
     """calib.policy = "ds4": launch every student run the rule needs (up to ds4_student_runs at once, each its own
     Harbor job; each run waits for a free slot like any S9 job), then the teacher runs, then label."""
-    have, want = calib.task_limits(it.p("pkg")), calib.wanted_limits(P.cfg)
-    if have != want:
-        if pending:
-            return it.finish("waiting", f"awaiting {len(pending)} run(s) under the old package limits, then PKG")
-        P.store.event("calib_repackage", item=it.item_id, have=have, want=want)
-        return it.goto("PKG", f"repackage: task limits {have} -> {want} (ds4)")
     act, what, k = calib.ds4_plan(runs, P.cfg)
+    if it.state.get("harden_pending"):
+        # ds4 has no hardening / variant loop: a stale pending start from another policy is cleared, not stepped
+        it.state.pop("harden_pending", None)
+        it.state.pop("harden_kind", None)
+        it.save()
+        P.store.event("calib_harden_ignored", item=it.item_id, reason="calib.policy ds4 has no hardening loop")
     if act == "label" and not pending:
         return _s9_label(P, it, what)
     if act == "label":
@@ -1069,10 +1173,14 @@ def _s9_ds4(P, it, runs, pending):
         if wait and not pending:
             return it.finish("waiting", wait)
         if not wait:
+            wave = calib.next_wave(runs)
             launched = 0
-            for _ in range(k):
-                out, ret = _launch_calib_run(P, it, what)
+            for _ in range(max(k, 0)):
+                out, ret = _launch_calib_run(P, it, what, wave=wave)
                 it.load()
+                if it.state.get("status") not in ("active", "waiting"):
+                    # the launch paused the item (budget) or moved it: never downgrade that to "waiting"
+                    return ret
                 if out != "submitted":
                     if launched or pending:
                         break                   # the rest wait for a slot; the item waits on its running jobs
@@ -1081,7 +1189,7 @@ def _s9_ds4(P, it, runs, pending):
             if launched:
                 it.state["status"] = "waiting"
                 it.save()
-                P.store.event("calib_ds4_launched", item=it.item_id, who=what, n=launched)
+                P.store.event("calib_ds4_launched", item=it.item_id, who=what, n=launched, wave=wave)
     runs = read_json(it.p("calib", "runs.json"), []) or []
     pend = [r for r in runs if r.get("outcome") is None]
     if pend:
@@ -1123,12 +1231,23 @@ def _s9_label(P, it, what):
             it.state["calib_label"] = what
             it.save()
             return _finish_unkept_label(P, it, what)     # ds4: easy is never kept, whatever keep_labels says
+        # ds4 has its own scale and no S9b variant loop: medium is kept, and the run is reviewed below
+        it.state["calib_label"] = what
+        it.save()
+        return _outcome_label(P, it, what)
     it.state["calib_label"] = what
     it.save()
     if what == "easy" and difficulty.variant_rounds_left(P.cfg, it):
         # S9b: the student passed both decisive runs -> re-author a harder variant of this task and re-calibrate
         # it instead of discarding the version (difficulty.start_hardening, kind="variant"; own depth + budget)
         return start_hardening(P, it, kind=difficulty.KIND_VARIANT)
+    return _outcome_label(P, it, what)
+
+
+def _outcome_label(P, it, what):
+    """Route a decided label: review at S9R when it is kept (calib.keep_labels; under ds4 hard / medium / frontier),
+    else S10 / parked / dropped."""
+    keep = calib.keep_labels(P.cfg)
     if it.state.get("timeout_fix_requires_review"):
         it.state["review_round"] = review.next_round(it.dir, it.state)
         return it.goto("S9R", f"label:{what}; verifier timeout fixed")
@@ -1140,7 +1259,7 @@ def _s9_label(P, it, what):
                 return _park_unreviewed(P, it, scopes)
             if why:
                 return finish_job_stage(P, it, "parked", f"frontier:unreviewed ({why})")
-            if what == "frontier" or what in c["keep_labels"]:
+            if what == "frontier" or what in keep:
                 return it.advance("S9", "S10", label=what)
     if review.reviewable(P.cfg, what):
         # S9R: kept labels must pass the review before S10; parked:teacher_failed is reviewed as a diagnosis.
@@ -1150,17 +1269,18 @@ def _s9_label(P, it, what):
         return it.goto("S9R", f"label:{what}")
     if what.startswith("parked"):
         return finish_job_stage(P, it, "parked", what)
-    if what in c["keep_labels"]:
+    if what in keep:
         return it.advance("S9", "S10", label=what)
     return _finish_unkept_label(P, it, what)
 
 
-def _launch_calib_run(P, it, what):
+def _launch_calib_run(P, it, what, *, wave=None):
     """Prepare and launch the next run of `what` (glm / teacher).  Returns ("submitted", result) when a job was
-    submitted (result: the item's waiting state), else ("stop", result) -- the caller returns result."""
+    submitted (result: the item's waiting state), else ("stop", result) -- the caller returns result.  wave: the ds4
+    launch wave the run belongs to (calib.policy ds4 launches several runs at once)."""
     c = P.cfg["calib"]
     runs = read_json(it.p("calib", "runs.json"), [])
-    n = sum(1 for r in runs if r["who"] == what) + 1
+    n = max((int(r.get("n") or 0) for r in runs if r["who"] == what), default=0) + 1
     full = _slots_full(P, who=what) if c.get("allow_submit") else None
     if full:
         # checked before anything is prepared or persisted: the next step starts this run from scratch (same n)
@@ -1178,6 +1298,8 @@ def _launch_calib_run(P, it, what):
     if stale:
         return "stop", it.finish("waiting", f"calib blocked: {stale}")
     rec = calib.prepare(P.cfg, it.dir, what, n, epoch=int(it.state.get("calib_epoch", 0)))
+    if wave is not None:
+        rec["wave"] = wave
     if rec.get("blocked"):
         return "stop", it.finish("waiting", f"calib blocked: {rec['blocked']}")
     if not c.get("allow_submit"):
@@ -1217,7 +1339,7 @@ def ingest(P, it, job_dir: str | None = None) -> dict:
     with it.operator_lock():
         stage = "S9R" if job_stage(it) == "S9R" else "S9"
         runs = _job_runs(P.cfg, it, stage)
-        rec = next((r for r in runs if calib.pending_launcher(r, P.ledger)), None)
+        rec = _pick_pending(runs, job_dir)
         if rec is None:
             if runs and runs[-1].get("outcome") is not None and it.state.get("status") == "waiting":
                 _after_ingest(P, it, runs[-1], stage)
@@ -1236,6 +1358,22 @@ def ingest(P, it, job_dir: str | None = None) -> dict:
         return _ingest_run(P, it, rec, stage, jd)
 
 
+def _pick_pending(runs, job_dir: str | None):
+    """The pending run an ingest / launch refers to.  A job dir given on the command line names the run whose own job
+    it is (calib.policy ds4 keeps several runs out at once); without one the first pending run is used."""
+    pend = [r for r in runs if calib.pending_launcher(r)]
+    if job_dir:
+        want = Path(job_dir).resolve()
+        for r in pend:
+            if r.get("job_dir") and Path(r["job_dir"]).resolve() == want:
+                return r
+        for r in pend:
+            if r.get("job_name") and (want.name == r["job_name"] or r["job_name"] in want.name):
+                return r
+        # no run owns this directory: fall back to the first pending one, whose identity check reports the mismatch
+    return pend[0] if pend else None
+
+
 def manual_launch(P, it, job, attempt):
     """Start the current manual job under admission locks, then wait outside both locks."""
     import subprocess
@@ -1249,8 +1387,8 @@ def manual_launch(P, it, job, attempt):
             raise ValueError("item has no current open attempt")
         review_job = stage == "S9R"
         directory = "review" if review_job else "calib"
-        runs = _job_runs(P.cfg, it, stage)
-        rec = runs[-1] if runs else {}
+        runs = _job_runs(P.cfg, it, stage) or []
+        rec = next((r for r in runs if r.get("job_name") == job), runs[-1] if runs else {})
         if (rec.get("job_name") != job or rec.get("attempt", rec.get("n")) != attempt
                 or rec.get("outcome") is not None or rec.get("state") not in ("intent", "reserved")
                 or rec.get("launch_attempted") or calib.job_started(rec) or calib.remote_job(rec, P.ledger)
@@ -1462,7 +1600,9 @@ def _after_ingest(P, it, rec, stage):
         return _route_review(P, it, rec, rec["n"])
     if finish:
         return finish_job_stage(P, it, finish["status"], finish["reason"], **finish["info"])
-    it.state.update(stage="S6A_run" if migrating else stage, status="active")
+    # a budget-paused item was drained by its watcher, not resumed: the next `run` / `resume` decides about it
+    paused = it.state.get("status") == "paused"
+    it.state.update(stage="S6A_run" if migrating else stage, status="paused" if paused else "active")
     it.save()
 
 
@@ -1505,7 +1645,7 @@ def _ingest_run(P, it, rec, stage, jd, *, trial_dirs=None, settlement=None, conf
         rec["no_model_call"] = True
         it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
     rec.update(outcome=t["outcome"], result_type=t["result_type"], minutes=t["minutes"], trial=t,
-               cost_usd=usd, cost_kind=kind, n_trials=len(trials),
+               cost_usd=usd, cost_kind=kind, n_trials=len(trials), ingested_ts=time.time(),
                trial_verifier_timeouts={r["trial"]: r.get("exception") in _VERIFIER_TIMEOUT_EXCEPTIONS for r in trials})
     if remote:
         calib.bind_started_call(P.cfg, rec, P.ledger)
@@ -1761,11 +1901,11 @@ def _settle_dead_job(P, it, rec: dict, save=_save_run, *, confirmed=False):
     P.store.event("calib_job_died", item=it.item_id, job=rec["job_name"], cost_kind=kind)
 
 
-def rewake(cfg: dict, it) -> bool:
+def rewake(cfg: dict, it, P=None) -> bool:
     """Under the item lock: re-read the item and, if still reschedulable, make it active (recorded in history)."""
     with item_lock(it):
         it.load()
-        if not reschedulable(cfg, it):
+        if not reschedulable(cfg, it, P):
             return False
         it.state["history"].append(dict(stage=it.state["stage"], result="rewake", prev_reason=it.state.get("reason"),
                                         ts=time.time()))
@@ -1774,37 +1914,51 @@ def rewake(cfg: dict, it) -> bool:
         return True
 
 
-def reschedulable(cfg: dict, it) -> bool:
+def reschedulable(cfg: dict, it, P=None) -> bool:
     """An S9 item that is waiting although no job of it is running: prepared-only intents (allow_submit was
-    off), a blocked prepare / launch, or a reserved run.  With calib.allow_submit=true `run` steps it again."""
+    off), a blocked prepare / launch, or a reserved run.  With calib.allow_submit=true `run` steps it again.
+    P (pipeline): the ds4 check of a free slot needs the run-wide slot view; without it only a fully idle item
+    (no pending launcher) is reschedulable."""
     stage = it.state.get("stage")
     if stage not in ("S9", "S9R") or it.state.get("status") != "waiting":
         return False
     if it.state.get("pending_job_finish"):
         return False  # the watcher completes the saved terminal transition after settlement
     disabled = stage == "S9R" and not cfg["review"]["enabled"]
-    runs = _job_runs(cfg, it, stage)
+    runs = _job_runs(cfg, it, stage) or []
     if not disabled and not cfg["calib"].get("allow_submit") and not any(
             r.get("launch_attempted") and r.get("state") in ("intent", "reserved") for r in runs):
         return False
     if not disabled and runs and calib.preflight_wait(cfg, runs[-1]):
         return False
-    return not any(calib.pending_launcher(r) for r in runs)
+    if not any(calib.pending_launcher(r) for r in runs):
+        return True
+    # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
+    # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches)
+    if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
+        act, _, k = calib.ds4_plan(runs, cfg)
+        if act == "run" and k > 0:
+            return _slots_full(P, who=None) is None
+    return False
 
 
 def poll_calibration(P, it):
+    """One watcher pass.  A budget-paused item keeps its runs live, so it is drained here too (its finished jobs are
+    ingested / settled; its status stays paused until `run` resumes it)."""
     with item_lock(it):
         it.load()
         stage = job_stage(it)
-        if stage not in ("S9", "S9R") or not (it.state["status"] == "waiting" or _remote_parked(it)):
+        if stage not in ("S9", "S9R") or not (it.state["status"] in ("waiting", "paused") or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
         live = [r for r in runs if calib.pending_launcher(r, P.ledger)]
-        # several runs can be out at once (calib.policy ds4): ingest whichever finished first, so a finished job
-        # does not hold its slot while an earlier one is still running
-        cur = next((r for r in live if r.get("state") == "remote_unknown"), None) or next(
-            (r for r in live if (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")),
-            None) or (live[0] if live else None)
+        # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
+        # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
+        # only after every finished sibling has been collected
+        done = [r for r in live if r.get("state") != "remote_unknown"
+                and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
+        cur = (done[0] if done else None) or next(
+            (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
         if _remote_parked(it):
             if cur and cur.get("state") == "remote_unknown":
                 save = _save_run if stage == "S9" else _save_review
@@ -2052,7 +2206,7 @@ def _s9r(P, it):
         label = it.state.get("calib_label") or ""
         if label.startswith("parked"):
             return finish_job_stage(P, it, "parked", label)
-        if label != "frontier" and label not in c["keep_labels"]:
+        if label != "frontier" and label not in calib.keep_labels(P.cfg):
             return _finish_unkept_label(P, it, label)
         return it.advance("S9R", "S10", label=label)
     # a run the model relay refused at its preflight is no attempt and uses up no retry (calib.relay_preflight_refused)
@@ -2291,8 +2445,11 @@ def _route_review(P, it, rec: dict, rnd: int):
     write_json(it.p("review", "verdict.json"), dict(v, _normalized=norm, round=rnd, model=rec.get("model"),
                                                     calib_epoch=int(rec.get("calib_epoch") or 0),
                                                     pkg_sha=rec.get("pkg_sha"), job=rec.get("job_name")))
+    if calib.migrate_label(P.cfg, it.state) != it.state.get("calib_label"):
+        it.save()
+        P.store.event("calib_label_migrated", item=it.item_id, label=it.state.get("calib_label"))
     label = it.state.get("calib_label") or ""
-    kept = label in P.cfg["calib"]["keep_labels"]
+    kept = label in calib.keep_labels(P.cfg)
     fp = None
     if label == "frontier" and verdict == "pass":
         fp = review.frontier_problems(norm, _oracle_gate_ok(it))
@@ -2308,6 +2465,10 @@ def _route_review(P, it, rec: dict, rnd: int):
             withdraw(P, it.item_id, f"review r{rnd}: frontier not confirmed")
             P.store.event("frontier_unconfirmed", item=it.item_id, round=rnd, why=fp[:8])
             return finish_job_stage(P, it, "parked", f"frontier:unconfirmed (review r{rnd}: pass; {'; '.join(fp)[:300]})")
+        if rec.get("pkg_sha") == calib.pkg_sha(it.p("pkg")) and not label.startswith("parked"):
+            # The verdict passes the package that is still current: a narrowed calib.keep_labels (or an older
+            # label rule) must not drop an item the reviewer approved.  Park it for the operator instead.
+            return finish_job_stage(P, it, "parked", f"{label} (review r{rnd}: pass, kept label set changed)")
         if not rv.get("enabled") and not label.startswith("parked"):
             return _finish_unkept_label(P, it, label)
         return finish_job_stage(P, it, "parked", f"{label} (review r{rnd}: pass)")
@@ -2645,12 +2806,15 @@ def _review_of_version(it) -> list[dict]:
     return [r for r in runs if int(r.get("n") or 0) > int(prev)]
 
 
-def harden_needs_step(it) -> bool:
+def harden_needs_step(it, cfg=None) -> bool:
     """An unfinished hardening / S9b variant transaction (start or revert) that must be completed whatever the
-    item's status.  Same eligibility as harden_revert (a version that never reached S9: no review runs of it)."""
+    item's status.  Same eligibility as harden_revert (a version that never reached S9: no review runs of it).
+    calib.policy ds4 has no hardening / S9b loop: a leftover pending start is cleared by S9, not stepped here."""
     st = it.state
     if _remote_parked(it):
         return False
+    if cfg is not None and calib.policy(cfg) == "ds4" and st.get("harden_pending"):
+        return bool(st.get("harden_running") or st.get("harden_started"))
     if st.get("harden_pending") or st.get("harden_revert_pending"):
         return True
     if st.get("stage") == "S6I" and st.get("reason") == "parked:infra":

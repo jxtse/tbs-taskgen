@@ -3047,8 +3047,13 @@ def test_disabled_review_rechecks_keep_labels(tmp_path, entry):
         P.run(only=[iid])
     else:
         _to_label(P, iid, jobs)
-    assert it.load().state["status"] == "dropped"
-    assert it.state["reason"] == "label:hard (not kept; S9b variants off)"
+    if entry == "pass":
+        # a pass verdict on the current package is never turned into a drop by a keep_labels change: parked instead
+        assert it.load().state["status"] == "parked"
+        assert "kept label set changed" in it.state["reason"], it.state["reason"]
+    else:
+        assert it.load().state["status"] == "dropped"
+        assert it.state["reason"] == "label:hard (not kept; S9b variants off)"
     assert not stages_b._released(P, iid)
 
 
@@ -3123,9 +3128,13 @@ def test_crash_parking_releases_only_unstarted_jobs(tmp_path, monkeypatch, stage
     assert it.state["status"] == "parked"
     if agent_stage:
         cancelled = read_json(it.p(stage, "run.json"))
-        starting, = _runs(P, iid, sub)
+        assert cancelled["state"] == "cancelled_unstarted"
     else:
-        assert stages_b.running_jobs(P) == ["starting"]
+        # a terminal finish settles every outstanding run: the unstarted one is cancelled, the launched one is
+        # abandoned (outcome infra, ledger settled) so the parked item no longer holds a slot (review finding 2)
+        assert stages_b.running_jobs(P) == []
         cancelled, starting = _runs(P, iid, sub)
-    assert cancelled["state"] == "cancelled_unstarted" and starting == records[1]
+        assert cancelled["state"] == "cancelled_unstarted"
+        assert starting["outcome"] == "infra" and starting["abandoned"] is True
+        assert starting["state"] == "reserved" and starting["job_name"] == "starting"
     assert P.item_cost(iid)["calls"] == 1

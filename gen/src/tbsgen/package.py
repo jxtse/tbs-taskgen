@@ -236,39 +236,121 @@ def task_memory_mb(cfg: dict | None) -> int:
 
 # Agent time budgets a statement must not carry when package.no_time_budget is on (the agent's limit is the
 # harness's task.toml [agent].timeout_sec).  The verifier's own wall-clock limit (seconds, solution_cli) is kept.
-_H = r"\**\s*(?:about |roughly |approximately |up to )?\**\s*(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s*\**\s*(?:hours?|h)\b"
-_TB = re.compile(r"\btime budget\b[^.!?\n]{0,40}?" + _H + r"|\byou have\s+(?:a\s+)?" + _H + r"|^\W*time budget\b|"
-                 + _H + r"\s*(?:time )?budget\b|"
-                 r"\b(?:\d+(?:\.\d+)?|one|two|three|four|eight) hours? of (?:working|agent) time\b", re.I | re.M)
-_TB_KEEP = re.compile(r"seconds?\b|\bverifier\b|solution_cli", re.I)
+_HAVE = r"you have\s+(?:a\s+|an\s+)?(?:(?:total|overall|remaining|maximum|max)\s+)?"
+_DUR = r"\**\s*(?:about |roughly |approximately |around |up to )?\**\s*(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s*\**\s*(?:hours?|h)\b"
+# "you have N hours" is an agent budget only in budget context: followed by to/for solving/complete/work, or the
+# sentence also names the time budget / time limit (a data description -- "4 hours of sensor readings" -- is kept)
+_BUDGET_CONTEXT = re.compile(r"\bbudget\b|\btime limit\b|\bto\s+(?:solve|complete|finish|work)\b|"
+                             r"\bfor\s+(?:solving|completing|finishing|working|this\s+task|the\s+(?:task|work|solution|assignment))\b",
+                             re.I)
+AGENT_BUDGET = re.compile("|".join([
+    r"\btime budget\b[^.!?\n]{0,40}?" + _DUR,            # "Time budget: about 2 hours"
+    r"^\W*time budget\b",                                 # a bare "Time budget:" line / list item
+    _DUR + r"\s*(?:of\s+)?(?:time\s+)?budget\b",         # "about 2 hours of time budget"
+    _HAVE + _DUR,                                          # "You have about 2 hours" (context checked below)
+    r"\b(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s+hours?\s+of\s+(?:working|agent)\s+time\b",
+]), re.I | re.M)
+# The verifier's own wall-clock limit: a sentence that states it is not an agent budget (it is kept, and only the
+# agent-budget part of a mixed line is removed sentence by sentence)
+_TB_KEEP = re.compile(r"\bverifier\b|solution_cli|\d\s*(?:seconds?|s\b|sec\b|minutes?\b)", re.I)
+_DURATION = re.compile(r"^[\s*(\[\-]*\**\s*(?:about |roughly |approximately |around |up to )?\**\s*"
+                       r"(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s*\**\s*(?:hours?|h)\b[\s).\]\-*]*$", re.I)
+_HEADING = re.compile(r"^#{1,4}\s*\**\s*time budget\s*:?\s*\**\s*$", re.I)
+_SUBHEAD = re.compile(r"^#{1,4}\s*([^*#].*?)\s*$")
+
+
+def _budget_sentence(sentence: str) -> bool:
+    """Is this sentence an agent time budget (as opposed to a reference to the verifier's limit / a data span)?"""
+    if _TB_KEEP.search(sentence):
+        return False                        # the verifier's own limit, or a path that must survive
+    m = AGENT_BUDGET.search(sentence)
+    if not m:
+        return False
+    if "you have" not in m.group(0).lower():
+        return True                         # "time budget" / "N hours of time budget": explicit
+    if _BUDGET_CONTEXT.search(sentence):
+        return True                         # "You have 2 hours to solve it." / "... time budget of 2 hours."
+    # A whole-sentence claim ("You have about **2 hours**.") states the agent's own limit: no data description
+    # ends there ("You have 4 hours of sensor readings ..." continues with what the hours contain)
+    return bool(re.fullmatch(r"[\s*_]*[.!?]?[\s*_]*", sentence[m.end():], re.I))
+
+
+def has_agent_budget(text: str) -> bool:
+    """A statement still states an agent time budget (the post-condition of strip_time_budget).  The same
+    per-sentence / budget-context rule is used, so a data span or the verifier's own limit is not a budget."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if _HEADING.match(line.strip()) and _is_duration_line(_next_para(lines, i + 1)):
+            return True
+        if any(_budget_sentence(x) for x in _sentences(line)):
+            return True
+    return False
+
+
+def _sentences(line: str) -> list[str]:
+    return [x for x in re.split(r"(?<=[.!?])(?:\*\*)?\s+", line) if x]
+
+
+def _is_duration_line(line: str) -> bool:
+    return bool(_DURATION.match(line.strip()))
+
+
+def _skip_duration_body(lines: list[str], i: int) -> int:
+    """i: index of the line after a budget label.  Skip its blank run; when the next paragraph is a bare duration
+    ("About 2 hours.") it is the label's value and goes with it."""
+    j = i
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    if j < len(lines) and _is_duration_line(lines[j]):
+        return j + 1
+    return i
+
+
+def _next_para(lines: list[str], i: int) -> str:
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    return lines[i] if i < len(lines) else ""
+
+
+def _value_after(lines: list[str], i: int) -> int:
+    """i: index of a line that was removed.  When the next non-blank paragraph is a bare duration ("About 2
+    hours.") it was the removed label's value and goes with it; else only the removed line goes."""
+    k = i + 1
+    while k < len(lines) and not lines[k].strip():
+        k += 1
+    if k < len(lines) and _is_duration_line(lines[k]):
+        return k + 1
+    return i + 1
 
 
 def strip_time_budget(text: str) -> str:
-    """Remove agent time-budget sentences ("Time budget: about 2 hours.", "You have about **2 hours**. ...") and a
-    "## Time budget" heading; a list item or line left empty is removed with it."""
-    out, section = [], False
-    for line in text.split("\n"):
-        if re.match(r"^#{1,4}\s*time budget\s*$", line.strip(), re.I):
-            section = True                      # drop the heading and its body up to the next heading
+    """Remove agent time-budget sentences ("Time budget: about 2 hours.", "You have 2 hours to solve it.") and a
+    "Time budget" heading with its body; a list item or line left empty is removed with it.  The rule applies per
+    sentence and only in budget context, so a data span ("4 hours of sensor readings") and a sentence stating the
+    verifier's own limit are kept."""
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _HEADING.match(line.strip()):
+            i = _value_after(lines, i)          # the heading itself goes, and its bare-duration body
             continue
-        if section:
-            if not line.lstrip().startswith("#") and not line.lstrip().startswith("<!--"):
-                continue
-            section = False
-        if not _TB.search(line) or _TB_KEEP.search(line) and not re.match(r"^\W*time budget", line, re.I):
-            out.append(line)
+        parts = _sentences(line)
+        kept = [x for x in parts if not _budget_sentence(x)]
+        if not kept:
+            i = _value_after(lines, i)          # a bare "Time budget:" label takes its duration paragraph
             continue
-        parts = re.split(r"(?<=[.!?])(?:\*\*)?\s+", line)
-        kept = [x for x in parts if not _TB.search(x) or _TB_KEEP.search(x)]
         rest = " ".join(kept).strip()
-        if re.fullmatch(r"[-*#>\s]*", rest):
-            continue
-        lead = re.match(r"^\s*(?:[-*]\s+)?", line).group(0)
-        out.append(rest if rest.startswith(lead.strip() or "\0") else lead + rest.lstrip("-* "))
+        lead = re.match(r"^\s*(?:[-*+]\s+)?", line).group(0)
+        out.append(rest if rest.startswith(lead.strip() or "\0") else lead + rest)
+        i += 1
     text = "\n".join(out)
     # a remaining reference to the (removed) agent budget, e.g. "well under the time budget": the harness limit
     text = re.sub(r"\b(within|under|of) the time budget\b(?![^.\n]{0,30}second)", r"\1 the time limit", text)
     return re.sub(r"\n{3,}", "\n\n", text)
+
+
 TIME_NOTE_MARK = "<!-- tbsgen:verifier-time -->"
 TIME_NOTE_END = "<!-- /tbsgen:verifier-time -->"
 

@@ -166,14 +166,14 @@ class Pipeline:
                 return "skipped"
             if B.legacy_report_id(it):
                 return self._step_with_budget(it)
-            if it.state["status"] not in ("active", "waiting") and not B.harden_needs_step(it):
+            if it.state["status"] not in ("active", "waiting") and not B.harden_needs_step(it, self.cfg):
                 return "skipped"
             if (it.state["status"] == "waiting" and B.job_stage(it) in ("S9", "S9R")
-                    and not B.harden_needs_step(it)):
+                    and not B.harden_needs_step(it, self.cfg)):
                 action = B.poll_calibration(self, it)
                 if action:
                     return "skipped" if action["action"] == "ingest_error" else "ok"
-                if not B.rewake(self.cfg, it):
+                if not B.rewake(self.cfg, it, self):
                     return "skipped"
             return self._step_with_budget(it)
 
@@ -266,7 +266,7 @@ class Pipeline:
                 return "ok"
             if stopped:
                 prereview_flow.reject(it, "S8 repair model unavailable")
-            elif B.harden_needs_step(it):
+            elif B.harden_needs_step(it, self.cfg):
                 B.harden_step(self, it)         # finish an interrupted hardening start / revert first
             elif not self._restore_task_image(it, st):
                 if advisory:
@@ -276,7 +276,7 @@ class Pipeline:
                         prereview_flow.reject(it, f"{st}: {type(exc).__name__}")
                 else:
                     HANDLERS[st](self, it)
-                if B.harden_needs_step(it):
+                if B.harden_needs_step(it, self.cfg):
                     B.harden_step(self, it)     # a hardened version that failed to build: back to the old one
         except taskimage.ImageUnavailable as e:
             it.finish("paused", f"task image unavailable: {e}", paused_stage=st)
@@ -287,7 +287,7 @@ class Pipeline:
                 # item_variant_usd_cap in an S9b variant round) is used up: final for the paper / the round, and
                 # the model stays available for the others
                 self._finish_failed_stage(it, st, "dropped", e.reason + "_cap", detail=e.detail)
-                if B.harden_needs_step(it):
+                if B.harden_needs_step(it, self.cfg):
                     B.harden_step(self, it)     # a hardened version: back to the previous one
                 self.store.event("budget_stop", item=it.item_id, stage=st, reason=e.reason, detail=e.detail)
                 return "ok"
@@ -410,7 +410,7 @@ class Pipeline:
                 return False
             if it.state["status"] == "active" or B.legacy_report_id(it):
                 return True
-            if B.harden_needs_step(it):         # an interrupted hardening transaction (any status)
+            if B.harden_needs_step(it, self.cfg):         # an interrupted hardening transaction (any status)
                 return it.item_id not in polled
             if A.image_retry_due(it):
                 return True
@@ -419,7 +419,7 @@ class Pipeline:
             if it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                 return it.item_id not in polled and not A.relay_waiting(self.cfg, it)
             # S9 waiting with nothing running (prepared while allow_submit was off, or blocked): once per run
-            return it.item_id not in rewoken and (B.reschedulable(self.cfg, it) or
+            return it.item_id not in rewoken and (B.reschedulable(self.cfg, it, self) or
                     (poll_calib and B.job_stage(it) in ("S9", "S9R") and it.state["status"] == "waiting"))
 
         while progress and steps < max_steps:
@@ -438,7 +438,7 @@ class Pipeline:
                     continue
                 if self.live_caps is not None:
                     self.live_caps.apply()      # a stat per step: a long pass still takes a new cap within seconds
-                if B.harden_needs_step(it):
+                if B.harden_needs_step(it, self.cfg):
                     polled.add(it.item_id)
                 elif it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                     polled.add(it.item_id)
