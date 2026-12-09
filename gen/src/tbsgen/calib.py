@@ -1261,9 +1261,16 @@ def trial_cost(trial: Path, model: str | None, prices: dict, r: dict | None = No
     r = r if r is not None else _load(trial / "result.json") or {}
     usage, src = trial_usage(trial, r)
     cost = ((r or {}).get("agent_result") or {}).get("cost_usd")
+    from .budget import price_usd
+    # Claude Code reports total_cost_usd for a non-Anthropic model at Anthropic list prices (costBasis "unknown"),
+    # which can be several times the provider's actual charge.  A model whose prices entry sets prefer_tokens = true
+    # is priced from its token usage even when Harbor reported a cost (the reported figure is kept as reported_usd).
+    p = (prices.get(model) or prices.get(model.split(":")[0]) or {}) if model else {}
+    if model and usage and p.get("prefer_tokens"):
+        return dict(cost_usd=round(price_usd(prices, model, usage), 4), cost_kind="tokens", cost_source=src,
+                    usage=usage, **({"reported_usd": float(cost)} if cost is not None else {}))
     if cost is not None:
         return dict(cost_usd=float(cost), cost_kind="reported", cost_source="harbor", usage=usage)
-    from .budget import price_usd
     if usage and model and (prices.get(model) or prices.get(model.split(":")[0])):
         return dict(cost_usd=round(price_usd(prices, model, usage), 4), cost_kind="tokens", cost_source=src,
                     usage=usage)

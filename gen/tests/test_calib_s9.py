@@ -963,3 +963,14 @@ def test_refused_s9_reservation_is_settled_relay_refused(tmp_path):
     with P.ledger._db() as db:
         assert db.execute("SELECT cost_kind, usd FROM calls WHERE id=?", (r["ledger_call"],)).fetchone() == \
             ("relay_refused", 0.0)
+
+
+def test_prefer_tokens_overrides_reported_cost(tmp_path):
+    # Claude Code prices a non-Anthropic model at Anthropic list prices; prefer_tokens re-prices from token usage
+    prices = {"ds": {"in": 1.0, "out": 4.0, "cache_read": 0.1, "prefer_tokens": True}}
+    t = _trial(tmp_path / "j", reward=1.0, cost=12.5, tokens=(1_000_000, 500_000, 1_000_000))
+    c = calib.trial_cost(t, "ds", prices)
+    assert c["cost_kind"] == "tokens" and c["reported_usd"] == 12.5
+    assert abs(c["cost_usd"] - (0.5 * 1.0 + 0.5 * 0.1 + 1.0 * 4.0)) < 1e-9
+    c = calib.trial_cost(t, "glm-5.3", PRICES)                     # no prefer_tokens: reported cost still wins
+    assert c["cost_kind"] == "reported" and c["cost_usd"] == 12.5
