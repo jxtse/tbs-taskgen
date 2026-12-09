@@ -1138,6 +1138,43 @@ def test_metrics_template_median_and_reward_finalize(tmp_path, monkeypatch):
     assert m.finalize_reward(3, str(logs / "reward.txt")) == 0 and (logs / "reward.txt").read_text() == "0\n"
 
 
+def test_metrics_template_strip_links(tmp_path):
+    """strip_links: an output that links to a verifier-only file is removed before scoring; plain files and links that
+    stay inside the output directory are kept; a linked output directory is replaced by an empty one."""
+    import importlib.util, os
+    from tbsgen import runner
+    spec_ = importlib.util.spec_from_file_location("_m", runner.METRICS_HELPER)
+    m = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(m)
+    truth = tmp_path / "truth.csv"
+    truth.write_text("secret")
+    out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)
+    (out / "ok.csv").write_text("mine")
+    (out / "inner").symlink_to(out / "ok.csv")
+    (out / "leak.csv").symlink_to(truth)
+    (out / "sub" / "leak2.csv").symlink_to(truth)
+    os.link(truth, out / "hard.csv")
+    os.mkfifo(out / "pipe")
+    removed = sorted(os.path.basename(p) for p in m.strip_links(str(out)))
+    assert removed == ["hard.csv", "leak.csv", "leak2.csv", "pipe"]
+    assert (out / "ok.csv").read_text() == "mine" and (out / "inner").is_symlink() and truth.read_text() == "secret"
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path / "out")
+    assert m.strip_links(str(linked)) == [str(linked)]
+    assert linked.is_dir() and not linked.is_symlink() and not any(linked.iterdir())
+    assert (out / "ok.csv").exists()                          # the link target itself is untouched
+    assert m.strip_links(str(tmp_path / "missing")) == []
+    src = runner.METRICS_HELPER.read_text()
+    run = src[src.index("def run_solution("):]
+    assert run.index("_run_once(entry, input_dir, out,") < run.index("strip_links(out)")
+
+
+def test_packaged_test_sh_strips_output_links_before_pytest():
+    sh = __import__("tbsgen.runner", fromlist=["TEST_SH"]).TEST_SH
+    assert "--strip-links /app/output" in sh and sh.index("--strip-links") < sh.index("pytest")
+
+
 def test_packaged_test_sh_writes_reward_via_finalize():
     from tbsgen import package, runner
     assert package.TEST_SH is runner.TEST_SH
