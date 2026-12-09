@@ -123,6 +123,18 @@ def next_action(runs: list[dict], cfg: dict, hardened: bool = False) -> tuple[st
         real = decisive_runs(runs, cfg)
     except _Park as e:
         return "label", str(e)
+    park = infra_park(runs, cfg)
+    if park:
+        return "label", park
+    glm = [r for r in real if r["who"] == "glm"]
+    tea = [r for r in real if r["who"] == "teacher"]
+    return _sequential_rule(glm, tea, c, hardened)
+
+
+def infra_park(runs: list[dict], cfg: dict) -> str | None:
+    """parked:infra (more consecutive infra runs than calib.infra_retries) or parked:infra_repeat:<sig> (the same
+    deterministic error signature calib.infra_repeat_park times in a row), else None."""
+    c = cfg["calib"]
     trailing, streak = [], []
     for r in reversed(runs):
         if r.get("preflight_refused") or r.get("obsolete_probe_job"):
@@ -134,16 +146,120 @@ def next_action(runs: list[dict], cfg: dict, hardened: bool = False) -> tuple[st
             trailing.append(r)          # a run proven to make no model call is not an infra attempt
     trailing_infra = len(trailing)
     if trailing_infra > c["infra_retries"]:
-        return "label", "parked:infra"
+        return "parked:infra"
     repeat = failclass.repeat_limit(streak[0].get("error_signature") if streak else None, c)
     window = streak[:repeat]
     if len(window) >= repeat:
         sigs = [r.get("error_signature") for r in window]
         if sigs[0] and len(set(sigs)) == 1 and all(r.get("deterministic", True) for r in window):
             short = window[0].get("error_signature_short") or "sig"
-            return "label", f"parked:infra_repeat:{short}"
-    glm = [r for r in real if r["who"] == "glm"]
-    tea = [r for r in real if r["who"] == "teacher"]
+            return f"parked:infra_repeat:{short}"
+    return None
+
+
+# ------------------------------------------------------------------ calib.policy = "ds4" (Richard 2026-12-10)
+# The student (DeepSeek) runs calib.ds4_student_runs (4) times in parallel, then:
+#   all pass                         -> "easy"  (not kept: dropped)
+#   >= calib.ds4_medium_min (2) pass -> teacher (Opus) calib.ds4_teacher_runs (2) times -> "medium"
+#   fewer passes                     -> teacher 2 times -> any teacher pass "hard", none "frontier"
+# Infra runs are not attempts (relaunched up to the infra_park limits); every run's job dir is kept.
+POLICIES = ("sequential", "ds4")
+
+
+def policy(cfg: dict) -> str:
+    p = cfg["calib"].get("policy") or "sequential"
+    if p not in POLICIES:
+        raise ValueError(f"calib.policy must be one of {POLICIES}, got {p!r}")
+    return p
+
+
+def policy_tag(cfg: dict) -> str:
+    """Recorded on every run: the policy and the task limits it ran under (a run under another tag is stale)."""
+    pk = cfg.get("package") or {}
+    return (f"{policy(cfg)}:{float(pk.get('agent_hours', 2)):g}h:{int(pk.get('task_cpus', 2))}c:"
+            f"{int(pk.get('task_memory_mb', 4096))}m")
+
+
+def task_limits(pkg: Path) -> dict | None:
+    """Agent time limit and resources of a packaged task (task.toml), None if unreadable."""
+    try:
+        t = tomllib.loads((Path(pkg) / "task.toml").read_text())
+        return dict(agent_sec=float(t["agent"]["timeout_sec"]), cpus=int(t["environment"]["cpus"]),
+                    memory_mb=int(t["environment"].get("memory_mb") or 0))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def wanted_limits(cfg: dict) -> dict:
+    from .package import task_cpus, task_memory_mb
+    return dict(agent_sec=float(cfg["package"]["agent_hours"] * 3600), cpus=task_cpus(cfg),
+                memory_mb=task_memory_mb(cfg))
+
+
+def current_runs(runs: list[dict], cfg: dict) -> list[dict]:
+    """The runs the ds4 rule counts: launched under policy ds4 on a package with the configured limits.  Earlier
+    runs (another rule, a 2 h / 2-CPU package) stay in runs.json and their job dirs are kept, but do not count."""
+    want = wanted_limits(cfg)
+    return [r for r in runs if r.get("policy") == "ds4" and r.get("limits") == want
+            and not r.get("obsolete_probe_job")]
+
+
+def ds4_counts(runs: list[dict], cfg: dict) -> dict:
+    """Decisive student / teacher runs of the ds4 rule (the first N of each role), with pass counts."""
+    c = cfg["calib"]
+    real = [r for r in decisive_runs(current_runs(runs, cfg), cfg) if r.get("outcome") is not None]
+    n_s, n_t = int(c.get("ds4_student_runs", 4)), int(c.get("ds4_teacher_runs", 2))
+    glm = [r for r in real if r["who"] == "glm"][:n_s]
+    tea = [r for r in real if r["who"] == "teacher"][:n_t]
+    return dict(n_s=n_s, n_t=n_t, glm=glm, tea=tea, ds_pass=sum(r["outcome"] == "pass" for r in glm),
+                opus_pass=sum(r["outcome"] == "pass" for r in tea),
+                opus_timeouts=sum(1 for r in tea if is_timeout(r)))
+
+
+def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
+    """("run", who, k): launch k more runs of who (k counts runs already pending); ("wait", None, 0): the needed
+    runs are pending; ("label", label, 0)."""
+    c = cfg["calib"]
+    try:
+        cnt = ds4_counts(runs, cfg)
+    except _Park as e:
+        return "label", str(e), 0
+    runs = current_runs(runs, cfg)
+    park = infra_park(runs, cfg)
+    if park:
+        return "label", park, 0
+    pend = [r for r in runs if r.get("outcome") is None]
+    if len(cnt["glm"]) < cnt["n_s"]:
+        k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
+        return ("run", "glm", k) if k > 0 else ("wait", None, 0)
+    if cnt["ds_pass"] >= cnt["n_s"]:
+        return "label", "easy", 0
+    if len(cnt["tea"]) < cnt["n_t"]:
+        if not c.get("teacher_available", True):
+            return "label", "parked:teacher_unavailable", 0
+        k = cnt["n_t"] - len(cnt["tea"]) - sum(1 for r in pend if r.get("who") == "teacher")
+        return ("run", "teacher", k) if k > 0 else ("wait", None, 0)
+    if cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2)):
+        return "label", "medium", 0
+    return "label", ("hard" if cnt["opus_pass"] else "frontier"), 0
+
+
+def ds4_flags(runs: list[dict], cfg: dict, label: str) -> list[str]:
+    """Review hints: a medium task no teacher run solved (DeepSeek can, Opus cannot: check the grader); frontier
+    teacher runs that ended on the time limit."""
+    try:
+        cnt = ds4_counts(runs, cfg)
+    except _Park:
+        return []
+    flags = []
+    if label == "medium" and cnt["tea"] and not cnt["opus_pass"]:
+        flags.append(f"opus_0of{len(cnt['tea'])}")
+    if cnt["opus_timeouts"]:
+        flags.append(f"opus_timeouts_{cnt['opus_timeouts']}")
+    return flags
+
+
+def _sequential_rule(glm, tea, c, hardened):
     if not glm:
         return "run", "glm"
     need = int(c.get("hardened_min_student_runs", 1) or 1) if hardened else 1
@@ -453,7 +569,7 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
     rec = dict(who=who, n=n, item=item_dir.name, model=model, job_name=job_name, config=str(p),
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
-               outcome=None, epoch=epoch)
+               outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(item_dir / "pkg"))
     if cfg.get("config_path"):
         rec["config_path"] = cfg["config_path"]
     if _unprepared(cfg, who, rec["task"]):

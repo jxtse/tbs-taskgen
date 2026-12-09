@@ -33,7 +33,7 @@ def test_fractional_budget_kept_and_task_toml_cpus_match():
     assert "779.5 seconds" in package.instruction_text(cfg, {"form": "PROG"}, "x\n")
     assert f"cpus = {package.TASK_CPUS}\n" in package.TASK_TOML.format(
         task_id="t", desc="d", keywords="[]", domain="", field="", form="", expert_h=1.0, verifier_sec=1.0,
-        agent_sec=1.0, cpus=package.TASK_CPUS, verifier_network="", agent_network="", env_network="")
+        agent_sec=1.0, cpus=package.TASK_CPUS, memory_mb=4096, verifier_network="", agent_network="", env_network="")
 
 
 

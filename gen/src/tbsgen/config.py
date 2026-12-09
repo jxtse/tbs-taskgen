@@ -554,6 +554,13 @@ DEFAULTS: dict[str, Any] = {
         # -> "easy".  2 = the original GLM 1/2 rule; 3 = GLM#2 and GLM#3 (a 2/3 task is medium, not easy)
         "student_runs_on_first_pass": 2,
         "keep_labels": ["hard", "unstable"],  # decision 2026-11-05: GLM 1/2, or GLM 0 + teacher pass
+        # Label rule: "sequential" (above: GLM#1, then teacher or more GLM runs) or "ds4" (Richard 2026-12-10):
+        # ds4_student_runs student runs at once; all pass -> easy; >= ds4_medium_min pass -> ds4_teacher_runs teacher
+        # runs (recorded) -> medium; fewer -> teacher runs -> any pass hard, none frontier (calib.ds4_plan)
+        "policy": "sequential",
+        "ds4_student_runs": 4,
+        "ds4_teacher_runs": 2,
+        "ds4_medium_min": 2,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
@@ -634,6 +641,12 @@ DEFAULTS: dict[str, Any] = {
     "package": {
         "dockerfile_mode": "selfcontained",  # "selfcontained" (pip in Dockerfile, portable) | "local_base"
         "agent_hours": 2,
+        # packaged task resources ([environment] of task.toml; the verifier time note states task_cpus).  The
+        # training library standard (Richard 2026-12-08): agent_hours 8, task_cpus 4, task_memory_mb 8192.
+        "task_cpus": 2,
+        "task_memory_mb": 4096,
+        # True: the statement carries no agent time budget (S6C is not given one; PKG removes a leftover line)
+        "no_time_budget": False,
         "verifier_timeout": 900,
         "autofix_verifier_timeout": True,
         "max_verifier_timeout_s": 7200,

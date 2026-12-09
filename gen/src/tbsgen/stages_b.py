@@ -30,6 +30,9 @@ def s6c(P, it):
                                 measure=json.dumps({k: meas[k] for k in ("ref", "mid", "naive")}),
                                 thresholds=json.dumps(thr), mid_drop=g.get("mid_drop"), naive_drop=g.get("naive_drop"),
                                 hours=P.cfg["package"]["agent_hours"])
+        if P.cfg["package"].get("no_time_budget"):
+            user = user.replace(f"; time budget\n  {P.cfg['package']['agent_hours']} h.",
+                                "; no agent time budget (the\n  harness sets the time limit).")
         # S6C rewrites the whole statement: name the S5G quotes S7 checks word for word, or a paraphrase of a
         # correctly disclosed assumption fails assumptions_stated and S8 cannot see what the original wording was
         user += quote_block(spec.get("generator_assumptions", []))
@@ -945,6 +948,9 @@ def _save_run(it, rec):
 
 
 def _finish_unkept_label(P, it, label):
+    if label == "easy" and calib.policy(P.cfg) == "ds4":
+        # Richard 2026-12-10: the student solved every run -> dropped (its trajectories stay in calib-jobs)
+        return finish_job_stage(P, it, "dropped", "label:easy (ds4: student solved every run)")
     if label == "easy":
         reason = "S9b exhausted" if difficulty.variant_enabled(P.cfg, it) else "not kept; S9b variants off"
         return it.finish("done", f"label:easy ({reason})")
@@ -1024,6 +1030,8 @@ def _s9(P, it):
             return it.finish("parked", f"remote_unknown: {rec['job_name']}")
     runs = read_json(it.p("calib", "runs.json"), [])
     pending = [r for r in runs if r.get("outcome") is None]
+    if calib.policy(P.cfg) == "ds4":
+        return _s9_ds4(P, it, runs, pending)
     if pending:
         return it.finish("waiting", f"awaiting {pending[-1]['who']} run {pending[-1]['job_name']}")
     if it.state.get("harden_pending") or difficulty.should_harden(P.cfg, it, runs):
@@ -1035,41 +1043,128 @@ def _s9(P, it):
         if wait:                        # the relay refused the last run: wait, then launch the same role again
             return it.finish("waiting", wait)
     if act == "label":
-        it.state["calib_label"] = what
-        it.save()
-        if what == "easy" and difficulty.variant_rounds_left(P.cfg, it):
-            # S9b: the student passed both decisive runs -> re-author a harder variant of this task and re-calibrate
-            # it instead of discarding the version (difficulty.start_hardening, kind="variant"; own depth + budget)
-            return start_hardening(P, it, kind=difficulty.KIND_VARIANT)
-        if it.state.get("timeout_fix_requires_review"):
-            it.state["review_round"] = review.next_round(it.dir, it.state)
-            return it.goto("S9R", f"label:{what}; verifier timeout fixed")
-        if not P.cfg.get("review", {}).get("enabled"):
-            scopes = _probe_scopes(it)
-            if scopes or what == "frontier":
-                why = review_gate(P, it, scopes)
-                if why and scopes:
-                    return _park_unreviewed(P, it, scopes)
-                if why:
-                    return finish_job_stage(P, it, "parked", f"frontier:unreviewed ({why})")
-                if what == "frontier" or what in c["keep_labels"]:
-                    return it.advance("S9", "S10", label=what)
-        if review.reviewable(P.cfg, what):
-            # S9R: kept labels must pass the review before S10; parked:teacher_failed is reviewed as a diagnosis.
-            # A fresh round number per version: review job names / verdict records never collide with an earlier
-            # version's (a hardened / variant version is reviewed again under its own round).
-            it.state["review_round"] = review.next_round(it.dir, it.state)
-            return it.goto("S9R", f"label:{what}")
-        if what.startswith("parked"):
-            return finish_job_stage(P, it, "parked", what)
-        if what in c["keep_labels"]:
-            return it.advance("S9", "S10", label=what)
-        return _finish_unkept_label(P, it, what)
+        return _s9_label(P, it, what)
+    out, ret = _launch_calib_run(P, it, what)
+    return ret
+
+
+def _s9_ds4(P, it, runs, pending):
+    """calib.policy = "ds4": launch every student run the rule needs (up to ds4_student_runs at once, each its own
+    Harbor job; each run waits for a free slot like any S9 job), then the teacher runs, then label."""
+    have, want = calib.task_limits(it.p("pkg")), calib.wanted_limits(P.cfg)
+    if have != want:
+        if pending:
+            return it.finish("waiting", f"awaiting {len(pending)} run(s) under the old package limits, then PKG")
+        P.store.event("calib_repackage", item=it.item_id, have=have, want=want)
+        return it.goto("PKG", f"repackage: task limits {have} -> {want} (ds4)")
+    act, what, k = calib.ds4_plan(runs, P.cfg)
+    if act == "label" and not pending:
+        return _s9_label(P, it, what)
+    if act == "label":
+        # a park / label decided while runs are still out (e.g. an infra streak): let them finish first
+        return it.finish("waiting", f"awaiting {pending[-1]['who']} run {pending[-1]['job_name']} (then {what})")
+    if act == "run":
+        last = next((r for r in reversed(runs) if r.get("who") == what and r.get("outcome") is not None), None)
+        wait = calib.preflight_wait(P.cfg, last)
+        if wait and not pending:
+            return it.finish("waiting", wait)
+        if not wait:
+            launched = 0
+            for _ in range(k):
+                out, ret = _launch_calib_run(P, it, what)
+                it.load()
+                if out != "submitted":
+                    if launched or pending:
+                        break                   # the rest wait for a slot; the item waits on its running jobs
+                    return ret
+                launched += 1
+            if launched:
+                it.state["status"] = "waiting"
+                it.save()
+                P.store.event("calib_ds4_launched", item=it.item_id, who=what, n=launched)
+    runs = read_json(it.p("calib", "runs.json"), []) or []
+    pend = [r for r in runs if r.get("outcome") is None]
+    if pend:
+        return it.finish("waiting", f"awaiting {len(pend)} run(s): {', '.join(r['job_name'] for r in pend[:4])}")
+    return it.finish("waiting", f"calib ds4: {act} {what or ''} queued")
+
+
+def _write_calib_summary(P, it, runs, label):
+    """calib/summary.json + one line in <run>/calib-index.jsonl: every run (who, model, outcome, minutes, cost,
+    job dir) and the label, so the trajectories of this calibration can be found without the item state."""
+    keep = ("who", "n", "model", "job_name", "outcome", "result_type", "minutes", "cost_usd", "cost_kind", "job_dir",
+            "policy", "epoch")
+    rows = [{k: r.get(k) for k in keep} | {"reward": (r.get("trial") or {}).get("reward")}
+            for r in runs if not r.get("obsolete_probe_job")]
+    doc = dict(item_id=it.item_id, label=label, policy=calib.policy_tag(P.cfg),
+               epoch=int(it.state.get("calib_epoch", 0)), counts=it.state.get("calib_counts"), runs=rows,
+               pkg_sha=calib.pkg_sha(it.p("pkg")) if it.p("pkg").is_dir() else None, ts=time.time())
+    write_json(it.p("calib", "summary.json"), doc)
+    try:
+        with open(P.store.root / "calib-index.jsonl", "a") as fh:
+            fh.write(json.dumps(doc, default=str) + "\n")
+    except OSError as e:
+        P.store.event("calib_index_failed", item=it.item_id, error=str(e)[:200])
+
+
+def _s9_label(P, it, what):
+    c = P.cfg["calib"]
+    if calib.policy(P.cfg) == "ds4":
+        runs = read_json(it.p("calib", "runs.json"), []) or []
+        try:
+            cnt = calib.ds4_counts(runs, P.cfg)
+            it.state["calib_counts"] = dict(ds_pass=cnt["ds_pass"], ds_n=len(cnt["glm"]), opus_pass=cnt["opus_pass"],
+                                            opus_n=len(cnt["tea"]), policy=calib.policy_tag(P.cfg),
+                                            flags=calib.ds4_flags(runs, P.cfg, what))
+        except calib._Park:
+            pass
+        _write_calib_summary(P, it, runs, what)
+        if what == "easy":
+            it.state["calib_label"] = what
+            it.save()
+            return _finish_unkept_label(P, it, what)     # ds4: easy is never kept, whatever keep_labels says
+    it.state["calib_label"] = what
+    it.save()
+    if what == "easy" and difficulty.variant_rounds_left(P.cfg, it):
+        # S9b: the student passed both decisive runs -> re-author a harder variant of this task and re-calibrate
+        # it instead of discarding the version (difficulty.start_hardening, kind="variant"; own depth + budget)
+        return start_hardening(P, it, kind=difficulty.KIND_VARIANT)
+    if it.state.get("timeout_fix_requires_review"):
+        it.state["review_round"] = review.next_round(it.dir, it.state)
+        return it.goto("S9R", f"label:{what}; verifier timeout fixed")
+    if not P.cfg.get("review", {}).get("enabled"):
+        scopes = _probe_scopes(it)
+        if scopes or what == "frontier":
+            why = review_gate(P, it, scopes)
+            if why and scopes:
+                return _park_unreviewed(P, it, scopes)
+            if why:
+                return finish_job_stage(P, it, "parked", f"frontier:unreviewed ({why})")
+            if what == "frontier" or what in c["keep_labels"]:
+                return it.advance("S9", "S10", label=what)
+    if review.reviewable(P.cfg, what):
+        # S9R: kept labels must pass the review before S10; parked:teacher_failed is reviewed as a diagnosis.
+        # A fresh round number per version: review job names / verdict records never collide with an earlier
+        # version's (a hardened / variant version is reviewed again under its own round).
+        it.state["review_round"] = review.next_round(it.dir, it.state)
+        return it.goto("S9R", f"label:{what}")
+    if what.startswith("parked"):
+        return finish_job_stage(P, it, "parked", what)
+    if what in c["keep_labels"]:
+        return it.advance("S9", "S10", label=what)
+    return _finish_unkept_label(P, it, what)
+
+
+def _launch_calib_run(P, it, what):
+    """Prepare and launch the next run of `what` (glm / teacher).  Returns ("submitted", result) when a job was
+    submitted (result: the item's waiting state), else ("stop", result) -- the caller returns result."""
+    c = P.cfg["calib"]
+    runs = read_json(it.p("calib", "runs.json"), [])
     n = sum(1 for r in runs if r["who"] == what) + 1
     full = _slots_full(P, who=what) if c.get("allow_submit") else None
     if full:
         # checked before anything is prepared or persisted: the next step starts this run from scratch (same n)
-        return it.finish("waiting", f"calib {what} run {n} queued: {full}")
+        return "stop", it.finish("waiting", f"calib {what} run {n} queued: {full}")
     if c.get("prepare_command") and calib.prepared_dir(P.cfg, what):
         # environment-preparation hook: build the run-ready copy of pkg/ before the job config points at it
         prep = calib.ensure_prepared(P.cfg, it.dir, what)
@@ -1077,24 +1172,24 @@ def _s9(P, it):
             P.store.event("calib_prepared", item=it.item_id, who=what, ok=prep.get("ok"), sec=prep.get("sec"),
                           error=(prep.get("error") or "")[:300])
         if not prep.get("ok"):
-            return it.finish("waiting", f"calib blocked: prepare_command failed ({(prep.get('error') or '')[:120]}); "
+            return "stop", it.finish("waiting", f"calib blocked: prepare_command failed ({(prep.get('error') or '')[:120]}); "
                                         "fix and run `tbsgen calib prepare --item ID`")
     stale = calib.stale_prepared(P.cfg, it.dir, what, int(it.state.get("calib_epoch", 0)))
     if stale:
-        return it.finish("waiting", f"calib blocked: {stale}")
+        return "stop", it.finish("waiting", f"calib blocked: {stale}")
     rec = calib.prepare(P.cfg, it.dir, what, n, epoch=int(it.state.get("calib_epoch", 0)))
     if rec.get("blocked"):
-        return it.finish("waiting", f"calib blocked: {rec['blocked']}")
+        return "stop", it.finish("waiting", f"calib blocked: {rec['blocked']}")
     if not c.get("allow_submit"):
         rec["launch_permit"] = calib.new_permit(Path(rec["config"]).parent)
         _save_run(it, rec)
         P.store.event("calib_submit_prepared", item=it.item_id, who=what, config=rec["config"])
-        return it.finish("waiting", f"prepared {what} run {n}; submit disabled (calib.allow_submit=false)")
+        return "stop", it.finish("waiting", f"prepared {what} run {n}; submit disabled (calib.allow_submit=false)")
     cap = P.cfg["budget"].get("run_usd_total")
     if cap is not None and calib.actual_spend(P.ledger) >= float(cap):
         # reservations only gate admission; a single Harbor run has no hard cost ceiling, so once settled
         # actual spend reaches the cap no further run is started (review #6)
-        return it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})")
+        return "stop", it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})")
     it.state.pop("infra_backoff_until", None)     # a new scheduled run ends the no-model backoff
     with slot_lock(P):
         full = _slots_full(P, rec["job_name"], rec["who"])
@@ -1103,16 +1198,16 @@ def _s9(P, it):
             rec = calib.launch(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
     if full:
         # nothing persisted: the next step prepares this run again (same n; the prepared copy is reused)
-        return it.finish("waiting", f"calib {what} run {n} queued: {full}")
+        return "stop", it.finish("waiting", f"calib {what} run {n} queued: {full}")
     P.store.event("calib_submitted" if rec.get("submitted") else "calib_launch_failed", item=it.item_id, who=what,
                   config=rec["config"], state=rec["state"])
     if rec.get("state") == "remote_unknown":
-        return it.finish("parked", f"remote_unknown: {rec['job_name']}")
+        return "stop", it.finish("parked", f"remote_unknown: {rec['job_name']}")
     if rec.get("launch_uncertain") and rec["state"] == "reserved":
-        return it.finish("waiting", "launch_grace", job=rec["job_name"])
+        return "stop", it.finish("waiting", "launch_grace", job=rec["job_name"])
     if rec.get("submitted"):
-        return it.finish("waiting", f"submitted {what} run {n}: {rec['job_name']}")
-    return it.goto("S9", f"launch failed: {rec.get('error', '')[:120]}")
+        return "submitted", it.finish("waiting", f"submitted {what} run {n}: {rec['job_name']}")
+    return "stop", it.goto("S9", f"launch failed: {rec.get('error', '')[:120]}")
 
 
 def ingest(P, it, job_dir: str | None = None) -> dict:
@@ -1604,6 +1699,8 @@ def _release_reviewed(P, it, previous, scopes):
                   channel="frontier" if label == "frontier" else "main", **extra,
                   calib_runs=summ, result_types=[x["result_type"] for x in summ],
                   pkg_sha=sha, calib_epoch=epoch, review=rev, difficulty=_difficulty_summary(it))
+    if it.state.get("calib_counts"):
+        record["calib_counts"] = it.state["calib_counts"]
     checked = it.state
     if it.load().state != checked:
         return
@@ -1702,7 +1799,12 @@ def poll_calibration(P, it):
         if stage not in ("S9", "S9R") or not (it.state["status"] == "waiting" or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
-        cur = next((r for r in runs if calib.pending_launcher(r, P.ledger)), None)
+        live = [r for r in runs if calib.pending_launcher(r, P.ledger)]
+        # several runs can be out at once (calib.policy ds4): ingest whichever finished first, so a finished job
+        # does not hold its slot while an earlier one is still running
+        cur = next((r for r in live if r.get("state") == "remote_unknown"), None) or next(
+            (r for r in live if (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")),
+            None) or (live[0] if live else None)
         if _remote_parked(it):
             if cur and cur.get("state") == "remote_unknown":
                 save = _save_run if stage == "S9" else _save_review

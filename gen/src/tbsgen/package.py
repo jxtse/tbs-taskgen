@@ -50,7 +50,7 @@ timeout_sec = {agent_sec}
 [environment]
 build_timeout_sec = 900.0
 cpus = {cpus}
-memory_mb = 4096
+memory_mb = {memory_mb}
 storage_mb = 4096
 gpus = 0
 {env_network}
@@ -69,7 +69,7 @@ ENV PIP_NO_INDEX=1 PIP_INDEX_URL=http://127.0.0.1:9/no-index PIP_EXTRA_INDEX_URL
 DOCKERFILE_SELF = """FROM python:3.11-slim
 RUN python -m pip install --no-cache-dir numpy==2.1.3 scipy==1.14.1 pandas==2.2.3 scikit-learn==1.5.2 \\
         statsmodels==0.14.4 pytest==8.3.3{extra}
-ENV OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2
+{threads}
 {offline}WORKDIR /app
 COPY data /app/data
 RUN mkdir -p /app/output
@@ -108,7 +108,8 @@ def dockerfile(cfg: dict, mode: str | None = None, extra_pip=()) -> str:
         raise ValueError("invalid extra_pip")
     off = OFFLINE_INDEX if (cfg["package"].get("network") or {}).get("disable_index") else ""
     if (mode or cfg["package"]["dockerfile_mode"]) == "selfcontained":
-        return DOCKERFILE_SELF.format(offline=off, extra="".join(" " + pin for pin in extra_pip))
+        return DOCKERFILE_SELF.format(offline=off, extra="".join(" " + pin for pin in extra_pip),
+                                      threads=thread_env(cfg))
     return DOCKERFILE_LOCAL.format(image=cfg["sandbox"]["image"], offline=off)
 
 
@@ -167,7 +168,8 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
         keywords=json.dumps(spec.get("competencies", [])[:8], ensure_ascii=False),
         domain=_q(spec.get("domain", "")), field=_q(spec.get("field", "")), form=_q(spec.get("form", "")),
         expert_h=float(spec.get("expert_time_hours", 2.0)), verifier_sec=source_verifier_timeout(cfg, spec, task),
-        agent_sec=float(pk["agent_hours"] * 3600), cpus=TASK_CPUS, **network_policy(cfg)))
+        agent_sec=float(pk["agent_hours"] * 3600), cpus=task_cpus(cfg), memory_mb=task_memory_mb(cfg),
+        **network_policy(cfg)))
     provenance = dict(provenance, extra_pip=spec.get("extra_pip", []),
                       verifier_overhead_sec=pk.get("verifier_overhead_sec", 120))
     (out / "provenance.json").write_text(json.dumps(provenance, indent=1, ensure_ascii=False, default=str))
@@ -215,7 +217,58 @@ def verifier_time_errors(pkg: Path, overhead: float) -> list[str]:
     return []
 
 
-TASK_CPUS = 2          # [environment].cpus of every packaged task (also stated in the instruction's time note)
+TASK_CPUS = 2          # default [environment].cpus of a packaged task (package.task_cpus overrides it)
+
+
+def thread_env(cfg: dict | None) -> str:
+    """The BLAS / OpenMP thread line of a task image: as many threads as the task has CPUs."""
+    n = task_cpus(cfg)
+    return f"ENV OMP_NUM_THREADS={n} OPENBLAS_NUM_THREADS={n} MKL_NUM_THREADS={n} NUMEXPR_NUM_THREADS={n}"
+
+
+def task_cpus(cfg: dict | None) -> int:
+    return int(((cfg or {}).get("package") or {}).get("task_cpus") or TASK_CPUS)
+
+
+def task_memory_mb(cfg: dict | None) -> int:
+    return int(((cfg or {}).get("package") or {}).get("task_memory_mb") or 4096)
+
+
+# Agent time budgets a statement must not carry when package.no_time_budget is on (the agent's limit is the
+# harness's task.toml [agent].timeout_sec).  The verifier's own wall-clock limit (seconds, solution_cli) is kept.
+_H = r"\**\s*(?:about |roughly |approximately |up to )?\**\s*(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s*\**\s*(?:hours?|h)\b"
+_TB = re.compile(r"\btime budget\b[^.!?\n]{0,40}?" + _H + r"|\byou have\s+(?:a\s+)?" + _H + r"|^\W*time budget\b|"
+                 + _H + r"\s*(?:time )?budget\b|"
+                 r"\b(?:\d+(?:\.\d+)?|one|two|three|four|eight) hours? of (?:working|agent) time\b", re.I | re.M)
+_TB_KEEP = re.compile(r"seconds?\b|\bverifier\b|solution_cli", re.I)
+
+
+def strip_time_budget(text: str) -> str:
+    """Remove agent time-budget sentences ("Time budget: about 2 hours.", "You have about **2 hours**. ...") and a
+    "## Time budget" heading; a list item or line left empty is removed with it."""
+    out, section = [], False
+    for line in text.split("\n"):
+        if re.match(r"^#{1,4}\s*time budget\s*$", line.strip(), re.I):
+            section = True                      # drop the heading and its body up to the next heading
+            continue
+        if section:
+            if not line.lstrip().startswith("#") and not line.lstrip().startswith("<!--"):
+                continue
+            section = False
+        if not _TB.search(line) or _TB_KEEP.search(line) and not re.match(r"^\W*time budget", line, re.I):
+            out.append(line)
+            continue
+        parts = re.split(r"(?<=[.!?])(?:\*\*)?\s+", line)
+        kept = [x for x in parts if not _TB.search(x) or _TB_KEEP.search(x)]
+        rest = " ".join(kept).strip()
+        if re.fullmatch(r"[-*#>\s]*", rest):
+            continue
+        lead = re.match(r"^\s*(?:[-*]\s+)?", line).group(0)
+        out.append(rest if rest.startswith(lead.strip() or "\0") else lead + rest.lstrip("-* "))
+    text = "\n".join(out)
+    # a remaining reference to the (removed) agent budget, e.g. "well under the time budget": the harness limit
+    text = re.sub(r"\b(within|under|of) the time budget\b(?![^.\n]{0,30}second)", r"\1 the time limit", text)
+    return re.sub(r"\n{3,}", "\n\n", text)
 TIME_NOTE_MARK = "<!-- tbsgen:verifier-time -->"
 TIME_NOTE_END = "<!-- /tbsgen:verifier-time -->"
 
@@ -234,11 +287,14 @@ def instruction_text(cfg: dict, spec: dict, text: str) -> str:
     kept), so it is idempotent and safe if the marked statement was copied back into task/."""
     from .runner import scored_budget
     text = strip_time_note(text).rstrip() + "\n"
+    if ((cfg or {}).get("package") or {}).get("no_time_budget"):
+        text = strip_time_budget(text).rstrip() + "\n"
     if spec.get("form") != "PROG":
         return text
     sb = f"{scored_budget(cfg):g}"
+    cpus = task_cpus(cfg)
     return (text + "\n" + TIME_NOTE_MARK + "\n## Verifier time limit\n"
-            f"The verifier runs `solution_cli.py` once on each hidden input set, on {TASK_CPUS} CPU cores. These scored "
+            f"The verifier runs `solution_cli.py` once on each hidden input set, on {cpus} CPU cores. These scored "
             f"runs together get at most {sb} seconds of wall time (timed repeats for runtime metrics, if any, have "
             "their own allowance). A run still going when the time is used up is stopped and scored as a failed run "
             "(missing or partial outputs). Make sure your program finishes well within this limit.\n" + TIME_NOTE_END
