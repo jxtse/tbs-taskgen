@@ -183,22 +183,43 @@ _SUBPROCESS = {"run", "Popen", "call", "check_call", "check_output"}
 OUTPUT_ROOT = "/app/output"
 
 
-def _names_output(node: ast.AST, aliases: set[str]) -> bool:
+def _literal_path(node, aliases):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return Path(node.value)
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        parts = (node.left, node.right)
+    elif isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Path":
+        parts = node.args
+    elif isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "joinpath":
+        parts = [node.func.value, *node.args]
+    else:
+        return None
+    values = [_literal_path(part, aliases) for part in parts]
+    if values and all(value is not None for value in values):
+        return Path(*values)
+    return None
+
+
+def _names_output(node: ast.AST, aliases: dict) -> bool:
     for n in ast.walk(node):
-        if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.rstrip("/").startswith(OUTPUT_ROOT):
-            return True
-        if isinstance(n, ast.Name) and n.id in aliases:
+        path = _literal_path(n, aliases)
+        if path is not None and path.is_relative_to(OUTPUT_ROOT):
             return True
     return False
 
 
-def _output_aliases(tree: ast.AST) -> set[str]:
-    """Names assigned from an expression that mentions /app/output (one level: OUT = Path('/app/output'))."""
-    names: set[str] = set()
+def _output_aliases(tree: ast.AST) -> dict:
+    aliases = {}
     for n in ast.walk(tree):
-        if isinstance(n, ast.Assign) and _names_output(n.value, set()):
-            names |= {t.id for t in n.targets if isinstance(t, ast.Name)}
-    return names
+        if isinstance(n, ast.Assign):
+            path = _literal_path(n.value, aliases)
+            if path is None and _names_output(n.value, aliases):
+                path = Path(OUTPUT_ROOT)
+            if path is not None:
+                aliases.update({t.id: path for t in n.targets if isinstance(t, ast.Name)})
+    return aliases
 
 
 def verifier_lint(tests_dir: Path) -> list[dict]:
@@ -226,12 +247,10 @@ def verifier_lint(tests_dir: Path) -> list[dict]:
             if lesson and _names_output(n, aliases) and not _safe_walk(n, name):
                 found.append(dict(lesson=lesson, file=f.name, line=n.lineno, call=name))
             if name in _SUBPROCESS and owner in ("subprocess", "sp"):
-                kws = {k.arg for k in n.keywords}
-                # only an explicit keyword shows the child gets its own session; **kwargs counts only when it is a
-                # dict this file builds with start_new_session=True (or preexec_fn) in it
-                kws |= {"start_new_session" for k in n.keywords
-                        if k.arg is None and isinstance(k.value, ast.Name) and k.value.id in session_dicts}
-                if "start_new_session" not in kws and "preexec_fn" not in kws and not _system_tool(n):
+                session = any(_session_keyword(k.arg, k.value) or
+                              (k.arg is None and isinstance(k.value, ast.Name) and k.value.id in session_dicts)
+                              for k in n.keywords)
+                if not session and not _system_tool(n):
                     found.append(dict(lesson="S3", file=f.name, line=n.lineno, call=f"{owner}.{name}"))
     return found
 
@@ -249,15 +268,21 @@ def _system_tool(call: ast.Call) -> bool:
     return isinstance(head, ast.Constant) and isinstance(head.value, str) and not _RUNS_CODE.search(head.value)
 
 
+def _session_keyword(key, value):
+    if key == "start_new_session":
+        return isinstance(value, ast.Constant) and value.value is True
+    return (key == "preexec_fn" and isinstance(value, ast.Attribute) and value.attr == "setsid"
+            and isinstance(value.value, ast.Name) and value.value.id == "os")
+
+
 def _session_dicts(tree: ast.AST) -> set[str]:
-    """Names assigned a dict literal / dict(...) call that sets start_new_session=True or preexec_fn."""
+    """Recognize literal session settings passed through a named kwargs dictionary."""
     def sets_session(v) -> bool:
-        if isinstance(v, ast.Dict):
-            return any(isinstance(k, ast.Constant) and (k.value == "preexec_fn" or k.value == "start_new_session"
-                       and isinstance(x, ast.Constant) and x.value is True) for k, x in zip(v.keys, v.values))
+        if isinstance(v, ast.Dict) and all(isinstance(k, ast.Constant) for k in v.keys):
+            values = {k.value: x for k, x in zip(v.keys, v.values)}
+            return any(_session_keyword(k, x) for k, x in values.items())
         if isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "dict":
-            return any(k.arg == "preexec_fn" or k.arg == "start_new_session" and isinstance(k.value, ast.Constant)
-                       and k.value.value is True for k in v.keywords)
+            return any(_session_keyword(k.arg, k.value) for k in v.keywords)
         return False
     names = set()
     for n in ast.walk(tree):

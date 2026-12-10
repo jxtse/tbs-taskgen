@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from tbsgen import runner, package
+from tbsgen import runner, lessons, package
 
 
 @pytest.mark.parametrize("kind", ["directory_link", "fifo"])
@@ -37,3 +37,10 @@ def test_package_includes_authored_helpers(tmp_path):
     for source in (task / "tests").rglob("*.py"):
         rel = source.relative_to(task / "tests")
         assert (pkg / "tests" / rel).read_bytes() == (staged / rel).read_bytes() == source.read_bytes()
+
+
+def test_joined_output_and_literal_session(tmp_path):
+    (tmp_path / "grader.py").write_text(
+        'out = Path("/app") / "output"\nout.rglob("*")\n'
+        'subprocess.run(["python", entry], start_new_session=False)\n')
+    assert {x["lesson"] for x in lessons.verifier_lint(tmp_path)} == {"S1", "S3"}
