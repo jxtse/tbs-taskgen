@@ -103,3 +103,17 @@ def test_paused_proven_nonstart_settles_without_resuming(tmp_path):
     assert it.load().state["status"] == "paused"
 
 
+def test_s10_refuses_easy(tmp_path):
+    from test_review_s9r import V, _env, _finish as finish_review, _to_label
+
+    P, iid, jobs = _env(tmp_path, keep_labels=["easy"])
+    _to_label(P, iid, jobs, seq=(1.0, 1.0))
+    it = P.store.item(iid)
+    [rec] = read_json(it.p("review", "runs.json"))
+    finish_review(jobs, rec["job_name"], verdict=V("pass"))
+    stages_b.watch_tick(P, only=[iid])
+    assert stages_b._live_release(P, iid)["review"]["verdict"] == "pass"
+    P.cfg["calib"]["policy"] = "ds4"
+    stages_b.s10(P, it)
+    assert stages_b._live_release(P, iid) is None
+    assert it.load().state["status"] == "dropped"

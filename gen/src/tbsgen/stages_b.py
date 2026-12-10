@@ -1806,6 +1806,10 @@ def s10(P, it):
         # decision is taken once per item, before the first append, not re-taken against a later inventory.
         scopes = _probe_scopes(it)
         previous = _live_release(P, it.item_id)
+        label = it.state.get("calib_label")
+        if calib.policy(P.cfg) == "ds4" and label not in calib.keep_labels(P.cfg):
+            withdraw(P, it.item_id, f"S10 ineligible ds4 label: {label}")
+            return _finish_unkept_label(P, it, label)
         why = None if previous else diversity.admission(P, it, "S10")
         if why:
             withdraw(P, it.item_id, why)
