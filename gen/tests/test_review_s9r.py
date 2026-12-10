@@ -3278,3 +3278,20 @@ def test_missing_review_executable_releases_preflight(tmp_path):
         review_preflight.main(P.ledger.path, call, 0.01, str(tmp_path / "missing-launcher"))
     P.ledger.cancel_unstarted_job(iid, "S9R", "missing", call, "cancelled_unstarted")
     assert P.ledger.settled_usd(call, iid, "S9R") == 0
+
+
+def test_capped_review_runs_one_attempt():
+    """The agent budget is per Harbor trial: a capped prepared review must run exactly one attempt."""
+    from tbsgen import calib
+    class L:
+        def review_job_allowance(self, *a):
+            return 5.0
+    cfg = {"budget": {"item_review_usd_cap": 30}, "review": {"preflight_usd": 0.01}}
+    conf = {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}, "n_attempts": 2, "n_concurrent_trials": 2}
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        rec = {"who": "review", "item": "x", "ledger_stage": "S9R", "config": os.path.join(d, "job.json")}
+        calib.apply_review_budget(cfg, rec, L(), 1, conf)
+    assert conf["n_attempts"] == 1 and conf["n_concurrent_trials"] == 1
+    assert conf["retry"]["max_retries"] == 0
+    assert float(conf["agents"][0]["kwargs"]["max_budget_usd"]) == pytest.approx(4.99)

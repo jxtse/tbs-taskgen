@@ -1130,6 +1130,9 @@ def apply_review_budget(cfg, rec, ledger, call, conf):
         allowance = ledger.review_job_allowance(rec["item"], rec["ledger_stage"], call)
         conf["agents"][0]["kwargs"]["max_budget_usd"] = str(allowance - float(cfg["review"].get("preflight_usd", 0.01)))
         conf["retry"]["max_retries"] = 0
+        # the agent budget is per Harbor trial: a capped review runs exactly one attempt and one trial
+        conf["n_attempts"] = 1
+        conf["n_concurrent_trials"] = 1
         write_json(Path(rec["config"]), conf)
 
 
