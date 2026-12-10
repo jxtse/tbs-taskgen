@@ -398,7 +398,10 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
         return entry
     if now < next_at:
         return None
-    if policy.cost == PAID:
+    admission = dict(stage=stage, cls=policy.name, attempt=n + 1, reason=reason,
+                     history=len(st.get("history") or []), next_at=next_at)
+    already_debited = book.get("pending_debits", {}).get(it.item_id) == admission
+    if policy.cost == PAID and not already_debited:
         cap = int((cfg.get("retry") or {}).get("max_paid_per_day", 50))
         if _paid_used(book, today(now)) >= cap:
             return dict(item=it.item_id, cls=policy.name, action="paid_cap", attempt=n + 1, reason=reason,
@@ -408,10 +411,15 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
                     applied=False, stage=stage, next_at=now)
     if _job_running(P, it):
         return None
+    if policy.cost == PAID and not already_debited:
+        day = today(now)
+        debited = dict(book, paid_day=day, paid_count=_paid_used(book, day) + 1,
+                       pending_debits={**book.get("pending_debits", {}), it.item_id: admission})
+        write_json(_book_path(P.store.root), debited)
+        book.update(debited)
     out = _apply(P, it, policy, now, reason, n + 1, norm, same, counter)
     if policy.cost == PAID:
-        day = today(now)
-        book.update(paid_day=day, paid_count=_paid_used(book, day) + 1)
+        book["pending_debits"].pop(it.item_id)
     return out
 
 

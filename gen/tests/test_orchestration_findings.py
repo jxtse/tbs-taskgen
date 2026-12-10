@@ -78,3 +78,27 @@ def test_reset_preserves_job_owner(tmp_path, source):
     assert it.load().state["stage"] == "S9"
     cli.main(args + ["--force"])
     assert it.load().state["stage"] == "PKG"
+
+
+@pytest.mark.parametrize("after_save", [True, False])
+def test_paid_retry_crash_recovery(tmp_path, monkeypatch, after_save):
+    settings = {"retry": {"max_paid_per_day": 1}}
+    p = pipeline(tmp_path, **settings)
+    first, second = [item(p, "S6C", "parked", "model_error:S6C:server") for _ in range(2)]
+    retry.sweep(p, now=100, force=True)
+    apply = retry._apply
+
+    def interrupted(*args):
+        if after_save:
+            apply(*args)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retry, "_apply", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            retry.sweep(p, now=900, only=[first.item_id])
+    restarted = pipeline(tmp_path, **settings)
+    assert retry.sweep(restarted, now=901, only=[second.item_id])[0]["action"] == "paid_cap"
+    retry.sweep(restarted, now=901, only=[first.item_id])
+    assert first.load().state["status"] == "active"
+    assert retry._book(p.store.root)["paid_count"] == 1
