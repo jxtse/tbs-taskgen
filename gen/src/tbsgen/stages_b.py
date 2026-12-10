@@ -1243,6 +1243,7 @@ def _s9(P, it):
         # The package the runs must measure is decided before anything is launched: a leftover intent of another
         # policy / package would be launched on the old package first (money spent on the wrong task).
         return None
+    _cancel_surplus_teachers(P, it, runs)
     for rec in runs:                                         # reconcile interrupted submissions
         if rec.get("outcome") is None and calib.remote_job(rec, P.ledger):
             if _reconcile_remote(P, it, rec, _save_run) == "remote_unknown":
@@ -1251,7 +1252,10 @@ def _s9(P, it):
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
         if rec.get("outcome") is None and rec.get("state") in ("intent", "reserved"):
-            if not c.get("allow_submit") and not rec.get("launch_attempted"):
+            reconcile_teacher = (rec.get("who") == "teacher" and calib.policy(P.cfg) == "ds4" and
+                                 (not c.get("ds4_teacher_on_medium", True) or c.get("ds4_teacher_early_stop", False))
+                                 and calib.job_started(rec))
+            if not c.get("allow_submit") and not rec.get("launch_attempted") and not reconcile_teacher:
                 return it.finish("waiting", f"calib {rec['job_name']} in state {rec['state']}; submit disabled")
             started = calib.launch_evidence(c, rec)
             if started is None:
@@ -1327,6 +1331,23 @@ def _identity_runs(runs, sha, epoch):
         return []
     return [r for r in runs if (r.get("pkg_sha"), r.get("epoch")) == (sha, epoch)
             or (r.get("rescored_pkg_sha"), r.get("rescored_epoch")) == (sha, epoch)]
+
+
+def _cancel_surplus_teachers(P, it, runs):
+    c = P.cfg["calib"]
+    if (calib.policy(P.cfg) != "ds4" or
+            (c.get("ds4_teacher_on_medium", True) and not c.get("ds4_teacher_early_stop", False))):
+        return
+    current = calib.current_runs(_package_runs(it, runs), P.cfg)
+    unsent = [r for r in current if r.get("who") == "teacher" and _unstarted(r)
+              and not calib.remote_job(r, P.ledger) and not
+              (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
+    if unsent:
+        action, who, count = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
+        needed = count if (action, who) == ("run", "teacher") else 0
+        for rec in unsent[needed:]:
+            calib.bind_reservation(rec, P.ledger)
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
 
 
 def _ds4_repackage(P, it, runs) -> bool:
@@ -1601,6 +1622,8 @@ def manual_launch(P, it, job, attempt):
         review_job = stage == "S9R"
         directory = "review" if review_job else "calib"
         runs = _job_runs(P.cfg, it, stage) or []
+        if not review_job:
+            _cancel_surplus_teachers(P, it, runs)
         rec = next((r for r in runs if r.get("job_name") == job), runs[-1] if runs else {})
         if (rec.get("job_name") != job or rec.get("attempt", rec.get("n")) != attempt
                 or rec.get("outcome") is not None or rec.get("state") not in ("intent", "reserved")

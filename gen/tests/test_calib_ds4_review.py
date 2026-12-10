@@ -575,3 +575,31 @@ def test_strip_time_budget_keeps_a_requirement_in_the_budget_sentence(text, keep
     out = package.strip_time_budget(text + "\nNext line.\n")
     assert keep in out and "Next line." in out
     assert not package.has_agent_budget(out)
+
+
+@pytest.mark.parametrize("medium", [True, False])
+def test_old_teacher_reservation_after_policy_change(tmp_path, medium):
+    P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
+    it = P.store.item(iid)
+    sha = calib.pkg_sha(it.p("pkg"))
+    runs = _g("pass" if medium else "fail", "pass" if medium else "fail", "fail", "fail")
+    if not medium:
+        runs.append(_r("teacher", "pass"))
+    for n, r in enumerate(runs):
+        r.update(n=n+1, job_name=f"finished-{n}", epoch=0, pkg_sha=sha)
+    call = P.ledger.reserve("opus", "S9", iid, True, est_usd=8, reservation_key="held")
+    runs.append(_r("teacher", None, job_name="old", item=iid, n=2, model="opus", state="reserved",
+                   job_dir=str(jobs / "old"), ledger_call=call, reservation_key="held", pkg_sha=sha, epoch=0))
+    # Legacy sibling acquired external launch evidence after its intent was persisted.
+    sibling = dict(runs[-1], job_name="live", job_dir=str(jobs / "live"), n=3, ledger_call=None,
+                   reservation_key="live", state="intent", item=iid)
+    (jobs / "live").mkdir()
+    runs.append(sibling)
+    write_json(it.p("calib/runs.json"), runs)
+    P.cfg["calib"].update(ds4_teacher_on_medium=not medium, ds4_teacher_early_stop=not medium)
+    it.goto("S9", "restart")
+    s9(P, it)
+    settled, live = _runs(P, iid)[-2:]
+    assert settled["state"] == "cancelled_unstarted"
+    assert live["state"] == "launched" and live["recovered"]
+    assert _settled(P, iid)[0][0] == 0
