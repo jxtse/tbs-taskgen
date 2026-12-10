@@ -247,7 +247,7 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
     """One multi-file call; if required files are missing (typically stop_reason=max_tokens), at most
     `continue_calls` continuation calls that show the files already received and ask only for the missing ones."""
     client = P.client(role)
-    r = client.chat(SYSTEM, user, stage=stage, item=it.item_id, max_tokens=max_tokens, cache_user=True)
+    r = client.chat(SYSTEM, user, stage=stage, item=it.item_id, max_tokens=max_tokens)
     save_raw(it, stage, r)
     files = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     log = [dict(stop=r.stop_reason, out_tok=r.usage.get("output_tokens"), got=sorted(files))]
@@ -266,7 +266,9 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
                      "repeat them):\n" + shown + "\n=== END ===\n\nNow write ONLY these missing files, consistent with the "
                      f"files above: {sorted(missing())}.  Keep code compact.  Format: === FILE: <path> === blocks, then "
                      "=== END ===")
-        r = client.chat(SYSTEM, cont_tail, stage=stage, item=it.item_id, max_tokens=max_tokens, cached_prefix=user)
+        cache = stage == "S6C" and P.cfg["gen"].get("prompt_cache", False)
+        r = client.chat(SYSTEM, cont_tail if cache else user + cont_tail, stage=stage, item=it.item_id,
+                        max_tokens=max_tokens, **({"cached_prefix": user} if cache else {}))
         save_raw(it, stage, r)
         more = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
         files.update({k: v for k, v in more.items() if k not in files})
@@ -339,33 +341,25 @@ def s6a_run(P, it):
             shutil.rmtree(nd)
         nd.mkdir(parents=True)
         nd.chmod(0o777)
-        workers = runner._parallel_workers(P.cfg)
+        workers = runner._probe_workers(P.cfg, task)
         progs = [(who, prog) for who, prog in
                  (("ref", "solution/solve.py"), ("mid", "baselines/mid.py"), ("naive", "baselines/naive.py"))
                  if (task / prog).exists()]
 
         def _measure_arm(entry):
-            kind = entry[0]
-            if kind == "nop":
-                return ("nop", runner.measure(P.cfg, task, gen, nd, work, f"nop{s}"))
-            if kind == "bench":
-                return ("bench", runner.speed_bench(P.cfg, task, gen, work, s))
-            who, prog = entry[1], entry[2]
+            who, prog = entry
             sv = runner.solve(P.cfg, task, gen, prog, work, f"{who}{s}")
             m = runner.measure(P.cfg, task, gen, Path(sv["outdir"]), work, f"{who}{s}")
             return (who, sv, m)
 
-        jobs = [("nop",), ("bench",)] + [("arm", who, prog) for who, prog in progs]
-        for res in runner._run_parallel(workers, jobs, _measure_arm):
-            if res[0] == "nop":
-                meas.setdefault("nop", {})[str(s)] = res[1]["values"]
-            elif res[0] == "bench":
-                meas.setdefault("speed_bench", {})[str(s)] = res[1]
-            else:
-                who, sv, m = res
-                meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
-                                                 err=(sv["err"] or m["err"])[-400:])
-                meas[who][str(s)] = m["values"]
+        nop = runner.measure(P.cfg, task, gen, nd, work, f"nop{s}")
+        meas.setdefault("nop", {})[str(s)] = nop["values"]
+        meas.setdefault("speed_bench", {})[str(s)] = runner.speed_bench(P.cfg, task, gen, work, s)
+        for res in runner._run_parallel(workers, progs, _measure_arm):
+            who, sv, m = res
+            meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
+                                             err=(sv["err"] or m["err"])[-400:])
+            meas[who][str(s)] = m["values"]
     write_json(it.p("S6A_measure.json"), meas)
     if any(meas["runs"][f"ref{s}"]["solve_rc"] != 0 for s in P.cfg["gen"]["seeds"]):
         return _to_repair(P, it, "reference_failed", meas)
@@ -785,9 +779,8 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                                               kind=kind)
             extra = dict(budget=dict(timeout_s=timeout_s, max_usd=max_usd), est_usd=est_usd)
             if kind == "S5G":
-                from .prompts_code import author_prompt_version
-                extra["prompt_version"] = author_prompt_version(
-                    images, codegate.ccfg(P.cfg).get("image_lint_contract", False))
+                from .prompts_code import author_version
+                extra["prompt_version"] = author_version(P.cfg, images)
                 if images:
                     extra["image_outputs"] = True
             if rnd is not None:
@@ -1153,12 +1146,28 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
     dropping a $7+ authoring run.  Returns `(repaired_spec, [])` on success, else `None` (caller keeps original
     errors and drops as `spec_invalid`)."""
     from . import codeagent
-    from .budget import BudgetStop
-    from .models import ModelError
-    try:
-        client = P.client("spec")
-    except (ModelError, KeyError, ValueError):
+    # Only repair validator messages with an unambiguous location.
+    paths = set()
+    for error in errs:
+        if error.startswith(("depgraph node", "depgraph.nodes", "no deliverable node", "no hidden_truth node",
+                             "PROG needs a shift node")):
+            paths.add("nodes")
+        elif error.startswith(("bad edge ", "depgraph.edges")):
+            paths.add("edges")
+        elif error.startswith(("mid_drop ", "depgraph.mid_drop")):
+            paths.add("mid_drop")
+        elif error.startswith(("naive_drop ", "depgraph.naive_drop")):
+            paths.add("naive_drop")
+        else:
+            return None
+    if not isinstance(spec, dict) or not isinstance(spec.get("depgraph"), dict):
         return None
+
+    def unaffected(obj):
+        graph = {k: v for k, v in obj["depgraph"].items() if k not in paths}
+        return json.dumps(dict(obj, depgraph=graph), sort_keys=True)
+
+    client = P.client("spec")
     root = Path(rec["trial"]) if rec.get("trial") else out
     ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
     df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
@@ -1177,15 +1186,17 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
           "Python import names, notes a string.\n"
           "Return ONLY ONE corrected JSON object."
     )
+    r = client.chat(SYSTEM, prompt, stage="S5G", item=it.item_id, max_tokens=8000, effort="low")
+    save_raw(it, "S5G_spec_repair", r)
     try:
-        r = client.chat(SYSTEM, prompt, stage="S5", item=it.item_id, max_tokens=8000, effort="low")
-        save_raw(it, "S5G_spec_repair", r)
         cand = extract_json(r.text)
-    except (BudgetStop, ModelError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         write_json(it.p("S5G_spec_repair.json"), dict(ok=False, orig_errors=errs, error=f"{type(exc).__name__}: {exc}"[:300]))
         return None
     if not isinstance(cand, dict):
         write_json(it.p("S5G_spec_repair.json"), dict(ok=False, orig_errors=errs, error="not a JSON object"))
+        return None
+    if not isinstance(cand.get("depgraph"), dict) or unaffected(cand) != unaffected(spec):
         return None
     prepare_authored_spec(cand, version, images, authored)
     new_errs = validate_spec(cand, P.cfg)
@@ -1230,6 +1241,9 @@ def _s5g(P, it):
     hkind = difficulty.round_kind(it) if hround else None
     images = taskimage.author_images(P.cfg, it.state)
     prompt = S5G_AUTHOR if images else LEGACY_AUTHOR
+    if images and c.get("context_hygiene", False):
+        from .prompts_code import CONTEXT_HYGIENE
+        prompt += CONTEXT_HYGIENE
     if images and c.get("image_lint_contract", False):
         from .prompts_code import IMAGE_LINT_SECTION
         prompt += IMAGE_LINT_SECTION
@@ -1309,7 +1323,7 @@ def _s5g(P, it):
     if fixed:
         P.store.event("s5g_spec_normalized", item=it.item_id, image_packages=fixed[:10])
     errs = validate_spec(spec, P.cfg)
-    if errs and codegate.ccfg(P.cfg).get("spec_repair", True):
+    if errs and codegate.ccfg(P.cfg).get("spec_repair", False):
         repaired = _repair_authored_spec(P, it, spec, errs, out, rec, version, images, authored)
         if repaired is not None:
             spec, errs = repaired

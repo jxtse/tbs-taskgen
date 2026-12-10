@@ -41,18 +41,26 @@ def mark_pool_active(root: Path, item_id: str) -> None:
     """Record an item in `<run>/.pool-active/<item_id>` so pool occupancy scans stay O(active)."""
     if not item_id or item_id.startswith(".") or "/" in item_id or "\\" in item_id:
         return
+    idx = Path(root) / ".pool-active"
+    idx.mkdir(parents=True, exist_ok=True)
     try:
-        idx = Path(root) / ".pool-active"
-        idx.mkdir(parents=True, exist_ok=True)
         marker = idx / item_id
-        with open(marker, "a"):
-            pass
-        os.utime(marker, None)
+        with marker.open("a"):
+            os.utime(marker, None)
     except OSError:
-        pass
+        # Keep admissions on the canonical records after an index I/O error.
+        # If even this fails, abort publication before replacing the job record.
+        (idx / ".invalid").touch()
 
 
-def _maybe_mark_pool_active(path: Path, obj) -> None:
+@contextlib.contextmanager
+def pool_index_lock(root):
+    with (root / ".pool-index.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _active_item_dir(path: Path, obj) -> Path | None:
     """Maintain `<run>/.pool-active/<item_id>` before replacing a job record with an active slot."""
     name = path.name
     if name not in ("run.json", "runs.json"):
@@ -71,15 +79,18 @@ def _maybe_mark_pool_active(path: Path, obj) -> None:
     item_dir = parent.parent
     if item_dir.parent.name != "items":
         return
-    mark_pool_active(item_dir.parent.parent, item_dir.name)
+    return item_dir
 
 
 def write_json(path: Path, obj, atomic: bool = True):
     path.parent.mkdir(parents=True, exist_ok=True)
-    _maybe_mark_pool_active(path, obj)
+    item = _active_item_dir(path, obj)
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=str))
-    os.replace(tmp, path) if atomic else tmp.rename(path)
+    with pool_index_lock(item.parent.parent) if item else contextlib.nullcontext():
+        if item:
+            mark_pool_active(item.parent.parent, item.name)
+        os.replace(tmp, path) if atomic else tmp.rename(path)
 
 
 def read_json(path: Path, default=None):

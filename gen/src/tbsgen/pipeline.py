@@ -526,7 +526,9 @@ class Pipeline:
                 offset = next((i + 1 for i, it in enumerate(ordered) if it.item_id == cursor), 0)
                 ordered = ordered[offset:] + ordered[:offset]
             # Poll live running jobs before queued/new launches so finished jobs free pool slots immediately.
-            ordered = [i for i in ordered if _is_live_job_poll(i)] + [i for i in ordered if not _is_live_job_poll(i)]
+            prioritize = self.cfg["run"].get("prioritize_live_polls", False)
+            if prioritize and len(ordered) <= max_steps - steps:
+                ordered.sort(key=lambda it: not _is_live_job_poll(it))
             for it in ordered:
                 if stopping and stopping():
                     break
@@ -535,7 +537,7 @@ class Pipeline:
                 if self.live_caps is not None and self.live_caps.apply() is not None:
                     full_routes.clear()         # a stat per step: a raised cap admits waiting items immediately
                 # Skip remaining queued items for an agent stage whose pool is already full this pass.
-                if _is_queued_waiting(it) and it.state.get("stage") in full_routes:
+                if prioritize and _is_queued_waiting(it) and it.state.get("stage") in full_routes:
                     polled.add(it.item_id)
                     continue
                 if B.harden_needs_step(it, self.cfg):
@@ -643,8 +645,8 @@ class Pipeline:
         by_stage = Counter((i.state["stage"], i.state["status"]) for i in items)
         ordered_stage = sorted(by_stage.items(), key=lambda kv: (registry.order_key(kv[0][0]), kv[0][1]))
         active_ids = pools.active_item_ids(self)
-        ru_items = [self.store.item(iid) for iid in active_ids if (self.store.root / "items" / iid).is_dir()] \
-            if active_ids is not None else items
+        active = set(active_ids) if active_ids is not None else None
+        ru_items = [it for it in items if active is None or it.item_id in active]
         out = dict(n=len(items), by_status=dict(Counter(i.state["status"] for i in items)),
                    by_stage={f"{registry.display(stage)}/{status}": n for (stage, status), n in ordered_stage},
                    reasons=dict(Counter(i.state.get("reason") for i in items if i.state.get("reason"))),

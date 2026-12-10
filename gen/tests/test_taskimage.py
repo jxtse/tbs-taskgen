@@ -1016,6 +1016,7 @@ def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enable
     P.cfg["taskimage"]["enabled"] = images
     if enabled is not None:
         P.cfg["code"]["image_lint_contract"] = enabled
+        P.cfg["code"]["stop_hook"] = enabled          # the lint check rides on the (separately opt-in) Stop hook
     it.p("S4c").mkdir(exist_ok=True)
     it.p("S4c/setup.sh").write_text("install")
     P.step(it)
@@ -1030,10 +1031,10 @@ def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enable
     assert ("/work/contract/lint_image.py" in (task / "instruction.md").read_text()) == active
     if stage == "S5G" and images:
         assert rec["prompt_version"] == ("cg-v10.1-image-lint" if active else "cg-v10-lessons-v1")
-    assert hashlib.sha256(S5G_AUTHOR.encode()).hexdigest() == "4ace0afc54875ee80b4bc53549b787a0abc30256ec3e1e941c3cfc66aa875e95"
+    assert hashlib.sha256(S5G_AUTHOR.encode()).hexdigest() == "ec3b112c4d666014693183188b34afade60b2a4f702a9c528a3156544cd16865"
     assert hashlib.sha256(LEGACY_AUTHOR.encode()).hexdigest() == "54d3363b6838609fe823aa143d512f7b4be4f598fedaa0c58d0b2aab91594b91"
     from tbsgen.prompts_code import IMAGE_LINT_SECTION
-    assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "02d1975e993285c50aaed41c53f7532de7c41efb2dca20ee18f6167ada203a5e"
+    assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "c15e0c97ffb47494b6a2f1bc8b45d5558b7c11d343a2be8ae7b9e5d7ef8d17e5"
     assert load_config()["code"]["dockerfile_lint_repair"] is False
 
 

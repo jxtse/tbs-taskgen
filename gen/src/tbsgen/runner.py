@@ -16,6 +16,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 from pathlib import Path
 
 from . import sandbox, taskimage
@@ -401,7 +402,7 @@ def test(cfg: dict, task: Path, gen: Path, outd: Path, work: Path, tag: str) -> 
     mounts = [(outd, "/src/output", "ro"), (tests, "/src/tests", "ro"), (logs, "/logs/verifier", "rw"),
               (gen / "environment" / "data", "/src/data", "ro")]
     hcache = _HIDDEN_CACHE.get()
-    if hcache is not None and hcache.is_dir():
+    if hcache is not None and not tag.endswith("__control") and hcache.is_dir():
         mounts.append((hcache, "/probe_hidden_cache", "ro"))
     r = taskimage.run(cfg, task.parent, mounts,
                     verifier_pre(task.parent) + f"cd /tests && {probe_env}bash /tests/test.sh; rc=$?; sleep {settle:g}; exit $rc",
@@ -523,21 +524,89 @@ def cache_hidden_reference(cfg, task: Path, gen: Path, ref_out: Path, work: Path
     except Exception:  # noqa: BLE001  (mocked or unavailable sandbox: fall back to uncached probe runs)
         return None
     done_file = cache / "_done.json"
-    if r.get("rc") != 0 or not done_file.is_file():
+    if r.get("rc") != 0:
         return None
     try:
-        done = set(json.loads(done_file.read_text()))
+        entries = []
+        pending = [cache]
+        while pending:
+            path = pending.pop()
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                # iterdir reports inaccessible directories. rglob silently skips their contents.
+                pending.extend(path.iterdir())
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            entries.append((path, info.st_mode))
+        if not stat.S_ISREG(done_file.lstat().st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(done_file, flags)) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            done = set(json.load(handle))
     except (OSError, ValueError, TypeError):
         return None
     if not set(sets) <= done or not all((cache / s).is_dir() for s in sets):
         return None
     # Make every cached dir and file world-readable so `nobody` inside probe containers can copy them.
-    for p in [cache, *cache.rglob("*")]:
+    for path, mode in entries:
         try:
-            os.chmod(p, 0o755 if p.is_dir() else 0o644)
-        except OSError:
+            os.chmod(path, 0o755 if stat.S_ISDIR(mode) else 0o644, follow_symlinks=False)
+        except NotImplementedError:
             pass
-    return cache
+        except OSError:
+            return None
+    # Verify the precomputation under the actual verifier uid, working directory and environment.
+    from .codeagent import safe_copytree
+    check = work / f"hidden-cache-check-{seed}"
+    if check.exists():
+        shutil.rmtree(check)
+    check.mkdir()
+    if safe_copytree(ref_out, check) or (check / "_probe_reference.py").exists():
+        return None
+    (check / "solution_cli.py").rename(check / "_probe_reference.py")
+    (check / "solution_cli.py").write_text(_CHECK_HIDDEN_CACHE)
+    with hidden_cache_scope(cache):
+        result = test(cfg, task, gen, check, work, f"cachecheck{seed}")
+    verified = set()
+    for row in result["metrics"]:
+        if row.get("name") == "_solution_cli_run" and row.get("rc") == 0:
+            lines = row.get("stderr_tail", "").splitlines()
+            if lines and lines[-1].startswith("CACHE_MATCH "):
+                verified.add(lines[-1].removeprefix("CACHE_MATCH "))
+    return cache if result["passed"] and verified == set(sets) else None
+
+
+_CHECK_HIDDEN_CACHE = r'''import hashlib, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+def snapshot(root):
+    tree = {}
+    for p in root.rglob("*"):
+        if p.is_symlink() or not (p.is_dir() or p.is_file()):
+            raise ValueError("invalid reference output")
+        digest = None
+        if p.is_file():
+            with p.open("rb") as stream:
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+                digest = digest.digest()
+        tree[p.relative_to(root)] = digest
+    return tree
+
+source, dest = sys.argv[1:]
+name = Path(source).name
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run([sys.executable, str(Path(__file__).with_name("_probe_reference.py")), source, tmp], check=True)
+    cached = Path("/probe_hidden_cache") / name
+    if snapshot(Path(tmp)) != snapshot(cached):
+        sys.exit("reference output differs from cache")
+    print("CACHE_MATCH " + name, file=sys.stderr)
+    shutil.copytree(tmp, dest, dirs_exist_ok=True)
+'''
 
 
 def _prepare_public_probe(cfg, item_dir, out, script, work, tag, arm, identity=False):
@@ -599,7 +668,8 @@ def _probe_run(cfg, task, gen, ref_out, work, tag, arm, prog, kind, name, *, ide
             return dict(trial, error="cannot wrap reference CLI")
         cli.rename(original)
         target = name if kind == "hidden" else None
-        cli.write_text(script.read_text() + f"\nhidden_main({arm!r}, {target!r}, identity={identity!r})\n")
+        cache_arg = ", use_cache=True" if _HIDDEN_CACHE.get() is not None and not identity else ""
+        cli.write_text(script.read_text() + f"\nhidden_main({arm!r}, {target!r}, identity={identity!r}{cache_arg})\n")
     t = test(cfg, task, gen, out, work, tag)
     trial.update(rc=t["rc"], reward=t.get("reward"), verifier={k: t[k] for k in ("out", "err", "metrics") if k in t})
     seen = set()
@@ -655,6 +725,11 @@ def _parallel_workers(cfg: dict) -> int:
         return 1
 
 
+def _probe_workers(cfg, task):
+    spec = task_spec(task)
+    return 1 if resource_gating(cfg, spec) or resource_metric_kinds(spec) else _parallel_workers(cfg)
+
+
 def _run_parallel(workers: int, items: list, fn):
     """Run `fn(item)` across up to `workers` threads (propagating ContextVars) and return results in input order."""
     if workers <= 1 or len(items) <= 1:
@@ -678,7 +753,8 @@ def output_probe(cfg, task, gen, ref_out, work, arm, prog):
         tag = f"exploit__{arm}__{kind}{index}"
         return index, scope, name, kind, tag, _probe_run(cfg, task, gen, ref_out, work, tag, arm, prog, kind, name)
 
-    raw = _run_parallel(_parallel_workers(cfg), scopes, _one)
+    workers = _probe_workers(cfg, task)
+    raw = map(_one, scopes) if workers == 1 else _run_parallel(workers, scopes, _one)
     per, accepted = {}, []
     control = None
     for index, scope, name, kind, tag, trial in raw:
@@ -787,7 +863,7 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
     advisory = [p for p in probes if not p[1].get("blocking")][:int(cfg["gates"].get("robust_max_advisory", 12))]
     hidden_names = hidden_set_names(gen) if prog else []
     clash = [n for n in (mod.REF_NAME, mod.MOD_NAME) if (ref_out / n).exists()]
-    workers = _parallel_workers(cfg)
+    workers = _probe_workers(cfg, task)
     script_text = script.read_text()
 
     def _run_one(entry):
@@ -816,9 +892,10 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
             if prog:
                 (out / mod.REF_NAME).write_bytes(keep)
                 (out / mod.MOD_NAME).write_text(script_text)
+                cache_arg = ", use_cache=True" if _HIDDEN_CACHE.get() is not None else ""
                 cli.write_text("import sys, os\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
                                f"from {mod.MOD_NAME[:-3]} import hidden_main\n"
-                               f"hidden_main({json.dumps(json.dumps(spec))})\n")
+                               f"hidden_main({json.dumps(json.dumps(spec))}{cache_arg})\n")
             else:
                 cli.write_bytes(keep)
         if not public_changed and not prog:
@@ -843,7 +920,7 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
             per[pid] = rec
 
     _absorb(_run_parallel(workers, list(enumerate(blocking)), _run_one))
-    skip_adv = skip_advisory or (bool(accepted or unproven) and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", True)))
+    skip_adv = skip_advisory or (bool(accepted or unproven) and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", False)))
     if advisory and not skip_adv:
         _absorb(_run_parallel(workers, list(enumerate(advisory, start=len(blocking))), _run_one))
     return dict(ok=not accepted and not unproven, accepted=accepted, unproven=unproven, advisory_accepted=adv_acc,

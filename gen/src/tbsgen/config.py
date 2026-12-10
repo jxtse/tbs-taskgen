@@ -22,6 +22,8 @@ HARBOR_ROOT = os.environ.get("TBS_HARBOR_ROOT") or None     # directory holding 
 
 DEFAULTS: dict[str, Any] = {
     "run": {
+        "prioritize_live_polls": False,
+        "throttle_idle_status": False,
         "root": None,                       # run directory; required
         "tasks_per_paper": 1,               # MVP: 1 task per paper (variants = S9b, calib.variant_depth)
     },
@@ -408,9 +410,13 @@ DEFAULTS: dict[str, Any] = {
         "no_model_retry_limit": 6,
         "infra_repeat_park": 2,
         "infra_repeat_park_transient": 3,
+        # S5G image-author Stop hook (check_spec/deliverables/self_check before the agent exits; max 2 blocks)
+        "stop_hook": False,
+        # append the context/token hygiene section to the image-author prompt (version cg-v10.1-lessons-context)
+        "context_hygiene": False,
         # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
         # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
-        "spec_repair": True,
+        "spec_repair": False,
         # Stage verified setup and Dockerfile lint for S5G image authors.
         "image_lint_contract": False,
         # Lightweight single-call Dockerfile lint repair on S6I lint failures before triggering full S5G re-authoring.
@@ -463,6 +469,7 @@ DEFAULTS: dict[str, Any] = {
         # e2e-prod-20261109 the gross case was 9e11x (p22 relerr) and the mild ones 1.2-9.8x (S8's domain).
         "ref_gross_ratio": 10.0,
         "ref_rewrite_max": 1,
+        "prompt_cache": False,
         "continue_calls": 1,                # missing files after a truncated multi-file answer -> 1 continuation
     },
     "thresholds": {
@@ -508,8 +515,9 @@ DEFAULTS: dict[str, Any] = {
         "tdm_verbatim_unknown": False,      # True: a full text of unknown channel is checked too
         # S7/S6A_run throughput: run independent arms/probes concurrently inside one item (1 = sequential default;
         # raise e.g. to 4 on multi-core production hosts) and skip advisory robustness probes on blocking failures.
+        "hidden_ref_cache": False,
         "parallel_workers": 1,
-        "skip_advisory_on_blocking_fail": True,
+        "skip_advisory_on_blocking_fail": False,
     },
     "diversity": {"max_area_share": 0.25, "max_per_template": 2, "min_released": 20, "enforce": False,
                   # official-task quota before S5G authoring (diversity.o70_quota); off unless an inventory is set

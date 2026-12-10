@@ -80,6 +80,7 @@ def test_pipeline_short_circuits_queued_s5g_and_polls_live_jobs_first(tmp_path, 
     })
     P = Pipeline(cfg)
     ids = P.ingest([dict(doi=f"10.1/q-{i}", title=f"Paper {i}") for i in range(12)])
+    P.cfg["run"]["prioritize_live_polls"] = True
     # Item 0 is actively running a job; items 1..11 are queued waiting for an opus slot.
     live_id = ids[0]
     it0 = P.store.item(live_id)
@@ -212,7 +213,7 @@ def test_probe_hidden_main_uses_cache_when_present(tmp_path, monkeypatch):
     monkeypatch.setattr(probe_outputs, "Path", PatchedPath)
     monkeypatch.setattr(probe_outputs.subprocess, "run", lambda *a, **k: pytest.fail("cache should avoid re-running ref"))
     monkeypatch.setattr(sys, "argv", ["solution_cli.py", "/tests/hidden/h1", str(dest)])
-    probe_outputs.hidden_main("hidden_garbage", "h1")
+    probe_outputs.hidden_main("hidden_garbage", "h1", use_cache=True)
     assert (dest / "ans.csv").is_file() and (dest / "ans.csv").read_text() != "id,val\na,1\nb,2\nc,3\n"
 
     # Same check for robust_probes.hidden_main
@@ -222,7 +223,7 @@ def test_probe_hidden_main_uses_cache_when_present(tmp_path, monkeypatch):
     monkeypatch.setattr(robust_probes, "Path", PatchedPath)
     monkeypatch.setattr(robust_probes.subprocess, "run", lambda *a, **k: pytest.fail("cache should avoid re-running ref"))
     monkeypatch.setattr(sys, "argv", ["solution_cli.py", "/tests/hidden/h1", str(dest2)])
-    robust_probes.hidden_main(json.dumps({"kind": "const", "file": "ans.csv"}))
+    robust_probes.hidden_main(json.dumps({"kind": "const", "file": "ans.csv"}), use_cache=True)
     assert (dest2 / "ans.csv").read_text().count(",2") == 3
 
 
@@ -261,9 +262,10 @@ def test_robust_probe_parallel_and_skip_advisory(tmp_path, monkeypatch):
 # ------------------------------------------------------------------ 7. S5G Stop hook, spec_repair & context hygiene
 def test_s5g_stop_hook_is_installed_and_blocks_invalid_spec(tmp_path, monkeypatch):
     real_run = subprocess.run
-    assert "Context and token hygiene" in S5G_AUTHOR
+    assert "Context and token hygiene" not in S5G_AUTHOR
     P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G")
     P.cfg["taskimage"]["enabled"] = True
+    P.cfg["code"]["stop_hook"] = True
     P.step(it)
     rec = read_json(it.p("S5G/run.json"))
     staged = Path(rec["task"])
@@ -288,7 +290,9 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch):
                                 nodes=[n for n in bad_spec["depgraph"]["nodes"] if n.get("kind") != "deliverable"])
     P, it, _ = _agent_item(tmp_path, monkeypatch, _s5g_files(bad_spec), stage="S5G")
     P.cfg["taskimage"]["enabled"] = True
-    fc = FakeClient(P.ledger, P.cfg, [{"stage": "S5", "text": json.dumps(good_spec)}])
+    P.cfg["code"]["spec_repair"] = True
+    stages_a.prepare_authored_spec(good_spec, "cg-v10-lessons-v1", True, True)
+    fc = FakeClient(P.ledger, P.cfg, [{"stage": "S5G", "text": json.dumps(good_spec)}])
     P._clients["spec"] = fc
     P.run(max_steps=2, until="S5G")
     st = it.load().state

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import hashlib
 import json
 import time
@@ -158,17 +157,19 @@ def s8(P, it):
     if not gate_log or not reason.startswith("gates:"):
         gate_log = read_json(it.p("S6_failure.json"))
     slim = json.dumps(_slim(gate_log), default=str)[:20000]
-    files_blob = repair.files_for_repair(task, gate_log)
-    depgraph_blob = json.dumps(spec["depgraph"])
-    extra_quotes = quote_block(spec.get("generator_assumptions", [])) if "assumptions_stated" in (gate_log or {}).get("blocking", []) else ""
-    # Place stable task context + rules in cached_prefix so multi-round S8 repairs & retries hit prompt cache.
-    cached_prefix = (f"{METRICS_API}\nDependency graph (fixed, do not change): {depgraph_blob}\n"
-                     f"Current files:\n{files_blob}\n")
-    user = S8_REPAIR.format(gates=slim, depgraph="(shown above)", files="(shown above)", metrics_api="")
-    if extra_quotes:
-        user += extra_quotes
+    files = repair.files_for_repair(task, gate_log)
+    graph = json.dumps(spec["depgraph"])
+    options = {}
+    if rounds and P.cfg["gen"].get("prompt_cache", False):
+        options["cached_prefix"] = f"{METRICS_API}\nDependency graph (fixed): {graph}\nCurrent files:\n{files}\n"
+        graph, files, api = "(shown above)", "(shown above)", ""
+    else:
+        api = METRICS_API
+    user = S8_REPAIR.format(gates=slim, depgraph=graph, files=files, metrics_api=api)
+    if "assumptions_stated" in (gate_log or {}).get("blocking", []):
+        user += quote_block(spec.get("generator_assumptions", []))
     r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
-                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"), cached_prefix=cached_prefix)
+                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"), **options)
     save_raw(it, "S8", r)
     patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     rv = repair.review(task, patch, spec["depgraph"])
@@ -2845,14 +2846,10 @@ def _s8_review(P, it):
         return _s8_review_locked_(P, it)
 
 
-_REVISION_CACHED_PREFIX: contextvars.ContextVar[str] = contextvars.ContextVar("tbsgen_revision_cached_prefix", default="")
-
-
-def _request_revision_patch(P, it, user, *, record_cost=None, on_reserved=None):
+def _request_revision_patch(P, it, user, *, record_cost=None, on_reserved=None, cached_prefix=None):
     options = dict(retry_thinking=False, require_price=True, on_reserved=on_reserved) if record_cost else {}
-    prefix = _REVISION_CACHED_PREFIX.get()
-    if prefix:
-        options["cached_prefix"] = prefix
+    if cached_prefix:
+        options["cached_prefix"] = cached_prefix
     r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
                                 max_tokens=P.cfg["gen"].get("s6a_max_tokens"), **options)
     if record_cost:
@@ -2888,23 +2885,19 @@ def _s8_review_locked_(P, it):
     spec = read_json(it.p("_spec", "spec.json"))
     task = it.p("task")
     th = read_json(it.p("thresholds.json"))["thresholds"]
-    th_blob = json.dumps({k: {"direction": v["direction"], "threshold": v["threshold"]} for k, v in th.items()})
-    files_blob = review.files_for_revision(it.dir)
-    cached_prefix = (f"Thresholds (FIXED: never change, loosen or remove any of them; check() calls keep the same "
-                     f"metric, threshold and direction): {th_blob}\n"
-                     f"Current files (the reference solution is shown read-only; it must not change):\n{files_blob}\n")
+    thresholds = json.dumps({k: {"direction": v["direction"], "threshold": v["threshold"]} for k, v in th.items()})
+    files = review.files_for_revision(it.dir)
+    options = {}
+    if n and P.cfg["gen"].get("prompt_cache", False):
+        options["cached_prefix"] = f"Fixed thresholds: {thresholds}\nCurrent files:\n{files}\n"
+        thresholds = files = "(shown above)"
     user = S8_REVIEW.format(issues=json.dumps(issues, indent=1, ensure_ascii=False)[:30000],
-                            thresholds="(shown above)",
-                            files="(shown above)", allowed=", ".join(review.REVISION_PATHS)
+                            thresholds=thresholds, files=files, allowed=", ".join(review.REVISION_PATHS)
                                                                      + ", baselines/exploit_*.py, "
                                                                      + review.GATING_PATH,
                             gating=json.dumps(bool(spec.get("resource_metric_gating"))))
     user += quote_block(spec.get("generator_assumptions", []))     # a revision may rewrite instruction.md too
-    tok = _REVISION_CACHED_PREFIX.set(cached_prefix)
-    try:
-        patch = _request_revision_patch(P, it, user)
-    finally:
-        _REVISION_CACHED_PREFIX.reset(tok)
+    patch = _request_revision_patch(P, it, user, **options)
     chk = review.revision_review(task, patch, spec["depgraph"], th)
     d = it.p("repair", f"review-{n + 1}")
     d.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,86 @@
+import copy
+import hashlib
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from tbsgen import codeagent, lessons, prompts_code, stages_a
+from tbsgen.budget import BudgetStop
+from tbsgen.config import load_config
+from tbsgen.models import ModelError
+from tbsgen.state import Store
+from test_s5g_spec_check import _image_spec
+
+
+def test_default_contract():
+    assert hashlib.sha256(prompts_code.S5G_AUTHOR.encode()).hexdigest() == "ec3b112c4d666014693183188b34afade60b2a4f702a9c528a3156544cd16865"
+    assert hashlib.sha256(prompts_code.LEGACY_AUTHOR.encode()).hexdigest() == "54d3363b6838609fe823aa143d512f7b4be4f598fedaa0c58d0b2aab91594b91"
+
+
+@pytest.mark.parametrize("error", [BudgetStop("daily"), ModelError("server", "503"), None])
+def test_repair_preserves_contract(tmp_path, error):
+    store = Store(tmp_path)
+    item = store.item("item")
+    candidate = _image_spec()
+    version = prompts_code.CODE_PROMPT_VERSION
+    stages_a.prepare_authored_spec(candidate, version, True, True)
+    spec = copy.deepcopy(candidate)
+    spec["depgraph"]["nodes"].pop()
+    candidate["metrics"][0]["name"] = "changed"
+
+    def chat(*args, stage, **kw):
+        if error:
+            raise error
+        return SimpleNamespace(text=json.dumps(candidate), stop_reason="end_turn", usage={}, usd=0, model="test")
+
+    p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store)
+    args = (p, item, spec, ["no deliverable node"], tmp_path, {}, version, True, True)
+    if error:
+        with pytest.raises(type(error)):
+            stages_a._repair_authored_spec(*args)
+    else:
+        assert stages_a._repair_authored_spec(*args) is None
+
+
+def test_stop_lint_blocks(tmp_path):
+    checker = tmp_path / "self_check.py"
+    checker.write_text(lessons.self_check_script())
+    tests = tmp_path / "task/tests"
+    tests.mkdir(parents=True)
+    (tests / "grader.py").write_text('subprocess.run(["python", entry], start_new_session=False)\n')
+    script = codeagent.STOP_HOOK_SCRIPT.format(need="[]", image_outputs="True", lint_check="")
+    script = script.replace("/app/out", str(tmp_path)).replace("/work/contract", str(tmp_path))
+    script = script.replace("/tmp/.tbsgen_stop_blocks", str(tmp_path / "counter"))
+    result = subprocess.run([sys.executable, "-c", script], input="{}", capture_output=True, text=True, check=True)
+    decision = json.loads(result.stdout)
+    assert decision["decision"] == "block" and "S3" in decision["reason"]
+
+
+def test_author_defaults():
+    cfg = load_config()
+    assert cfg["code"]["spec_repair"] is False
+    assert cfg["code"]["stop_hook"] is False
+    assert cfg["gates"]["skip_advisory_on_blocking_fail"] is False
+
+
+@pytest.mark.parametrize("images,enabled", [(False, True), (True, False), (True, True)])
+def test_staged_author_opt_ins(tmp_path, monkeypatch, images, enabled):
+    from test_codeagent import _agent_item
+    from tbsgen.state import read_json
+
+    p, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G")
+    p.cfg["taskimage"]["enabled"] = images
+    p.cfg["code"].update(context_hygiene=enabled, stop_hook=enabled)
+    p.step(it)
+    rec = read_json(it.p("S5G/run.json"))
+    tree = it.p("S5G/task")
+    active = images and enabled
+    assert (tree / "environment/work/contract/stop_check.py").is_file() == active
+    assert ("Context and token hygiene" in (tree / "instruction.md").read_text()) == active
+    version = "cg-v10.1-lessons-context" if active else (
+        prompts_code.CODE_PROMPT_VERSION if images else prompts_code.LEGACY_CODE_PROMPT_VERSION)
+    assert rec["prompt_version"] == version
+    assert version in (tree / "environment/work/contract/check_spec.py").read_text()

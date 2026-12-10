@@ -42,7 +42,7 @@ import threading
 import time
 from pathlib import Path
 
-from .state import mark_pool_active, read_json
+from .state import mark_pool_active, pool_index_lock, read_json
 
 #: slot states of an S4c / S5G run record (stages_a._agent_admission)
 SLOT_STATES = ("reserved", "launched", "remote_unknown")
@@ -256,7 +256,7 @@ def _bootstrap_index(P, dirs: list[Path], calib_occupied_items: set[str], agent_
 def active_item_ids(P) -> list[str] | None:
     """Active item ids from `<run>/.pool-active/` when the index is ready and fresh, else None (full scan)."""
     idx = _index_dir(P)
-    if not _index_ready_fresh(idx):
+    if (idx / ".invalid").exists() or not _index_ready_fresh(idx):
         return None
     try:
         return sorted(e.name for e in os.scandir(idx) if not e.name.startswith(".") and e.is_file())
@@ -274,7 +274,15 @@ def _prune_inactive(P, candidate_ids: list[str], active_ids: set[str]) -> None:
         marker = idx / iid
         try:
             if marker.stat().st_mtime < cutoff:
-                marker.unlink(missing_ok=True)
+                with pool_index_lock(Path(P.store.root)):
+                    if marker.stat().st_mtime >= cutoff:
+                        continue
+                    from .stages_b import _occupied_slots
+                    item = Path(P.store.root) / "items" / iid
+                    if any((read_json(item / stage / "run.json", {}) or {}).get("state") in SLOT_STATES
+                           for stage in ("S4c", "S5G")) or _occupied_slots(P, item_ids=[iid]):
+                        continue
+                    marker.unlink(missing_ok=True)
         except OSError:
             pass
 
