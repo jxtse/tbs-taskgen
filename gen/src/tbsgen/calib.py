@@ -517,7 +517,7 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
     sha = pkg_sha(pkg)
     recp = item_dir / "calib" / f"prepare-{who}.json" if who != "glm" else item_dir / "calib" / "prepare.json"
     prev = _prepare_receipt(recp)
-    image = taskimage.package_identity(item_dir)
+    image = None if official.is_official(pkg) else taskimage.package_identity(item_dir)
     if prev.get("pkg_sha") == sha and prev.get("out") == str(out) and not force:
         if (not image or _push_matches(item_dir, prev)) and _prepared_matches(prev, out, pkg, recp):
             return dict(prev, reused=True)
@@ -534,7 +534,7 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
         env.pop(key, None)
     t0 = time.time()
     try:
-        if image and not official.is_official(pkg):
+        if image:
             # a package in the pipeline layout reuses the verified image's OCI base; an official package is
             # self-contained (public base + pinned stack), so there is nothing to publish
             env["TBSGEN_PKG_SHA"] = sha

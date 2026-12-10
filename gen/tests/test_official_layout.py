@@ -573,3 +573,28 @@ def test_released_folder_is_still_checked_against_its_own_name(tmp_path):
     renamed = tmp_path / "some-other-name"
     shutil.copytree(out, renamed)
     assert any(f.startswith("check-task-fields:") for f in official_ci.check(renamed))
+
+
+@pytest.fixture
+def authored_official_item(tmp_path):
+    item = tmp_path / "items/item"
+    src = build_package(tmp_path / "src")
+    identity = dict(image_kind="task", image_tag="tbsgen-task:test", image_digest="sha256:" + "a" * 64,
+                    image_manifest="sha256:" + "b" * 64)
+    prov = src / "provenance.json"
+    prov.write_text(json.dumps(dict(read_json(prov), **identity)))
+    official.convert(src, item / "pkg", spec=dict(SPEC), thresholds=THRESHOLDS, item_id=item.name)
+    state = dict(item_id=item.name, stage="S9R", status="active", history=[], **identity)
+    (item / "state.json").write_text(json.dumps(state))
+    return item
+
+
+def test_official_prepare_reuses_authored_receipt(authored_official_item, tmp_path):
+    from tbsgen import calib
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    cfg = dict(calib=dict(prepared_tasks_dir=str(prepared), prepare_command="cp -r {pkg} {out}"))
+    receipt = calib.ensure_prepared(cfg, authored_official_item)
+    assert receipt["ok"], receipt["error"]
+    assert "published_digest" not in receipt
+    assert calib.ensure_prepared(cfg, authored_official_item) == dict(receipt, reused=True)
