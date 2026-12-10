@@ -435,3 +435,12 @@ def test_stopped_spec_model_ingests_finished_job(tmp_path, monkeypatch, needs_re
         assert item.load().state["reason"] == "spec_invalid"
     assert item.load().state["stage"] == ("S5G" if needs_repair else "S6I")
     assert not client.log and not list(item.dir.glob("S5G_spec_repair-*.json"))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_s5g_stage_budget_stops_s5g(tmp_path, monkeypatch, enabled):
+    pipeline, item, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G", spec_repair=enabled)
+    pipeline.cfg["budget"]["daily_usd_per_stage"]["S5G"] = 0
+    assert pipeline.step(item) == "paused"
+    assert item.load().state["reason"] == "budget:daily_stage"
+    assert pipeline.stopped_models == {"S5G"}
