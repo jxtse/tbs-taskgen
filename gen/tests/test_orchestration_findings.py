@@ -42,3 +42,13 @@ def test_resume_invalid_filter(tmp_path, selector):
     with pytest.raises(SystemExit) as exc:
         cli.main(["resume", "--run", str(tmp_path), "--stage", selector])
     assert exc.value.code == 2
+
+
+def test_corrupt_state_preserved(tmp_path):
+    p = pipeline(tmp_path)
+    [iid] = p.ingest([{"doi": "10.1/abc"}])
+    path = p.store.item(iid).p("state.json")
+    path.write_text("{")
+    with pytest.raises(ValueError, match="state.json"):
+        p.store.item(iid)
+    assert path.read_text() == "{"
