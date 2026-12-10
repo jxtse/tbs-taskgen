@@ -149,7 +149,9 @@ def test_exhausted_parks_once_and_a_human_resume_restarts(tmp_path):
     p.store.item(it.item_id).finish("parked", "model_error:S8:server")
     assert retry.sweep(p, now=t + 20, force=True)[0]["attempt"] == 2
     p.store.item(it.item_id).finish("parked", "model_error:S8:server")
-    [parked] = retry.sweep(p, now=t + 30, force=True)   # 3 identical failures: the budget is over
+    assert retry.sweep(p, now=t + 30, force=True)[0]["attempt"] == 3
+    p.store.item(it.item_id).finish("parked", "model_error:S8:server")
+    [parked] = retry.sweep(p, now=t + 40, force=True)
     assert parked["action"] == "exhausted"
     st = p.store.item(it.item_id).state
     assert st["status"] == "parked" and st["reason"] == "auto_retry_exhausted:model_error: model_error:S8:server"
@@ -506,7 +508,9 @@ def test_resume_command_reactivates_an_exhausted_item(tmp_path):
     it = item(p, "S8", "parked", "model_error:S8:server")
     t = 1_700_000_000.0
     retry.sweep(p, now=t, force=True)
-    assert retry.sweep(p, now=t + 10, force=True)[0]["action"] == "exhausted"
+    assert retry.sweep(p, now=t + 10, force=True)[0]["action"] == "reactivate"
+    p.store.item(it.item_id).finish("parked", "model_error:S8:server")
+    assert retry.sweep(p, now=t + 20, force=True)[0]["action"] == "exhausted"
     assert p.store.item(it.item_id).state["reason"].startswith("auto_retry_exhausted:")
     assert p.resume(("auto_retry_exhausted:",)) == [it.item_id]
     st = p.store.item(it.item_id).state

@@ -212,7 +212,7 @@ def admission(P, it, stage):
     candidate = item_template(it.dir, early=stage == "S5G")
     ids = released_ids(P.store.root) - {it.item_id}
     live = [item_template(P.store.root / "items" / i) for i in sorted(ids)]
-    share = sum(r.area == candidate.area for r in live) / len(live) if live else 0.
+    share = (1 + sum(r.area == candidate.area for r in live)) / (1 + len(live))
     group = next(g for g in clusters([candidate, *live], early=stage == "S5G") if candidate.id in g)
     members = [i for i in group if i != candidate.id]
     reason = None

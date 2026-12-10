@@ -515,6 +515,11 @@ def test_frontier_reaching_s10_with_review_disabled_is_not_released(tmp_path):
     it.state.update(stage="S10", status="active")
     it.save()
     P.run(only=[iid])
+    assert it.load().state["status"] == "waiting"
+    [pending] = _runs(P, iid, "review")
+    assert pending["abandon_pending"]
+    Path(pending["log"] + ".exit").write_text("1")
+    watch_tick(P, only=[iid])
     st = P.store.item(iid).state
     assert st["status"] == "parked" and st["reason"].startswith("frontier:unreviewed"), st
     assert not (P.store.root / "release" / "manifest.jsonl").exists()
@@ -3112,6 +3117,9 @@ def test_crash_parking_releases_only_unstarted_jobs(tmp_path, monkeypatch, stage
         call = P.ledger.reserve("model", stage, iid, True, est_usd=12)
         records.append(dict(state="reserved", job_dir=str(jobs / name), launch_attempted=name == "starting",
                             job_name=name, outcome=None, ledger_call=call))
+    starting = records[-1]
+    starting["log"] = str(tmp_path / "starting.log")
+    write_json(Path(starting["job_dir"]) / "result.json", {"finished_at": None})
     agent_stage = stage in ("S4c", "S5G")
     if agent_stage:
         write_json(it.p(stage, "run.json"), records[0])
@@ -3125,6 +3133,10 @@ def test_crash_parking_releases_only_unstarted_jobs(tmp_path, monkeypatch, stage
     monkeypatch.setitem(pipeline.HANDLERS, stage, fail)
     for _ in range(2):
         P.step(it)
+    assert it.load().state["status"] == "waiting"
+    assert stages_b.running_jobs(P) == ["starting"]
+    Path(starting["log"] + ".exit").write_text("1")
+    stages_b.poll_calibration(P, it)
     assert it.state["status"] == "parked"
     if agent_stage:
         cancelled = read_json(it.p(stage, "run.json"))

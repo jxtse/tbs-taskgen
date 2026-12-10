@@ -79,6 +79,11 @@ from .stages import reset_id
 from .state import read_json, write_json
 
 
+def _run_config(a):
+    default = Path(a.run) / "config.toml"
+    return a.config if a.config is not None else default if default.exists() else None
+
+
 def _pipeline(a, overrides=None) -> Pipeline:
     ov = {"run": {"root": a.run}}
     if overrides:
@@ -186,6 +191,7 @@ def main(argv=None):
             s.add_argument("--item", required=True)
             s.add_argument("--stage", required=True, type=_reset_arg,
                            help="STAGE or a module name that covers exactly one stage (e.g. package)")
+            s.add_argument("--force", action="store_true", help="override outstanding job ownership")
             s.add_argument("--regen", action="store_true")
         if name == "remote":
             s.add_argument("action", choices=["deploy", "status"])
@@ -237,6 +243,8 @@ def main(argv=None):
         return _ping(a)
     if a.cmd == "smoke":
         return _smoke(a)
+    if a.config is not None and (a.cmd == "diversity" or (a.cmd == "report" and a.prereview)):
+        load_config(a.config)
     if a.cmd == "report" and a.prereview:
         if a.day or a.throughput:
             ap.error("--prereview cannot be combined with --day or --throughput")
@@ -250,7 +258,7 @@ def main(argv=None):
         return 0
     if a.cmd == "taskimage":
         from . import taskimage
-        cfg = load_config(a.config or Path(a.run) / "config.toml", {"run": {"root": a.run}})
+        cfg = load_config(_run_config(a), {"run": {"root": a.run}})
         print(json.dumps(taskimage.gc(cfg, dry_run=a.dry_run), indent=2))
         return 0
     if a.cmd == "fetch":
@@ -354,7 +362,13 @@ def main(argv=None):
             print(json.dumps(harbor_local.check(P.cfg, Path(a.run), P.store.item(i).dir)))
     elif a.cmd == "reset":
         it = P.store.item(a.item)
+        if not any(it.p(name).is_file() for name in ("state.json", "S1_candidate.json")):
+            sys.exit(f"unknown item: {a.item}")
         with it.operator_lock():
+            if a.stage != it.state["stage"] and not a.force:
+                jobs = _reset_jobs(P, it)
+                if jobs:
+                    sys.exit("stage change would orphan outstanding jobs: " + ", ".join(jobs) + " (use --force to override)")
             it.state.setdefault("history", []).append(dict(stage=it.state["stage"], result="manual_reset", to=a.stage,
                                                           prev_status=it.state["status"], prev_reason=it.state.get("reason"),
                                                           ts=__import__("time").time()))
@@ -514,6 +528,24 @@ def _stage_ids_arg(value: str) -> list[str]:
         return stage_name_ids(value)
     except ValueError as e:
         return _arg_error(e)
+
+
+def _reset_jobs(P, it):
+    jobs = set()
+    for directory in ("calib", "review", "S4c", "S5G"):
+        records = (read_json(it.p(directory, "runs.json"), []) if directory in ("calib", "review")
+                   else [read_json(it.p(directory, "run.json"), {})])
+        for rec in records:
+            if rec and rec.get("outcome") is None and rec.get("state", "launched") in (
+                    "intent", "reserved", "launched", "remote_unknown"):
+                jobs.add(rec.get("job_name") or directory)
+    with P.ledger._db() as db:
+        for call, key in db.execute("SELECT id, reservation_key FROM calls WHERE item=? "
+                                    "AND status IN ('reserved','sent')", (it.item_id,)):
+            jobs.add(key or f"ledger call {call}")
+    if pending := it.state.get("pending_job_finish"):
+        jobs.add(f"pending settlement {pending}")
+    return sorted(jobs)
 
 
 def _reset_arg(value: str) -> str:
@@ -730,7 +762,7 @@ def _ping(a):
 def _smoke(a):
     """Preflight the run's environment (`tbsgen smoke`); no production item is touched."""
     from . import smoke
-    cfg = load_config(a.config or Path(a.run) / "config.toml", {"run": {"root": a.run}})
+    cfg = load_config(_run_config(a), {"run": {"root": a.run}})
     rep = smoke.run_smoke(cfg, stage_job_flag=a.stage_job, max_usd=a.budget_usd, skip=a.skip,
                           dry_run=a.dry_run, base_image=a.base_image, timeout=a.timeout,
                           stage_job_timeout=a.stage_job_timeout)

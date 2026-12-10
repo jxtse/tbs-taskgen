@@ -214,7 +214,9 @@ def ds4_infra_park(runs: list[dict], cfg: dict) -> str | None:
     streak_waves: list[list[dict]] = []
     for w in sorted(waves, reverse=True):
         group = [r for r in waves[w] if _attempted(r)]
-        if not group or any(r["outcome"] != "infra" for r in group):
+        if not group or any(r.get("outcome") is None for r in group):
+            continue
+        if any(r["outcome"] != "infra" for r in group):
             break                       # not an all-infra wave: the streak of failed launches ends here
         streak_waves.append(group)
     if len(streak_waves) > c["infra_retries"]:
@@ -332,9 +334,9 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     ready = _ds4_ready(cnt)
     # An infra park of the current wave decides nothing when the decisive runs already fix the label: a passing
     # student among four failed launches still makes the item easy, and one live run may still change the count.
-    park = None if ready or pend else ds4_infra_park(runs, cfg)
+    park = None if ready else ds4_infra_park(runs, cfg)
     if park:
-        return "label", park, 0
+        return ("wait", None, 0) if pend else ("label", park, 0)
     if len(cnt["glm"]) < cnt["n_s"]:
         k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
         return ("run", "glm", k) if k > 0 else ("wait", None, 0)
@@ -378,6 +380,15 @@ def ds4_flags(runs: list[dict], cfg: dict, label: str) -> list[str]:
         cnt = ds4_counts(runs, cfg)
     except _Park:
         return []
+    return _ds4_flags(cnt, label)
+
+
+def ds4_summary(cnt: dict, cfg: dict, label: str) -> dict:
+    return dict(ds_pass=cnt["ds_pass"], ds_n=len(cnt["glm"]), opus_pass=cnt["opus_pass"],
+                opus_n=len(cnt["tea"]), policy=policy_tag(cfg), flags=_ds4_flags(cnt, label))
+
+
+def _ds4_flags(cnt, label):
     flags = []
     if label == "medium" and cnt["tea"] and not cnt["opus_pass"]:
         flags.append(f"opus_0of{len(cnt['tea'])}")
@@ -708,6 +719,8 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
                outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
+    if rec["policy"] == "ds4":
+        rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     if cfg.get("config_path"):
         rec["config_path"] = cfg["config_path"]
     if _unprepared(cfg, who, rec["task"]):
@@ -872,8 +885,14 @@ def job_started(rec: dict) -> bool:
             or bool(rec.get("log") and Path(rec["log"]).exists()))
 
 
-def pending_launcher(rec: dict, ledger=None) -> bool:
-    return rec.get("outcome") is None and (rec.get("state", "launched") == "launched" or remote_job(rec, ledger))
+def _attempted_local_reservation(rec):
+    return rec.get("state") == "reserved" and bool(rec.get("launch_attempted"))
+
+
+def pending_launcher(rec: dict, ledger=None, *, include_attempted=False) -> bool:
+    return rec.get("outcome") is None and (rec.get("state", "launched") == "launched"
+                                           or include_attempted and _attempted_local_reservation(rec)
+                                           or remote_job(rec, ledger))
 
 
 def check_job_identity(jd, rec, *, review=False, marker=None, partial=False):
@@ -1378,7 +1397,7 @@ def launcher_failed(rec: dict, c: dict | None = None) -> str | None:
     tmux session vanished without an exit status and without a job."""
     if remote_job(rec):
         return None  # reconcile_remote owns the remote launcher's exit protocol
-    if rec.get("state") != "launched":
+    if rec.get("state") != "launched" and not _attempted_local_reservation(rec):
         return None
     ex = Path(rec.get("log", "") + ".exit")
     if ex.exists():
@@ -1386,7 +1405,9 @@ def launcher_failed(rec: dict, c: dict | None = None) -> str | None:
             tail = Path(rec["log"]).read_text(errors="replace")[-300:] if Path(rec["log"]).exists() else ""
             return f"launcher exit {ex.read_text().strip()} without a job: {tail}"
     elif c is not None and not job_started(rec):
-        if rec.get("launch_permit"):
+        if _attempted_local_reservation(rec):
+            failed = launch_evidence(c, rec) is False
+        elif rec.get("launch_permit"):
             failed = revoke_lost_session(c, rec)
         elif rec.get("launch_attempted"):
             failed = launch_evidence(c, rec) is False
@@ -1443,7 +1464,7 @@ def launcher_died(rec: dict, c: dict | None = None) -> bool:
     and either the launcher exited (its .exit file, written after Harbor returns) or its tmux session is gone
     without an .exit (killed / reboot).  .exit and finished_at are re-read after the session check, so a job
     ending meanwhile is not taken for a dead one."""
-    if rec.get("state") != "launched" or remote_job(rec):
+    if remote_job(rec) or (rec.get("state") != "launched" and not _attempted_local_reservation(rec)):
         return False
     jr = Path(rec["job_dir"]) / "result.json"
     ex = Path(rec.get("log", "") + ".exit")
@@ -1589,12 +1610,17 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
     if not f.exists():
         return None, None
     for line in reversed(f.read_text(errors="replace").splitlines()):
-        if '"type":"result"' in line:
+        if '"type"' in line:
             try:
                 o = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            return o.get("api_error_status"), (o.get("result") or "")[:200]
+            if not isinstance(o, dict) or o.get("type") != "result":
+                continue
+            message = (o.get("result") or "")[:200]
+            marked = (o.get("is_error") or str(o.get("subtype", "")).startswith("error")
+                      or re.match(r"^\s*(?:API\s*Error\b|rate[ _-]?limit exceeded\b)", message, re.I))
+            return o.get("api_error_status"), message if marked else None
     return None, None
 
 
@@ -1613,15 +1639,15 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
                        datetime.fromisoformat(a["started_at"].replace("Z", "+00:00"))).total_seconds() / 60
     except Exception:  # noqa: BLE001
         pass
+    quota = bool(msg and re.search(r"额度|quota|429|rate[ _-]?limit", msg, re.I))
     if reward is not None and float(reward) >= 1.0:
         outcome = "pass"
-    elif exc in INFRA_EXC or (status in (401, 402, 403, 429, 529)):
+    elif exc in INFRA_EXC or quota or status in (401, 402, 403, 429) or (isinstance(status, int) and 500 <= status < 600):
         outcome = "infra"
     elif reward is None:
         outcome = "infra"
     else:
         outcome = "fail"
-    quota = bool(msg and re.search(r"额度|quota|429", msg))
     deliv = delivered(trial, required=require_metrics and _s9_requires_metrics(r))
     c = trial_cost(trial, model, prices or {}, r)
     return dict(trial=trial.name, outcome=outcome, result_type=result_type(outcome, exc, deliv), delivered=deliv,
@@ -1634,6 +1660,32 @@ def collect(job_dir: Path, model: str | None = None, prices: dict | None = None,
     if trial_dirs is None:
         trial_dirs = sorted(p.parent for p in Path(job_dir).glob("*/result.json"))
     return [classify_trial(t, model, prices, require_metrics=require_metrics) for t in trial_dirs]
+
+
+def final_trial(job_dir: Path, trials: list[dict], *, duration_matters=True) -> dict:
+    """Harbor retries run serially. Use the recorded attempt start time across retained trials."""
+    if len(trials) == 1:
+        return trials[0]
+    from datetime import datetime
+    attempts = []
+    for trial in trials:
+        result = read_json(job_dir / trial["trial"] / "result.json", {})
+        started = result.get("started_at") or (result.get("agent_execution") or {}).get("started_at")
+        if not started:
+            # Older Harbor artifacts can lack chronology. Only use them if every
+            # possible choice agrees on the outcome the planner consumes.
+            final = trials
+            break
+        attempts.append((datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp(), trial))
+    else:
+        latest = max(time for time, _ in attempts)
+        final = [trial for time, trial in attempts if time == latest]
+    # Older results can share a timestamp. Preserve their original order when the
+    # choice cannot affect the calibration decision (including timeout handling).
+    decisions = {(r["outcome"], r["result_type"], r["minutes"] if duration_matters else None) for r in final}
+    if len(decisions) != 1:
+        return dict(outcome="infra", result_type="ambiguous_retry", minutes=None)
+    return final[0]
 
 
 def job_cost(trials: list[dict]) -> tuple[float | None, str, dict | None]:

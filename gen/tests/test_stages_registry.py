@@ -167,7 +167,7 @@ def test_reset_id_accepts_a_single_stage_module_only():
     ("S9,S9R", {"S9", "S9R"}),
     ("intake,agent,sandbox,calib,harden",
      {"S1", "S2a", "S2", "S3", "S4", "S4c", "S5G", "S6A_run", "S6B", "S6C", "S7", "S8", "PKG", "S9", "S9R", "S10",
-      "harden"}),
+      "S5", "S6A", "S6M", "harden"}),
 ])
 def test_parse_stages_keeps_every_production_group_string(value, expected):
     assert pipeline.parse_stages(value) == expected
@@ -266,7 +266,8 @@ def test_cli_resume_stage_expands_module_names():
     assert cli._stage_ids_arg("calibrate") == ["S9"]
     assert cli._stage_ids_arg("screen") == ["S2a", "S2"]
     assert cli._stage_ids_arg("S9,S9R") == ["S9", "S9R"]
-    assert cli._stage_ids_arg("") == []
+    with pytest.raises(argparse.ArgumentTypeError, match="empty stage filter"):
+        cli._stage_ids_arg("")
 
 
 # ------------------------------------------------------------------------------- status / report presentation

@@ -39,7 +39,7 @@ STAGE_GROUPS = {
     "code": {"S3b", "S3c"},
     "agent": set(AGENT_STAGES),
     "build": {"S6I"},
-    "sandbox": {"S6A_run", "S6B", "S6C", "S7", "S8", "PKG"},
+    "sandbox": {"S5", "S6A", "S6M", "S6A_run", "S6B", "S6C", "S7", "S8", "PKG"},
     "calib": {"S9", "S9R", "S10"},
     "harden": {"harden"},
 }
@@ -94,6 +94,8 @@ def stage_name_ids(value: str) -> list[str]:
         if not _known(name):
             raise ValueError(f"unknown stage or module: {name!r}")
         out.extend(sorted(registry.ids_of(name), key=registry.order_key))
+    if not out:
+        raise ValueError("empty stage filter")
     return out
 
 
@@ -186,8 +188,17 @@ class Pipeline:
     # ------------------------------------------------------------------ intake
     def ingest(self, candidates: list[dict]) -> list[str]:
         ids = []
+        existing = {}
+        if any(c.get("doi") for c in candidates):
+            for path in sorted((self.store.root / "items").glob("*/S1_candidate.json")):
+                candidate = read_json(path, {})
+                if candidate.get("doi"):
+                    canonical = intake.item_id_for(candidate)
+                    if canonical not in existing or path.parent.name == canonical:
+                        existing[canonical] = path.parent.name
         for c in candidates:
-            iid = intake.item_id_for(c)
+            canonical = intake.item_id_for(c)
+            iid = existing.get(canonical, canonical) if c.get("doi") else canonical
             it = self.store.item(iid)
             if not it.p("S1_candidate.json").exists() or not it.p("state.json").exists():
                 with it.operator_lock():
@@ -207,6 +218,9 @@ class Pipeline:
                 return "skipped"
             if B.legacy_report_id(it):
                 return self._step_with_budget(it)
+            if B.paused_jobs(self, it) or (B._remote_parked(it) and B.job_stage(it) in ("S9", "S9R")):
+                action = B.poll_calibration(self, it)
+                return "ok" if action and action["action"] != "ingest_error" else "skipped"
             if it.state["status"] not in ("active", "waiting") and not B.harden_needs_step(it, self.cfg):
                 return "skipped"
             if (it.state["status"] == "waiting" and B.job_stage(it) in ("S9", "S9R")
@@ -407,8 +421,14 @@ class Pipeline:
         if until is not None and until not in registry.ORDER:
             raise ValueError(f"unknown stage {until!r}")
         poll_calib = poll_calib or stages is not None
-        retry.sweep(self, only=only, stages=stages)   # re-activate whatever transient class is due
         last = _stage_pos(until) if until else None
+
+        def in_scope(it):
+            stage = it.state["stage"]
+            return ((not only or it.item_id in only) and (last is None or _stage_pos(stage) <= last)
+                    and (stages is None or stage in stages or ("harden" in stages and B._in_hardening(it))))
+
+        retry.sweep(self, only=only, stages=stages, selected=in_scope, until=until)
         steps = 0
         progress = True
         made_progress = False
@@ -429,13 +449,13 @@ class Pipeline:
         # A remote_unknown agent item is parked, so the loop would never look at it again.  Reconcile the ones
         # whose launcher has demonstrably ended before filtering (failclass / calib.remote_end_evidence).
         for it in self.store.items():
-            if only and it.item_id not in only:
+            if not in_scope(it):
                 continue
             if not (it.state.get("status") == "parked" and it.state.get("stage") in AGENT_STAGES
                     and str(it.state.get("reason") or "").startswith("remote_unknown: ")):
                 continue
             try:
-                made_progress |= bool(A.reconcile_parked_agent(self, it))
+                made_progress |= bool(A.reconcile_parked_agent(self, it, in_scope))
             except Exception as exc:  # noqa: BLE001 - a bad job dir must not stop the run
                 self.store.event("remote_unknown_reconcile_error", item=it.item_id,
                                  err=f"{type(exc).__name__}: {exc}")
@@ -443,12 +463,7 @@ class Pipeline:
         def runnable(it) -> bool:
             if it.item_id in skipped:
                 return False
-            if stages is not None and it.state["stage"] not in stages and not (
-                    "harden" in stages and B._in_hardening(it)):
-                return False
-            if only and it.item_id not in only:
-                return False
-            if last is not None and _stage_pos(it.state["stage"]) > last:
+            if not in_scope(it):
                 return False
             if it.state["status"] == "active" or B.legacy_report_id(it):
                 return True
@@ -461,8 +476,8 @@ class Pipeline:
             if it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                 return it.item_id not in polled and not A.relay_waiting(self.cfg, it)
             # S9 waiting with nothing running (prepared while allow_submit was off, or blocked): once per run
-            return it.item_id not in rewoken and (B.reschedulable(self.cfg, it, self) or
-                    (poll_calib and B.job_stage(it) in ("S9", "S9R") and it.state["status"] == "waiting"))
+            return it.item_id not in rewoken and (B.paused_jobs(self, it) or B.reschedulable(self.cfg, it, self) or
+                    (poll_calib and B.job_stage(it) in ("S9", "S9R") and (it.state["status"] == "waiting" or B._remote_parked(it))))
 
         while progress and steps < max_steps:
             progress = False
@@ -484,7 +499,7 @@ class Pipeline:
                     polled.add(it.item_id)
                 elif it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                     polled.add(it.item_id)
-                elif it.state["status"] == "waiting" and not B.legacy_report_id(it):
+                elif (it.state["status"] in ("waiting", "paused") or B._remote_parked(it)) and not B.legacy_report_id(it):
                     rewoken.add(it.item_id)
                 before = (it.state["stage"], it.state["status"], it.state.get("reason"))
                 r = self.step(it)
