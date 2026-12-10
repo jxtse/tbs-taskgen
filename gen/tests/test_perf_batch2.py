@@ -400,6 +400,17 @@ def test_lint_provider_failure_retains_retry(tmp_path, monkeypatch, cls):
     assert item.state["stage"] == "S6I" and item.state["status"] == "paused"
 
 
+def test_charged_failure_has_no_paid_retry(tmp_path, monkeypatch):
+    from tbsgen import retry
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    client.real = True
+    pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
+    client.script = [{"stage": "S8", "error": "stream", "usage": {"input_tokens": 300}}]
+    pipeline.step(item)
+    assert retry.policy_for("S6I", item.state["status"], item.state["reason"], pipeline.cfg) is None
+    assert len(client.log) == 1
+
+
 def test_charged_repair_error_does_not_repurchase(tmp_path, monkeypatch):
     pipeline, item, client = _lint_item(tmp_path, monkeypatch)
     client.real = True
