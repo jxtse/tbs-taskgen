@@ -564,3 +564,19 @@ def test_repair_auth_preserves_reauthor_breaker(tmp_path, monkeypatch):
     assert len(client.log) == 1
     p.step(it)
     assert it.load().state["reason"] == "S5G:agent_running"
+
+
+@pytest.mark.parametrize("role,stage,name", [("spec", "S5G", "S5G_spec_repair"),
+                                             ("repair", "S8", "S6I_lint_repair")])
+def test_missing_repair_credential_skips_reservation(tmp_path, monkeypatch, role, stage, name):
+    from tbsgen.models import TeacherClient
+
+    p, it, _ = _lint_item(tmp_path, monkeypatch)
+    p.cfg["models"]["teacher"].update(url="http://unused.invalid", key_env="TBS_TEST_REPAIR_KEY")
+    monkeypatch.delenv("TBS_TEST_REPAIR_KEY", raising=False)
+    p._clients[role] = TeacherClient(p.ledger, p.cfg)
+    with pytest.raises(stages_a.RepairUnavailable, match="TBS_TEST_REPAIR_KEY"):
+        stages_a._repair_response(p, it, role, stage, name, {"job": "a", "trial": "b"}, "repair", 4000)
+    with p.ledger._db() as db:
+        assert db.execute("SELECT count(*) FROM calls").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM breaker").fetchone() == (0,)

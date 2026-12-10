@@ -113,6 +113,8 @@ class _Base:
         continuation call sharing it as `cached_prefix` hits the prompt cache."""
         if (stage == "S9P" or require_price) and self.real and not self.cfg["models"].get("prices", {}).get(self.name):
             raise ModelError("config", f"missing models.prices entry for {self.name}")
+        if optional_repair:
+            self._api_key()
         cid = self.ledger.reserve(self.name, stage, item, self.real, _sha(system, cached_prefix, user),
                                   reservation_key=reservation_key, send=self.real or reservation_key is not None,
                                   **({"fallback_job": fallback_job} if fallback_job is not None else {}))
@@ -153,6 +155,9 @@ class _Base:
         usd = self.ledger.finish(cid, usage, latency=time.time() - t0, resp_model=resp_model,
                                  keep_unknown_estimate=keep_unknown_estimate, optional_repair=optional_repair)
         return ModelResult(text, resp_model or self.name, usage, usd, stop, round(time.time() - t0, 2), cid)
+
+    def _api_key(self) -> str | None:
+        return None
 
     def _teacher_cfg(self) -> dict:
         return self.cfg["models"].get("teacher") or {}
@@ -235,6 +240,15 @@ class TeacherClient(_Base):
             hint = " or TBS_TEACHER_URL" if alias == "teacher" else ""
             raise ModelError("config", f"models.{alias}.url is not set (set models.{alias}.url{hint})")
 
+    def _api_key(self) -> str | None:
+        name = self.m.get("key_env")
+        if not name:
+            return None
+        key = os.environ.get(name)
+        if not key:
+            raise ModelError("auth", f"env {name} not set (export it in the environment)")
+        return key
+
     def _teacher_cfg(self) -> dict:
         return self.m
 
@@ -259,11 +273,9 @@ class TeacherClient(_Base):
         else:
             body.update(output_config={"effort": self.effort_for(stage, effort)}, thinking={"type": "adaptive"})
         hdr = {"content-type": "application/json", "anthropic-version": "2023-06-01"}
-        if m.get("key_env"):
-            k = os.environ.get(m["key_env"])
-            if not k:
-                raise ModelError("auth", f"env {m['key_env']} not set (export it in the environment)")
-            hdr["x-api-key"] = k
+        key = self._api_key()
+        if key:
+            hdr["x-api-key"] = key
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(m["url"], data=json.dumps(body).encode(), headers=hdr)
         try:
