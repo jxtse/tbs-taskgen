@@ -307,9 +307,12 @@ def migrate_probe_report(P, it):
                             else:
                                 _cancel_probe_job(P, it, rec, save)
                             changed = True
-                if ready:
-                    rec = ready[0]
-                    _ingest_run(P, it, rec, stage, Path(rec["job_dir"]))
+                for rec in ready:
+                    try:
+                        _ingest_run(P, it, rec, stage, Path(rec["job_dir"]))
+                    except (ValueError, OSError) as exc:
+                        P.store.event("probe_ingest_deferred", item=it.item_id, job=rec["job_name"], error=str(exc))
+                        continue
                     return True
                 return True if changed else "skipped"
             if any(rec.get("outcome") is None for rec in records):
