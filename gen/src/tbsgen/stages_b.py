@@ -739,11 +739,11 @@ def pkg(P, it):
     details = gate.get("details", {})
     if "public_manifest" in details:
         prov["public_manifest"] = details["public_manifest"]
-    else:
-        # Older passing reports bound the generated environment with a hash.
-        expected = details.get("determinism", {}).get("a", {}).get("hash_env")
-        if expected and runner.tree_hash(gen0 / "environment") != expected:
-            return it.goto("S7", "generated public tree differs from the passing attempt")
+    if "public_digests" in details:
+        prov["public_digests"] = details["public_digests"]
+    expected = details.get("determinism", {}).get("a", {}).get("hash_env")
+    if expected and runner.tree_hash(gen0 / "environment") != expected:
+        return it.goto("S7", "generated public tree differs from the passing attempt")
     import hashlib
     if it.state.get("rescore_pending") and not it.state.get("pkg_statement_sha"):
         # persisted before pkg/ is overwritten, so a crash between overwrite and archive still compares correctly

@@ -548,3 +548,18 @@ def test_final_public_tree_matches_manifest(tmp_path, layout):
     (official.data_path(pkg) / "extra.csv").write_text("unapproved")
     errors = package.validate_pkg(pkg)["errors"]
     assert any("public manifest" in error for error in errors)
+
+
+def test_public_manifest_binds_bytes(tmp_path):
+    from tbsgen import runner
+    pkg = build_package(tmp_path / "src")
+    data = official.data_path(pkg)
+    provenance = official.provenance_path(pkg)
+    record = json.loads(provenance.read_text())
+    record["public_manifest"] = runner.public_manifest(data)
+    import hashlib
+    record["public_digests"] = {name: hashlib.sha256((data / name).read_bytes()).hexdigest()
+                                for name in record["public_manifest"]}
+    provenance.write_text(json.dumps(record))
+    (data / "series.csv").write_text("replacement")
+    assert any("public manifest" in err for err in package.validate_pkg(pkg)["errors"])

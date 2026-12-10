@@ -410,3 +410,17 @@ def test_regate_never_adopts_drifted_live_reference(tmp_path, snapshot_present):
     it.save()
     stages_b.pkg(pipeline, it)
     assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed")
+
+
+def test_pkg_regates_changed_approved_input(tmp_path):
+    from tbsgen import runner
+
+    pipeline, it, _ = _setup(tmp_path, "run_solution(20)")
+    environment = it.p("runs/s7-1/detA/environment")
+    report = it.p("gates/attempt-1.json")
+    write_json(report, dict(read_json(report), details=dict(
+        public_manifest=["sample.csv"], determinism={"a": {"hash_env": runner.tree_hash(environment)}})))
+    (environment / "data/sample.csv").write_text("changed")
+    stages_b.pkg(pipeline, it)
+    assert it.load().state["stage"] == "S7"
+    assert not it.p("pkg").exists()

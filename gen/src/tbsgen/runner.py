@@ -59,6 +59,14 @@ def public_manifest(root: Path) -> list[str]:
     return sorted(p.relative_to(root).as_posix() for p in plain_files(root))
 
 
+def public_digests(root: Path) -> dict[str, str]:
+    digests = {}
+    for path in plain_files(root):
+        with path.open("rb") as stream:
+            digests[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return digests
+
+
 def tree_hash(d: Path) -> str:
     h = hashlib.sha256()
     for p in plain_files(d):

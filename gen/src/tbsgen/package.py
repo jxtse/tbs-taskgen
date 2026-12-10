@@ -26,7 +26,7 @@ from . import sandbox
 from .spec import valid_pins
 from .state import read_json
 from .runner import (TEST_SH, authored_test_files, copy_authored_tests, metrics_helper_text, plain_files,
-                     public_manifest, timing_budget)
+                     public_digests, timing_budget)
 
 TASK_TOML = """schema_version = "1.0"
 
@@ -142,10 +142,12 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
     plain_files(gen0 / "environment")
     plain_files(gen0 / "tests")
     data = gen0 / "environment/data"
-    generated = public_manifest(data)
+    digests = public_digests(data)
+    generated = sorted(digests)
     approved = sorted(provenance.get("public_manifest", generated))
-    provenance = dict(provenance, public_manifest=approved)
-    if generated != approved:
+    approved_digests = provenance.get("public_digests", digests)
+    provenance = dict(provenance, public_manifest=approved, public_digests=approved_digests)
+    if generated != approved or digests != approved_digests:
         raise ValueError("generated public files differ from the S7 manifest")
     if (cfg.get("package") or {}).get("layout") == "official":
         staging = item_dir / ".pkg-assemble"
@@ -160,7 +162,7 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
     else:
         _assemble(cfg, item_dir, gen0, spec, provenance, target)
     packaged = target / "environment/data"
-    if public_manifest(packaged) != approved:
+    if public_digests(packaged) != approved_digests:
         raise ValueError("packaged public files differ from the approved manifest")
     return target
 
@@ -1000,11 +1002,13 @@ def sandbox_pin_errors(cfg: dict, pins: list, image: str | None = None) -> list[
 
 def validate_pkg(pkg: Path, cfg: dict | None = None) -> dict:
     from . import official, official_ci
-    approved = read_json(official.provenance_path(pkg), {}).get("public_manifest")
+    provenance = read_json(official.provenance_path(pkg), {})
+    approved = provenance.get("public_manifest")
     if approved is not None:
         try:
             plain_files(pkg / "environment")
-            if public_manifest(official.data_path(pkg)) != sorted(approved):
+            digests = public_digests(official.data_path(pkg))
+            if sorted(digests) != sorted(approved) or digests != provenance.get("public_digests", digests):
                 raise ValueError("files differ from the approved public manifest")
         except (OSError, ValueError) as exc:
             return dict(ok=False, missing=[], errors=[f"public manifest: {exc}"], warnings=[])
