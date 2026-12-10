@@ -214,7 +214,9 @@ def ds4_infra_park(runs: list[dict], cfg: dict) -> str | None:
     streak_waves: list[list[dict]] = []
     for w in sorted(waves, reverse=True):
         group = [r for r in waves[w] if _attempted(r)]
-        if not group or any(r["outcome"] != "infra" for r in group):
+        if not group or any(r.get("outcome") is None for r in group):
+            continue
+        if any(r["outcome"] != "infra" for r in group):
             break                       # not an all-infra wave: the streak of failed launches ends here
         streak_waves.append(group)
     if len(streak_waves) > c["infra_retries"]:

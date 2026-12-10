@@ -248,3 +248,9 @@ def test_same_limits_require_package_identity(tmp_path, mutation):
     assert it.load().state["status"] == "waiting"
     assert len(_runs(P, iid)) == 8
 
+
+def test_newer_pending_wave_cannot_hide_outage():
+    runs = [_r("glm", "infra", wave=w) for w in (1, 2)]
+    runs.append(_r("glm", None, wave=3))
+    assert calib.ds4_plan(runs, _cfg(infra_retries=1)) == ("wait", None, 0)
+
