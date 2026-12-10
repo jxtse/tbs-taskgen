@@ -11,18 +11,7 @@ from .spec import is_resource_metric, metric_family
 from .state import TERMINAL, read_json
 
 _CACHE_LOCK = threading.Lock()
-_MANIFEST_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict[str, str | None]]] = {}
-_LIVE_CACHE: dict[tuple[str, bool], tuple[tuple[int, int, int] | None, list["Template"], dict[str, list[str]], dict[str, str]]] = {}
-_INV_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict | None]] = {}
-_TARGET_CACHE: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
-
-
-def _stat_sig(path: Path) -> tuple[int, int, int] | None:
-    try:
-        st = path.stat()
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except FileNotFoundError:
-        return None
+_LIVE_CACHE = {}
 
 
 # Prefer the stated domain, then the field, then the title. Specific imaging terms disambiguate tissue from MRI.
@@ -117,45 +106,15 @@ def released_ids(run):
     return set(released_labels(run))
 
 
-def _cached_target(item_dir: Path) -> str | None:
-    p = item_dir / "S1_candidate.json"
-    sig = _stat_sig(p)
-    key = str(p)
-    with _CACHE_LOCK:
-        hit = _TARGET_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            return hit[1]
-    val = (read_json(p, {}) or {}).get("_target") if sig is not None else None
-    with _CACHE_LOCK:
-        _TARGET_CACHE[key] = (sig, val)
-    return val
-
-
-def _cached_inventory(path: Path):
-    sig = _stat_sig(path)
-    key = str(path)
-    with _CACHE_LOCK:
-        hit = _INV_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            return hit[1]
-    val = read_json(path, None) if sig is not None else None
-    with _CACHE_LOCK:
-        _INV_CACHE[key] = (sig, val)
-    return val
-
-
 def _cached_live_clusters(run: Path, early: bool):
-    """Return `(live_templates, root_to_members, id_to_root)` cached by `manifest.jsonl` stat signature."""
-    manifest = run / "release/manifest.jsonl"
-    ids = sorted(released_labels(run))
-    sig = (_stat_sig(manifest), tuple((iid, *(_stat_sig(run / "items" / iid / path)
-           for path in ("S1_candidate.json", "_spec/spec.json", "_spec/provenance.json"))) for iid in ids))
+    """Reuse clustering only when all freshly read template values match."""
+    live = [item_template(run / "items" / iid) for iid in sorted(released_labels(run))]
+    sig = tuple(live)
     key = (str(run), early)
     with _CACHE_LOCK:
         hit = _LIVE_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             return hit[1], hit[2], hit[3]
-    live = [item_template(run / "items" / i) for i in ids]
     groups = clusters(live, early=early)
     root_to_members = {g[0]: g for g in groups}
     id_to_root = {iid: g[0] for g in groups for iid in g}
@@ -196,14 +155,8 @@ def report(run: Path, runs_root: Path | None = None):
 def released_labels(run):
     """{item_id: label} of the live releases (same last-record semantics as released_ids)."""
     manifest = run / "release/manifest.jsonl"
-    sig = _stat_sig(manifest)
-    key = str(manifest)
-    with _CACHE_LOCK:
-        hit = _MANIFEST_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            return dict(hit[1])
     live = {}
-    if sig is not None:
+    if manifest.exists():
         for line in manifest.read_text().splitlines():
             try:
                 row = json.loads(line)
@@ -215,8 +168,6 @@ def released_labels(run):
                 live.pop(row["item_id"], None)
             else:
                 live[row["item_id"]] = row.get("label")
-    with _CACHE_LOCK:
-        _MANIFEST_CACHE[key] = (sig, dict(live))
     return live
 
 
@@ -232,7 +183,7 @@ def o70_quota(P, it):
     path = cfg.get("o70_inventory")
     if not path:
         return None
-    inv = _cached_inventory(Path(path))
+    inv = read_json(Path(path), None)
     if not isinstance(inv, dict) or not isinstance(inv.get("target_group"), dict):
         return dict(error="inventory_unreadable", reason=None)
     groups = inv["target_group"]
@@ -246,7 +197,7 @@ def o70_quota(P, it):
     for i, label in sorted(released_labels(P.store.root).items()):
         if label != "hard" or i == it.item_id or i in counted:
             continue
-        t = _cached_target(P.store.root / "items" / i)
+        t = (read_json(P.store.root / "items" / i / "S1_candidate.json", {}) or {}).get("_target")
         if groups.get(t) == group:
             released.append(i)
     cap = int(cfg.get("o70_max_hard", 4))

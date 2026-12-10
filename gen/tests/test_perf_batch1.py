@@ -347,3 +347,20 @@ def test_teacher_client_emits_user_cache_control_blocks(tmp_path, monkeypatch):
     ]
     # S9P stays plain string for non-Anthropic compatibility
     assert sent[2]["messages"][0]["content"] == "pretail"
+
+
+def test_inventory_timestamp_preserving_rewrite(tmp_path):
+    import os
+    from tbsgen import diversity
+    path = tmp_path / "inventory.json"
+    cfg = load_config()
+    cfg["diversity"]["o70_inventory"] = str(path)
+    pipeline = SimpleNamespace(cfg=cfg, store=Store(tmp_path))
+    item = pipeline.store.item("candidate")
+    write_json(item.p("S1_candidate.json"), {"_target": "t"})
+    path.write_text('{"target_group":{"t":"A"}}')
+    st = path.stat()
+    assert diversity.o70_quota(pipeline, item)["group"] == "A"
+    path.write_text('{"target_group":{"t":"B"}}')
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert diversity.o70_quota(pipeline, item)["group"] == "B"
