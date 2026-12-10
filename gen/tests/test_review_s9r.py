@@ -515,6 +515,11 @@ def test_frontier_reaching_s10_with_review_disabled_is_not_released(tmp_path):
     it.state.update(stage="S10", status="active")
     it.save()
     P.run(only=[iid])
+    assert it.load().state["status"] == "waiting"
+    [pending] = _runs(P, iid, "review")
+    assert pending["abandon_pending"]
+    Path(pending["log"] + ".exit").write_text("1")
+    watch_tick(P, only=[iid])
     st = P.store.item(iid).state
     assert st["status"] == "parked" and st["reason"].startswith("frontier:unreviewed"), st
     assert not (P.store.root / "release" / "manifest.jsonl").exists()

@@ -361,6 +361,11 @@ def finish_job_stage(P, it, status, reason, **info):
         # terminal: a run launched before this decision would otherwise stay outcome=None forever, holding a slot
         # (calib.max_concurrent_jobs) and its ledger reservation at the estimate
         _abandon_runs(P, it, status)
+        for job_stage_name in ("S9", "S9R"):
+            if any(r.get("abandon_pending") and r.get("outcome") is None
+                   for r in _job_runs(P.cfg, it, job_stage_name)):
+                it.state["pending_job_finish"] = dict(stage=job_stage_name, status=status, reason=reason, info=info)
+                return it.finish("waiting", "awaiting local launcher termination")
     return it.finish(status, reason, **info)
 
 
@@ -376,8 +381,21 @@ def _abandon_runs(P, it, status):
 
 
 def _abandon_run(P, it, rec, save, stage, status):
-    if calib.pending_launcher(rec, P.ledger) and not calib.remote_job(rec, P.ledger):
-        rec["stopped"] = calib.stop_job(P.cfg, rec)
+    c = P.cfg["calib"]
+    finished = (read_json(Path(rec["job_dir"]) / "result.json", {}) or {}).get("finished_at")
+    running = calib.pending_launcher(rec, P.ledger) and not finished
+    if running and not (calib.launcher_failed(rec, c) or calib.launcher_died(rec, c)):
+        if not calib.remote_job(rec, P.ledger):
+            rec["stopped"] = calib.stop_job(P.cfg, rec)
+        running = not (calib.launcher_failed(rec, c) or calib.launcher_died(rec, c))
+    else:
+        running = False
+    if running:
+        if rec.get("ledger_call"):
+            P.ledger.settle(rec["ledger_call"], None, status="error", note="launcher termination unconfirmed")
+        rec["abandon_pending"] = True
+        save(it, rec)
+        return
     usd, kind = _abandoned_cost(P, rec)
     if rec.get("ledger_call"):
         P.ledger.settle(rec["ledger_call"], usd, status="error", kind=kind,
@@ -389,18 +407,16 @@ def _abandon_run(P, it, rec, save, stage, status):
                   stopped=bool(rec.get("stopped")))
 
 
-def _abandoned_cost(P, rec) -> tuple[float, str]:
-    """What an abandoned run cost: its real cost when the job wrote a result.json (tokens / reported), else 0.0 with
-    kind "abandoned" (the reservation is released, never booked as a full run)."""
-    jd = Path(rec.get("job_dir") or "")
-    if not (jd.is_dir() and (jd / "result.json").exists()):
-        return 0.0, "abandoned"
+def _abandoned_cost(P, rec) -> tuple[float | None, str]:
+    """Use retained trial costs after termination, keeping the reservation for unknown spend."""
     try:
-        trials = _unfinished_job_cost(P, rec, jd, confirmed=True)
+        jd = Path(rec["job_dir"])
+        trials = [d for d in jd.iterdir() if d.is_dir()]
+        costs = [calib.trial_cost(d, rec.get("model"), P.cfg["models"].get("prices", {})) for d in trials]
+        usd, kind, _ = calib.job_cost(costs)
+        return usd, kind
     except (OSError, ValueError, TypeError):
-        return 0.0, "abandoned"
-    usd, kind = trials[0], trials[1]
-    return (0.0, "abandoned") if usd is None else (usd, kind or "tokens")
+        return None, "reservation"
 
 
 def _received_drop(it, rec):
@@ -2081,7 +2097,12 @@ def poll_calibration(P, it):
                     break
         if kind is None:
             return None
-        if it.state.get("status") == "paused":
+        if cur.get("abandon_pending"):
+            save = _save_run if stage == "S9" else _save_review
+            _abandon_run(P, it, cur, save, stage, "abandoned")
+            if cur.get("outcome") is not None:
+                _after_ingest(P, it, cur, stage)
+        elif it.state.get("status") == "paused":
             save = _save_run if stage == "S9" else _save_review
             jd = Path(cur["job_dir"])
             if kind == "launcher_failed" and not (jd / "config.json").exists() and not any(jd.glob("*/result.json")):

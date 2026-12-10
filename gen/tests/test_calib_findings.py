@@ -144,3 +144,35 @@ def test_previously_migrated_medium_requires_rescore(tmp_path):
     stages_b.s10(P, it)
     assert it.load().state["stage"] == "S9"
     assert stages_b._live_release(P, iid) is None
+
+
+def test_abandoned_job_keeps_estimate(tmp_path, monkeypatch):
+    from test_calib_ds4_review import _settled
+
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    P.run()
+    monkeypatch.setattr(calib, "stop_job", lambda *_: False)
+    it = P.store.item(iid)
+    stages_b.finish_job_stage(P, it, "dropped", "operator drop")
+    assert all(usd == 30 for usd, _, _ in _settled(P, iid))
+    assert stages_b.running_jobs(P)
+    assert it.load().state["pending_job_finish"]["status"] == "dropped"
+
+
+def test_abandoned_partial_trials_preserve_unknown_cost(tmp_path, monkeypatch):
+    from test_calib_ds4_review import _settled
+
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    for rec in runs[:2]:
+        jd = jobs / rec["job_name"]
+        (jd / "result.json").unlink()
+        _trial(jd, cost=2.5)
+    _trial(jobs / runs[1]["job_name"], cost=None, name="another_attempt")
+    monkeypatch.setattr(calib, "session_alive", lambda *_: False)
+    stages_b.finish_job_stage(P, it, "dropped", "operator drop")
+    assert [usd for usd, _, _ in _settled(P, iid)][:2] == [2.5, 30]
+
+
