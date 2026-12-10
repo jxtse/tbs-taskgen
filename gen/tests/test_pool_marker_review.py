@@ -79,3 +79,18 @@ def test_publication_spanning_bootstrap(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "write_text", bootstrap)
     publish(tmp_path)
     assert pools.active_item_ids(p) == ["i"]
+
+
+def test_invalid_index_recovers_after_validated_rebuild(tmp_path, monkeypatch):
+    from tbsgen.config import load_config
+    from tbsgen.pipeline import Pipeline
+    p = Pipeline(load_config(overrides={"run": {"root": str(tmp_path), "pool_index": True}}))
+    monkeypatch.setattr(pools, "INDEX_MIN_ITEMS", 0)
+    marker = tmp_path / pools.INDEX_DIR / "i"
+    marker.mkdir(parents=True)
+    publish(tmp_path)
+    assert pools.running(p)[0]["item"] == "i"
+    assert pools.active_item_ids(p) is None
+    marker.rmdir()
+    assert pools.running(p)[0]["item"] == "i"
+    assert pools.active_item_ids(p) == ["i"]

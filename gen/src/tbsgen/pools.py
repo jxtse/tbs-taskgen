@@ -243,12 +243,17 @@ def _bootstrap_index(P, dirs: list[Path], calib_occupied_items: set[str], agent_
     idx = _index_dir(P)
     try:
         idx.mkdir(parents=True, exist_ok=True)
-        for iid in (calib_occupied_items | agent_active_items):
+        owners = calib_occupied_items | agent_active_items
+        for iid in owners:
             mark_pool_active(Path(P.store.root), iid)
+        if any(not (idx / iid).is_file() for iid in owners):
+            (idx / ".invalid").touch()
+            return
         ready = idx / INDEX_READY
         tmp = idx / f".ready.tmp{os.getpid()}"
         tmp.write_text(f"{len(dirs)}\n")
         os.replace(tmp, ready)
+        (idx / ".invalid").unlink(missing_ok=True)
     except OSError:
         pass
 
