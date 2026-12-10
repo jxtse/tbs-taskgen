@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import time
 import json
+import os
 import shutil
 import re
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 from . import blocklist, codegate, failclass, intake, pools, runner, screen_jev, taskimage
 from .budget import BudgetStop
 from .config import resolve_role
-from .models import ModelError, extract_json, parse_files  # noqa: F401
+from .models import ModelResult, ModelError, extract_json, parse_files  # noqa: F401
 from .prompts import METRICS_API, PROMPT_VERSION, S5_SPEC, S6A_GEN, S6A_REWRITE, S6M_MID, SYSTEM
 from .spec import crashed_runs, image_prompt, prepare_authored_spec, s6b_decision, set_thresholds, validate_spec
 from .state import read_json, write_json
@@ -1230,6 +1231,59 @@ def _minimal_graph_repair(before, after, errors):
     return True
 
 
+def _durable_repair_record(path, record):
+    # Persist both the contents and the atomic rename before crossing a send/replay boundary.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as handle:
+        json.dump(record, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    path = it.p(f"{name}-{key}.json")
+    if path.exists():
+        attempt = json.loads(path.read_text())
+        if "response" in attempt:
+            return ModelResult(**attempt["response"])
+        cid = attempt.get("call_id")
+        if not (cid and P.ledger.confirmed_unsent(cid, it.item_id, stage)):
+            return None
+    try:
+        client = P.client(role)
+    except (KeyError, ValueError) as exc:
+        raise ModelError("config", f"invalid {role} repair client: {exc}") from exc
+    if client is None:
+        raise ModelError("config", f"missing {role} repair client")
+    attempt = dict(identity=identity)
+    _durable_repair_record(path, attempt)
+
+    def reserved(cid):
+        attempt["call_id"] = cid
+        _durable_repair_record(path, attempt)
+
+    try:
+        response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
+                               effort="low", require_price=True, retry_thinking=False, on_reserved=reserved)
+    except (BudgetStop, ModelError) as exc:
+        # A synchronous refusal/error follows the normal retry policy. Interrupted sends retain the record.
+        if not isinstance(exc, ModelError) or exc.cls not in ("network", "stream", "other"):
+            path.unlink()
+        raise
+    attempt["response"] = {k: getattr(response, k) for k in ("text", "model", "usage", "usd", "stop_reason")}
+    _durable_repair_record(path, attempt)
+    save_raw(it, name, response)
+    return response
+
+
 def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: dict,
                           version: str, images: bool, authored: bool):
     """Single low-effort fallback call to fix schema-only spec.json errors after a finished S5G job, instead of
@@ -1275,7 +1329,6 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
                 and _minimal_graph_repair(spec["depgraph"], cand["depgraph"], errs))
     if saved.get("identity") == identity and acceptable(saved.get("spec")):
         return saved["spec"], []
-    client = P.client("spec")
     ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
     df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
     prompt = (
@@ -1293,8 +1346,9 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
           "Python import names, notes a string.\n"
           "Return ONLY ONE corrected JSON object."
     )
-    r = client.chat(SYSTEM, prompt, stage="S5G", item=it.item_id, max_tokens=8000, effort="low", require_price=True)
-    save_raw(it, "S5G_spec_repair", r)
+    r = _repair_response(P, it, "spec", "S5G", "S5G_spec_repair", identity, prompt, 8000)
+    if r is None:
+        return None
     try:
         cand = extract_json(r.text)
     except (ValueError, TypeError) as exc:
@@ -1545,17 +1599,9 @@ def image_retry_due(it):
 def _repair_dockerfile_lint(P, it, result) -> bool:
     """Single lightweight model call to repair S6I Dockerfile lint errors before triggering a full S5G re-author."""
     import tempfile
-    from .models import ModelError, parse_files
+    from .models import parse_files
     env = it.p("task", "environment")
     df_path = env / "Dockerfile"
-    if not df_path.is_file():
-        return False
-    try:
-        client = P.client("repair")
-    except (KeyError, ValueError) as exc:
-        raise ModelError("config", f"invalid lint repair client: {exc}") from exc
-    if client is None:
-        raise ModelError("config", "missing lint repair client")
     spec = read_json(it.p("_spec", "spec.json"), {}) or {}
     context_files = sorted(p.name for p in env.iterdir() if p.is_file() and not p.is_symlink())
     manifests = "\n".join(
@@ -1579,11 +1625,14 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
           "If spec.image.base must change to match the final FROM, also include === FILE: _spec/image_base.txt === "
           "with the exact new base string."
     )
-    r = client.chat(SYSTEM, prompt, stage="S8", item=it.item_id, max_tokens=4000, effort="low",
-                    require_price=True, retry_thinking=False)
-    it.state["dockerfile_lint_repaired"] = True
-    it.save()
-    save_raw(it, "S6I_lint_repair", r)
+    delivery = read_json(it.p("S5G_result.json"), {})
+    identity = dict(job=delivery.get("job"), contract_version=delivery.get("prompt_version"),
+                    trial=read_json(it.p("S5G/run.json"), {}).get("trial"),
+                    spec_sha256=hashlib.sha256(it.p("_spec/spec.json").read_bytes()).hexdigest()
+                    if it.p("_spec/spec.json").is_file() else None)
+    r = _repair_response(P, it, "repair", "S8", "S6I_lint_repair", identity, prompt, 4000)
+    if r is None:
+        return False
     try:
         patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     except (ValueError, TypeError) as exc:
@@ -1631,7 +1680,7 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
                             if rel.startswith("task/environment/")}, receipt=receipt)
     if "_spec/image_base.txt" in patch:
         candidate["spec"] = cand_spec
-    write_json(it.p("S6I_lint_candidate.json"), candidate)
+    _durable_repair_record(it.p("S6I_lint_candidate.json"), candidate)
     _install_lint_candidate(P, it, candidate)
     return True
 
@@ -1644,6 +1693,8 @@ def _install_lint_candidate(P, it, candidate):
         tmp.replace(it.p("task", "environment", name))
     if "spec" in candidate:
         write_json(it.p("_spec", "spec.json"), candidate["spec"])
+    it.state["dockerfile_lint_repaired"] = True
+    it.save()
     receipt = candidate["receipt"]
     write_json(it.p("S6I_lint_repair.json"), dict(receipt, ok=True))
     it.p("S6I_lint_candidate.json").unlink()
@@ -1686,9 +1737,12 @@ def s6i(P, it):
             if it.state.get("image_resume_stage"):
                 raise taskimage.ImageUnavailable(f"S6I restore failed at {result['failed_gate']}: {result['error']}")
             if (result["failed_gate"] == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
+                    and it.p("task/environment/Dockerfile").is_file()
                     and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
                 if _repair_dockerfile_lint(P, it, result):
                     return it.goto("S6I", "dockerfile lint repaired")
+                it.state["dockerfile_lint_repaired"] = True
+                it.save()
             return _image_failure(P, it, result)
         _record_image_result(it, result)
         taskimage.record_base(taskimage.catalog_path(P.cfg), result["base"], it.item_id, result)

@@ -393,3 +393,30 @@ def test_lint_provider_failure_retains_retry(tmp_path, monkeypatch):
     assert not item.load().state.get("image_retry_used")
     assert not item.state.get("dockerfile_lint_repaired")
     assert item.state["stage"] == "S6I" and item.state["status"] == "active"
+
+
+@pytest.mark.parametrize("received", [True, False])
+def test_lint_repair_crash_at_response(tmp_path, monkeypatch, received):
+    patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch, patch)
+    calls = []
+    chat = client.chat
+    def send(*args, **kwargs):
+        calls.append(kwargs)
+        response = chat(*args, **kwargs)
+        if not received and len(calls) == 1:
+            raise KeyboardInterrupt
+        return response
+    monkeypatch.setattr(client, "chat", send)
+    with monkeypatch.context() as m:
+        if received:
+            def crash(*args):
+                raise KeyboardInterrupt
+            m.setattr(stages_a, "save_raw", crash)
+        with pytest.raises(KeyboardInterrupt):
+            stages_a.s6i(pipeline, item)
+    stages_a.s6i(pipeline, item)
+    assert len(calls) == 1
+    assert (item.load().state["status"] == "dropped") == (not received)
+    if received:
+        assert read_json(item.p("S6I_lint_repair.json"))["ok"]

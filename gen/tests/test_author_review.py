@@ -110,8 +110,8 @@ def test_default_staged_task_matches_base(tmp_path):
     assert stage(codeagent, tmp_path / "actual") == stage(base, tmp_path / "base")
 
 
-@pytest.mark.parametrize("edit", ["node", "edge", "replay", "price"])
-def test_spec_repair_scope_and_restart(tmp_path, edit):
+@pytest.mark.parametrize("edit", ["node", "edge", "replay", "price", "uncertain", "received"])
+def test_spec_repair_scope_and_restart(tmp_path, edit, monkeypatch):
     store = Store(tmp_path)
     item = store.item("example")
     good = _image_spec()
@@ -127,12 +127,26 @@ def test_spec_repair_scope_and_restart(tmp_path, edit):
     calls = []
     def chat(*args, **kwargs):
         calls.append(kwargs)
+        if edit == "uncertain" and len(calls) == 1:
+            raise KeyboardInterrupt
         return SimpleNamespace(text=json.dumps(good), stop_reason="end_turn", usage={}, usd=1, model="test")
     p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store)
     args = (p, item, spec, stages_a.validate_spec(spec, p.cfg), tmp_path, {"job_name": "j"}, version, True, True)
     source = tmp_path / "_spec/spec.json"
     source.parent.mkdir()
     source.write_bytes(json.dumps(spec, indent=1).replace("\n", "\r\n").encode())
+    if edit in ("received", "uncertain"):
+        with monkeypatch.context() as m:
+            if edit == "received":
+                def crash(*args):
+                    raise KeyboardInterrupt
+                m.setattr(stages_a, "extract_json", crash)
+            with pytest.raises(KeyboardInterrupt):
+                stages_a._repair_authored_spec(*args)
+        result = stages_a._repair_authored_spec(*args)
+        assert bool(result) == (edit == "received")
+        assert len(calls) == 1
+        return
     result = stages_a._repair_authored_spec(*args)
     if edit in ("node", "edge"):
         assert result is None

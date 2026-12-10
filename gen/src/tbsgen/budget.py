@@ -157,6 +157,12 @@ class Ledger:
         with contextlib.closing(self._db()) as db:
             return settled_call_usd(db, call_id, item, stage)
 
+    def confirmed_unsent(self, call_id, item, stage):
+        with contextlib.closing(self._db()) as db:
+            return db.execute("SELECT 1 FROM calls WHERE id=? AND item=? AND stage=? AND "
+                              "status='cancelled' AND cost_kind='expired_unsent'",
+                              (call_id, item, stage)).fetchone() is not None
+
     def reserved_call(self, key: str) -> int | None:
         with self._db() as db:
             return self._reserved_call(db, key)
