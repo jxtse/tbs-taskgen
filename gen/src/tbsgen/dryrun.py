@@ -60,7 +60,7 @@ def simulate_harbor(P, item_id: str, outcomes: list[str], review_verdict: str = 
         if not pend:
             break
         pend[-1].update(outcome=oc, minutes=42.0, trial=dict(simulated=True))
-        write_json(it.p("calib", "runs.json"), runs)
+        write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
         it.state["stage"], it.state["status"] = "S9", "active"
         it.save()
         P.run()
@@ -79,7 +79,7 @@ def simulate_harbor(P, item_id: str, outcomes: list[str], review_verdict: str = 
                             pkg_sha=rec.get("pkg_sha"),
                             calib_epoch=rec.get("calib_epoch", 0), job=rec["job_name"]))
             rec.update(outcome="done", verdict=review_verdict, trial=dict(simulated=True))
-            write_json(it.p("review", "runs.json"), runs)
+            write_json(it.p("review", "runs.json"), runs, pool_index=it.pool_index)
             it.state["status"] = "active"
             it.save()
             P.run()

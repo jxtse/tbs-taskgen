@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 import tomllib
 
@@ -332,7 +333,7 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
         return "label", str(e), 0
     runs = current_runs(runs, cfg)
     pend = [r for r in runs if r.get("outcome") is None]
-    ready = _ds4_ready(cnt)
+    ready = _ds4_ready(cnt, c)
     # An infra park of the current wave decides nothing when the decisive runs already fix the label: a passing
     # student among four failed launches still makes the item easy, and one live run may still change the count.
     park = None if ready else ds4_infra_park(runs, cfg)
@@ -348,17 +349,28 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     if len(cnt["tea"]) < cnt["n_t"]:
         if not c.get("teacher_available", True):
             return "label", "parked:teacher_unavailable", 0
-        k = cnt["n_t"] - len(cnt["tea"]) - sum(1 for r in pend if r.get("who") == "teacher")
+        pend_t = sum(1 for r in pend if r.get("who") == "teacher")
+        if cnt["ds_pass"] < int(c.get("ds4_medium_min", 2)) and c.get("ds4_teacher_early_stop", False):
+            # Launch one teacher run at a time; a single pass immediately fixes the label to "hard".
+            k = max(0, 1 - pend_t)
+        else:
+            k = cnt["n_t"] - len(cnt["tea"]) - pend_t
         return ("run", "teacher", k) if k > 0 else ("wait", None, 0)
     return "label", _ds4_label(cnt, c), 0
 
 
-def _ds4_ready(cnt: dict) -> bool:
-    """The decisive runs already fix the label (no further run can change it): every needed student and (unless the
-    student solved all) every needed teacher run has an outcome."""
+def _ds4_ready(cnt: dict, c: dict | None = None) -> bool:
+    """The decisive runs already fix the label (no further run can change it): every needed student and (unless
+    skipped on medium or early-stopped on a passing teacher) every needed teacher run has an outcome."""
+    c = c or {}
     if len(cnt["glm"]) < cnt["n_s"]:
         return False
     if cnt["ds_pass"] >= cnt["n_s"]:
+        return True
+    is_medium = cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2))
+    if is_medium and not c.get("ds4_teacher_on_medium", True):
+        return True
+    if not is_medium and c.get("ds4_teacher_early_stop", False) and cnt["opus_pass"] >= 1:
         return True
     return len(cnt["tea"]) >= cnt["n_t"]
 
@@ -740,7 +752,7 @@ def migrate_manual_commands(store, config_path, *, deadline=None):
                     rec["command"] = manual_command(it.dir, rec["job_name"], rec.get("attempt", rec["n"]),
                                                     rec.get("config_path"))
                 if pending:
-                    write_json(path, runs)
+                    write_json(path, runs, pool_index=it.pool_index)
 
 
 def new_permit(run_dir):
@@ -958,7 +970,12 @@ def pending_launcher(rec: dict, ledger=None, *, include_attempted=False) -> bool
 
 def check_job_identity(jd, rec, *, review=False, marker=None, partial=False):
     conf = read_json(jd / "config.json", {})
-    agents = conf.get("agents") or [{}]
+    agents = conf.get("agents", [{}])
+    if partial and agents is None:
+        agents = [{}]
+    if not isinstance(agents, list) or not all(isinstance(agent, dict) for agent in agents):
+        raise ValueError("job identity mismatch: agents must be a list of objects")
+    agents = agents or [{}]
     tasks = conf.get("tasks") or [{}]
     if review and (len(agents) != 1 or len(tasks) != 1):
         raise ValueError("job identity mismatch: review requires one recorded model and task")
@@ -1098,6 +1115,37 @@ def bind_reservation(rec, ledger):
     rec["reservation_key"] = key
 
 
+def check_review_agent(cfg, rec, conf):
+    if rec["who"] != "review" or cfg["budget"].get("item_review_usd_cap") is None:
+        return
+    from .config import review_agent_supports_budget
+    from .models import ModelError
+    agents = conf.get("agents") or []
+    if len(agents) != 1 or not review_agent_supports_budget(agents[0].get("import_path"), agents[0].get("name")):
+        raise ModelError("config", "prepared review agent cannot enforce --max-budget-usd")
+    # the agent budget is per Harbor trial: a capped review must resolve to exactly one task (no datasets)
+    if conf.get("datasets") or len(conf.get("tasks") or []) != 1:
+        raise ModelError("config", "capped review must run exactly one task (no datasets)")
+
+
+def apply_review_budget(cfg, rec, ledger, call, conf):
+    if rec["who"] == "review" and cfg["budget"].get("item_review_usd_cap") is not None:
+        allowance = ledger.review_job_allowance(rec["item"], rec["ledger_stage"], call)
+        conf["agents"][0]["kwargs"]["max_budget_usd"] = str(allowance - float(cfg["review"].get("preflight_usd", 0.01)))
+        conf["retry"]["max_retries"] = 0
+        # the agent budget is per Harbor trial: a capped review runs exactly one attempt and one trial
+        conf["n_attempts"] = 1
+        conf["n_concurrent_trials"] = 1
+        write_json(Path(rec["config"]), conf)
+
+
+def review_launcher_argv(cfg, rec, ledger, argv):
+    if rec["who"] != "review" or cfg["budget"].get("item_review_usd_cap") is None:
+        return argv
+    return [sys.executable, "-I", str(Path(__file__).with_name("review_preflight.py").resolve()),
+            str(ledger.path.resolve()), str(rec["ledger_call"]), str(cfg["review"].get("preflight_usd", 0.01)), *argv]
+
+
 def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
     """intent -> reserved -> launched.  `save(rec)` persists the run record; it is called after every step so a
     crash at any point is recoverable. Resume submits an unsent intent, or reconciles its launch permit."""
@@ -1111,8 +1159,11 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
             return None
         bind_reservation(rec, ledger)
         stage = rec.get("ledger_stage", "S9")
-        return ledger.reserve_job(rec, save, rec["model"], stage, rec["item"], float(c["est_usd_per_run"]),
+        call = ledger.reserve_job(rec, save, rec["model"], stage, rec["item"], float(c["est_usd_per_run"]),
                                   send=send)
+        if send:
+            apply_review_budget(cfg, rec, ledger, call, conf)
+        return call
 
     if remote_job(rec, ledger):
         return adopt_started(cfg, rec, ledger, save)
@@ -1134,6 +1185,7 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
         rec["blocked"] = f"job config {rec['config']} unreadable ({type(e).__name__}); run prepare again"
         save(rec)
         return rec
+    check_review_agent(cfg, rec, conf)
     item_dir = Path(rec["config"]).parent.parent
     if rec["who"] == "review":
         from .review import bind_launch_snapshot
@@ -1191,10 +1243,8 @@ def _start_launcher(cfg, rec, ledger, save, reserve_job):
         save(rec)
         return rec
     # the launcher's exit status is written next to the log, so a launcher that dies at once is visible
-    inner = (f"cd {shlex.quote(root)} && env -u PYTHONPATH -u VIRTUAL_ENV ./{launcher} run "
-             f"{shlex.quote(rec['config'])} > {shlex.quote(str(log))} 2>&1; "
-             f"echo $? > {shlex.quote(str(log) + '.exit')}")
-    inner = permit_command(rec, Path(rec["config"]).parent, inner)
+    if not rec.get("launch_permit"):
+        rec["launch_permit"] = new_permit(Path(rec["config"]).parent)
     rec.update(log=str(log), tmux=rec.get("tmux") or rec["job_name"][-60:], launch_attempted=time.time(),
                launcher_script=launcher, launcher_root=root, remote_route=is_remote_launcher(c, launcher))
     if Path(str(log) + ".exit").exists():
@@ -1204,6 +1254,10 @@ def _start_launcher(cfg, rec, ledger, save, reserve_job):
     if call != rec.get("ledger_call"):  # an unsent reservation rolled into a new budget day
         rec["ledger_call"] = call
     save(rec)
+    argv = review_launcher_argv(cfg, rec, ledger, [f"./{launcher}", "run", rec["config"]])
+    inner = (f"cd {shlex.quote(root)} && env -u PYTHONPATH -u VIRTUAL_ENV {shlex.join(argv)} "
+             f"> {shlex.quote(str(log))} 2>&1; echo $? > {shlex.quote(str(log) + '.exit')}")
+    inner = permit_command(rec, Path(rec["config"]).parent, inner)
     try:
         r = subprocess.run([c.get("tmux_bin", "tmux"), "new-session", "-d", "-s", rec["tmux"],
                             "bash", "-lc", inner], capture_output=True, text=True, timeout=60)

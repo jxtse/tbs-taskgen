@@ -407,3 +407,9 @@ def test_daily_total_exempt_models(tmp_path):
         led.reserve("opus", "S5G", "it", True, est_usd=3.0)    # 8 + 3 > 10 for the shared models
     with pytest.raises(BudgetStop, match="daily_model"):
         led.reserve("flash", "S4c", "it", True, est_usd=20.0)  # 32 + 20 > its own 50 cap
+
+
+def test_review_preflight_default_only_applies_to_capped_launches():
+    cfg = load_config()
+    assert cfg["review"]["preflight_usd"] == 0.01
+    assert cfg["budget"]["item_review_usd_cap"] is None

@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import time
@@ -103,14 +104,29 @@ class _Base:
 
     def chat(self, system: str, user: str, *, stage: str, item: str = "", max_tokens: int | None = None,
              effort: str | None = None, retry_thinking: bool = True, require_price: bool = False,
-             on_reserved: Callable[[int], None] | None = None) -> ModelResult:
+             on_reserved: Callable[[int], None] | None = None, cached_prefix: str = "",
+             cache_user: bool = False, optional_repair: bool = False, keep_unknown_estimate: bool = False,
+             reservation_key: str | None = None, fallback_job: tuple[str, float] | None = None) -> ModelResult:
         """effort: per-call override of the teacher's reasoning effort (None: models.<alias>.effort_by_stage
-        for this stage, else models.<alias>.effort)."""
-        if (stage == "S9P" or require_price) and self.real and not self.cfg["models"].get("prices", {}).get(self.name):
+        for this stage, else models.<alias>.effort).
+        cached_prefix: optional static user-message prefix marked with an ephemeral prompt-cache breakpoint;
+        cache_user: when True (and no cached_prefix), mark the user text block itself for caching so a subsequent
+        continuation call sharing it as `cached_prefix` hits the prompt cache."""
+        if (stage == "S9P" or require_price or optional_repair) and self.real and not self.cfg["models"].get("prices", {}).get(self.name):
             raise ModelError("config", f"missing models.prices entry for {self.name}")
-        cid = self.ledger.reserve(self.name, stage, item, self.real, _sha(system, user), send=self.real)
+        estimate = None
+        if optional_repair and self.real:
+            self._api_key()
+            estimate = self._repair_estimate(system, cached_prefix, user, cache_user, max_tokens)
+        cid = self.ledger.reserve(self.name, stage, item, self.real, _sha(system, cached_prefix, user),
+                                  est_usd=estimate, reservation_key=reservation_key, send=self.real or reservation_key is not None,
+                                  **({"fallback_job": fallback_job} if fallback_job is not None else {}))
         t0 = time.time()
         kw = {"effort": effort} if effort else {}
+        if cached_prefix:
+            kw["cached_prefix"] = cached_prefix
+        if cache_user:
+            kw["cache_user"] = True
         try:
             if on_reserved is not None:
                 on_reserved(cid)  # persist the exact charge id before sending any potentially billable request
@@ -118,27 +134,54 @@ class _Base:
         except ModelError as e:
             # a call that reached the model is billed even when it failed (empty answer after thinking)
             e.usd = self.ledger.finish(cid, e.usage or None, error_class=e.cls, error=_redact(str(e)),
-                                       latency=time.time() - t0)
+                                       latency=time.time() - t0, keep_unknown_estimate=keep_unknown_estimate, optional_repair=optional_repair)
             low = self._fallback_effort(stage, effort) if retry_thinking and e.thinking_exhausted and stage != "S9P" else None
             if low is None:
                 raise
             # adaptive thinking used the whole max_tokens budget without writing any answer: one retry at a lower
             # effort (a new, separately budgeted call; the failed one stays billed in the ledger)
-            return self.chat(system, user, stage=stage, item=item, max_tokens=max_tokens, effort=low)
+            return self.chat(system, user, stage=stage, item=item, max_tokens=max_tokens, effort=low,
+                             cached_prefix=cached_prefix, cache_user=cache_user)
         except BudgetStop:
             raise
         except Exception as e:  # noqa: BLE001
             self.ledger.finish(cid, error_class="other", error=_redact(f"{type(e).__name__}: {e}"),
-                               latency=time.time() - t0)
+                               latency=time.time() - t0, keep_unknown_estimate=keep_unknown_estimate, optional_repair=optional_repair)
             raise ModelError("other", f"{type(e).__name__}: {e}") from e
         if resp_model and self.real and not (resp_model.startswith(self.name) or resp_model == "dev-" + self.name):
             err = ModelError("model_mismatch", resp_model)
             err.usd = self.ledger.finish(cid, usage, err.cls, f"asked {self.name} got {resp_model}", time.time() - t0,
-                                         resp_model)
-            self.ledger.open_breaker(self.name, f"responding model {resp_model}")
+                                         resp_model, keep_unknown_estimate=keep_unknown_estimate, optional_repair=optional_repair)
+            if not optional_repair:
+                self.ledger.open_breaker(self.name, f"responding model {resp_model}")
             raise err
-        usd = self.ledger.finish(cid, usage, latency=time.time() - t0, resp_model=resp_model)
+        usd = self.ledger.finish(cid, usage, latency=time.time() - t0, resp_model=resp_model,
+                                 keep_unknown_estimate=keep_unknown_estimate, optional_repair=optional_repair)
         return ModelResult(text, resp_model or self.name, usage, usd, stop, round(time.time() - t0, 2), cid)
+
+    def _repair_estimate(self, system, cached_prefix, user, cache_user, max_tokens) -> float:
+        prices = self.cfg["models"]["prices"][self.name]
+        input_rate, output_rate = prices.get("in"), prices.get("out")
+        def valid_rate(value):
+            return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+        if not all(map(valid_rate, (input_rate, output_rate))):
+            raise ModelError("config", f"invalid repair token prices for {self.name}")
+        cache_rates = (prices.get("cache_read", input_rate), prices.get("cache_write", input_rate * 1.25))
+        if not all(map(valid_rate, cache_rates)):
+            raise ModelError("config", f"invalid repair cache prices for {self.name}")
+        if not max_tokens or max_tokens < 0:
+            raise ModelError("config", "repair requires an explicit output token limit")
+        # Allow one token per UTF-8 byte plus message framing. The system block
+        # can incur cache-write pricing even when the user prompt is uncached.
+        cached_bytes = len(system.encode()) + len(cached_prefix.encode())
+        user_bytes = len(user.encode()) + 64
+        cache_rate = max(input_rate, *cache_rates)
+        return (cached_bytes * cache_rate + user_bytes * (cache_rate if cache_user else input_rate)
+                    + max_tokens * output_rate) / 1e6
+
+    def _api_key(self) -> str | None:
+        return None
 
     def _teacher_cfg(self) -> dict:
         return self.cfg["models"].get("teacher") or {}
@@ -221,26 +264,42 @@ class TeacherClient(_Base):
             hint = " or TBS_TEACHER_URL" if alias == "teacher" else ""
             raise ModelError("config", f"models.{alias}.url is not set (set models.{alias}.url{hint})")
 
+    def _api_key(self) -> str | None:
+        name = self.m.get("key_env")
+        if not name:
+            return None
+        key = os.environ.get(name)
+        if not key:
+            raise ModelError("auth", f"env {name} not set (export it in the environment)")
+        return key
+
     def _teacher_cfg(self) -> dict:
         return self.m
 
-    def _call(self, system, user, *, stage, max_tokens, effort=None):
+    def _call(self, system, user, *, stage, max_tokens, effort=None, cached_prefix="", cache_user=False):
         m = self.m
         mt = int(max_tokens or m.get("max_tokens", 32000))
         stream = mt > 8000
+        if stage == "S9P":
+            user_content = (cached_prefix + user) if cached_prefix else user
+        elif cached_prefix:
+            user_content = [{"type": "text", "text": cached_prefix, "cache_control": {"type": "ephemeral"}},
+                            {"type": "text", "text": user}]
+        elif cache_user:
+            user_content = [{"type": "text", "text": user, "cache_control": {"type": "ephemeral"}}]
+        else:
+            user_content = user
         body = {"model": m["model"], "max_tokens": mt,
                 "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-                "messages": [{"role": "user", "content": user}], "stream": stream}
+                "messages": [{"role": "user", "content": user_content}], "stream": stream}
         if stage == "S9P":
             body["system"] = system  # plain Messages API, including endpoints without adaptive thinking/cache control
         else:
             body.update(output_config={"effort": self.effort_for(stage, effort)}, thinking={"type": "adaptive"})
         hdr = {"content-type": "application/json", "anthropic-version": "2023-06-01"}
-        if m.get("key_env"):
-            k = os.environ.get(m["key_env"])
-            if not k:
-                raise ModelError("auth", f"env {m['key_env']} not set (export it in the environment)")
-            hdr["x-api-key"] = k
+        key = self._api_key()
+        if key:
+            hdr["x-api-key"] = key
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(m["url"], data=json.dumps(body).encode(), headers=hdr)
         try:
@@ -276,20 +335,21 @@ class FakeClient(_Base):
         self.used: list[int] = []
         self.log: list[dict] = []
 
-    def _call(self, system, user, *, stage, max_tokens, effort=None):
-        self.log.append(dict(stage=stage, sha=_sha(system, user), effort=self.effort_for(stage, effort)))
+    def _call(self, system, user, *, stage, max_tokens, effort=None, cached_prefix="", cache_user=False):
+        full_user = (cached_prefix + user) if cached_prefix else user
+        self.log.append(dict(stage=stage, sha=_sha(system, cached_prefix, user), effort=self.effort_for(stage, effort)))
         if callable(self.script):
-            out = self.script(stage, system, user)
+            out = self.script(stage, system, full_user)
             if isinstance(out, dict):
                 if out.get("error"):
                     raise ModelError(out["error"], out.get("text", "scripted error"), usage=out.get("usage"),
                                      stop_reason=out.get("stop"))
                 return out.get("text", ""), out.get("usage", {}), self.name, out.get("stop", "end_turn")
-            return out, {"input_tokens": len(system + user) // 4, "output_tokens": len(out) // 4}, self.name, "end_turn"
+            return out, {"input_tokens": len(system + full_user) // 4, "output_tokens": len(out) // 4}, self.name, "end_turn"
         for i, rule in enumerate(self.script):
             if i in self.used or rule.get("stage") not in (stage, "*"):
                 continue
-            if rule.get("match") and rule["match"] not in user:
+            if rule.get("match") and rule["match"] not in full_user:
                 continue
             if not rule.get("sticky"):
                 self.used.append(i)
@@ -297,7 +357,7 @@ class FakeClient(_Base):
                 raise ModelError(rule["error"], rule.get("text", "scripted error"), usage=rule.get("usage"),
                                  stop_reason=rule.get("stop"))
             txt = rule["text"]
-            return txt, rule.get("usage", {"input_tokens": len(system + user) // 4, "output_tokens": len(txt) // 4}), \
+            return txt, rule.get("usage", {"input_tokens": len(system + full_user) // 4, "output_tokens": len(txt) // 4}), \
                 self.name, "end_turn"
         raise ModelError("other", f"fake script exhausted for stage {stage}")
 
@@ -313,8 +373,8 @@ class RecordingClient:
         r = self.inner.chat(system, user, **kw)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as f:
-            f.write(json.dumps(dict(stage=kw.get("stage"), sha=_sha(system, user), text=r.text, usage=r.usage,
-                                    model=r.model)) + "\n")
+            f.write(json.dumps(dict(stage=kw.get("stage"), sha=_sha(system, kw.get("cached_prefix", ""), user),
+                                    text=r.text, usage=r.usage, model=r.model)) + "\n")
         return r
 
 

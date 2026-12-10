@@ -575,3 +575,98 @@ def test_strip_time_budget_keeps_a_requirement_in_the_budget_sentence(text, keep
     out = package.strip_time_budget(text + "\nNext line.\n")
     assert keep in out and "Next line." in out
     assert not package.has_agent_budget(out)
+
+
+@pytest.mark.parametrize("medium", [True, False])
+@pytest.mark.parametrize("waiting,sibling_started", [(False, True), (True, True), (True, False)])
+def test_old_teacher_reservation_after_policy_change(tmp_path, medium, waiting, sibling_started, monkeypatch):
+    P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
+    it = P.store.item(iid)
+    sha = calib.pkg_sha(it.p("pkg"))
+    runs = _g("pass" if medium else "fail", "pass" if medium else "fail", "fail", "fail")
+    if not medium:
+        runs.append(_r("teacher", "pass"))
+    for n, r in enumerate(runs):
+        r.update(n=n+1, job_name=f"finished-{n}", epoch=0, pkg_sha=sha)
+    call = P.ledger.reserve("opus", "S9", iid, True, est_usd=8, reservation_key="held")
+    runs.append(_r("teacher", None, job_name="old", item=iid, n=2, model="opus", state="reserved",
+                   job_dir=str(jobs / "old"), ledger_call=call, reservation_key="held", pkg_sha=sha, epoch=0))
+    # Legacy sibling acquired external launch evidence after its intent was persisted.
+    sibling = dict(runs[-1], job_name="live", job_dir=str(jobs / "live"), n=3, ledger_call=None,
+                   reservation_key="live", state="intent", item=iid)
+    if sibling_started:
+        (jobs / "live").mkdir()
+        runs.append(sibling)
+    write_json(it.p("calib/runs.json"), runs)
+    P.cfg["calib"].update(ds4_teacher_on_medium=not medium, ds4_teacher_early_stop=not medium)
+    it.goto("S9", "restart")
+    if waiting:
+        it.finish("waiting", "submit disabled")
+        monkeypatch.setattr(calib, "launch", lambda *a, **kw: pytest.fail("launch during freeze"))
+        assert P.step(it) == "ok"
+    else:
+        s9(P, it)
+    records = {r["job_name"]: r for r in _runs(P, iid)}
+    assert records["old"]["state"] == "cancelled_unstarted"
+    if sibling_started:
+        assert records["live"]["state"] == "launched" and records["live"]["recovered"]
+    assert _settled(P, iid)[0][0] == 0
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch, paused):
+    P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
+    P.cfg["calib"]["ds4_teacher_early_stop"] = True
+    for name in (iid, "zz-later"):
+        it = P.store.item(name)
+        job = jobs / name
+        job.mkdir()
+        rec = dict(job_name=name, item=name, job_dir=str(job), who="teacher", state="reserved",
+                   reservation_key=name, model="opus", n=1)
+        rec["ledger_call"] = P.ledger.reserve("opus", "S9", name, True, reservation_key=name)
+        write_json(it.p("calib/runs.json"), [rec])
+        it.goto("S9", "frozen")
+        it.finish("waiting", "submit disabled")
+    write_json(jobs / iid / "result.json", {"finished_at": "now"})
+    write_json(jobs / iid / "config.json", {"agents": [None]})
+    it = P.store.item(iid)
+    [bad] = _runs(P, iid)
+    sibling = dict(bad, job_name="sibling", job_dir=str(jobs / "sibling"), reservation_key="sibling",
+                   ledger_call=P.ledger.reserve("opus", "S9", iid, True, reservation_key="sibling"))
+    _finish(jobs, "sibling", cost=1.25)
+    write_json(jobs / "sibling/config.json", {"agents": [{"model_name": "opus"}], "job_name": "sibling"})
+    if paused:
+        for rec in (bad, sibling):
+            rec.update(state="launched", remote_route=False)
+            P.ledger.reserve("opus", "S9", iid, True, reservation_key=rec["reservation_key"], send=True)
+    write_json(it.p("calib/runs.json"), [bad, sibling])
+    monkeypatch.setattr(P, "run", lambda **kw: None)
+    if paused:
+        it.finish("paused", "budget:daily_total")
+    actions = watch_tick(P)["actions"]
+    assert [(a["item"], a["action"]) for a in actions] == [(iid, "ingest_error"), ("zz-later", "reconciled")]
+    if paused:
+        [action] = watch_tick(P, only=[iid])["actions"]
+        assert action["action"] == "ingest_error" and action["job"] == iid
+        assert it.load().state["status"] == "paused" and it.state["reason"] == "budget:daily_total"
+    assert P.ledger.settled_usd(sibling["ledger_call"], iid, "S9") == 1.25
+    assert any(e["kind"] == "ingest_error" and e["job"] == iid for e in _events(P))
+    if paused:
+        assert P.ledger.job_was_sent(iid, "S9", iid, bad["ledger_call"])
+    else:
+        assert P.ledger.reserved_call(iid)
+
+
+def test_frozen_student_poll_skips_hash(tmp_path, monkeypatch):
+    from tbsgen import stages_b
+    P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
+    P.cfg["calib"]["ds4_teacher_early_stop"] = True
+    it = P.store.item(iid)
+    it.finish("waiting", "submit disabled")
+    write_json(it.p("calib/runs.json"), [dict(who="glm", state="intent", job_name="student",
+                                               job_dir=str(jobs / "student"))])
+    hashes = []
+    monkeypatch.setattr(calib, "pkg_sha", lambda path: hashes.append(path))
+    stages_b.reschedulable(P.cfg, it, P)
+    stages_b.poll_calibration(P, it)
+    assert hashes == []

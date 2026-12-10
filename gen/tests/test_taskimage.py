@@ -1006,3 +1006,65 @@ def test_claimed_job_reconciles_before_image_restoration(tmp_path, monkeypatch, 
     assert read()["state"] == "remote_unknown"
     assert it.load().state["reason"] == f"remote_unknown: {original['job_name']}"
     assert read()["ledger_call"] == original["ledger_call"]
+
+
+@pytest.mark.parametrize("stage,images,enabled", [
+    ("S5G", True, None), ("S5G", True, True), ("S5G", False, True), ("S4c", True, True)])
+def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enabled):
+    from tbsgen.prompts_code import LEGACY_AUTHOR, S5G_AUTHOR
+    P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage=stage)
+    P.cfg["taskimage"]["enabled"] = images
+    if enabled is not None:
+        P.cfg["code"]["image_lint_contract"] = enabled
+        P.cfg["code"]["stop_hook"] = enabled          # the lint check rides on the (separately opt-in) Stop hook
+    it.p("S4c").mkdir(exist_ok=True)
+    it.p("S4c/setup.sh").write_text("install")
+    P.step(it)
+    rec = read_json(it.p(stage, "run.json"))
+    task = Path(rec["task"])
+    work = task / "environment/work"
+    active = bool(stage == "S5G" and images and enabled)
+    assert not (work / "setup.sh").exists()  # legacy aggregate has no acceptance receipt
+    assert (work / "contract/lint_image.py").exists() == active
+    hook = work / "contract/stop_check.py"
+    assert ("lint_image.py" in (hook.read_text() if hook.exists() else "")) == active
+    assert ("/work/contract/lint_image.py" in (task / "instruction.md").read_text()) == active
+    if stage == "S5G" and images:
+        assert rec["prompt_version"] == ("cg-v10.1-image-lint" if active else "cg-v10-lessons-v1")
+    assert hashlib.sha256(S5G_AUTHOR.encode()).hexdigest() == "ec3b112c4d666014693183188b34afade60b2a4f702a9c528a3156544cd16865"
+    assert hashlib.sha256(LEGACY_AUTHOR.encode()).hexdigest() == "54d3363b6838609fe823aa143d512f7b4be4f598fedaa0c58d0b2aab91594b91"
+    from tbsgen.prompts_code import IMAGE_LINT_SECTION
+    assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "c15e0c97ffb47494b6a2f1bc8b45d5558b7c11d343a2be8ae7b9e5d7ef8d17e5"
+    assert load_config()["code"]["dockerfile_lint_repair"] is False
+
+
+def test_rejected_second_deliverable_cannot_repair_previous_task(tmp_path, monkeypatch):
+    files = dict.fromkeys(codeagent.agent_output_files("S5G"), "fixture")
+    files["_spec/spec.json"] = json.dumps(dict(SPEC, image=IMAGE))
+    P, it, _ = _agent_item(tmp_path, monkeypatch, files, stage="S5G", dockerfile_lint_repair=True)
+    it.state.update(image_kind="task", attempts={"S5G:job": 1})
+    it.p("task/environment").mkdir(parents=True)
+    it.p("task/environment/Dockerfile").write_text(DF)
+    write_json(it.p("_spec/spec.json"), dict(SPEC, image=IMAGE))
+    it.save()
+    from tbsgen.models import FakeClient
+    client = FakeClient(P.ledger, P.cfg, [{"stage": "S8", "text":
+        f"=== FILE: task/environment/Dockerfile ===\n{DF}=== END ===\n"}])
+    P._clients["repair"] = client
+    P.run(max_steps=2, until="S5G")
+    assert it.load().state["status"] == "dropped"
+    assert not client.log and not it.state.get("dockerfile_lint_repaired")
+    assert it.p("task/environment/Dockerfile").read_text() == DF
+
+
+@pytest.mark.parametrize("base", ["python", "python:3.12"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_static_base_error_gate(tmp_path, monkeypatch, base, enabled):
+    cfg = load_config(overrides={"code": {"dockerfile_lint_repair": enabled}})
+    env = tmp_path / "task/environment"
+    env.mkdir(parents=True)
+    (env / "Dockerfile").write_text(f"FROM {base}\n")
+    write_json(tmp_path / "_spec/spec.json", {"image": {"base": "python:3.11"}})
+    monkeypatch.setattr(ti, "_resolve_tag", lambda *args: pytest.fail("contacted registry"))
+    result = ti.build(cfg, tmp_path)
+    assert result["failed_gate"] == ("lint" if enabled else "resolve_base")

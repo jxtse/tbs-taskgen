@@ -382,14 +382,15 @@ def _run_errors(args, manifests, workdir):
     return errors
 
 
-def lint(dockerfile_text: str, context: Path | None = None) -> list[str]:
-    """Strict apt rule: every explicit apt install operand needs pkg=version, even on snapshots."""
+def lint(dockerfile_text: str, context: Path | None = None, *, allow_tag_base: bool = False) -> list[str]:
+    """Strict apt rule: every explicit apt install operand needs pkg=version, even on snapshots.
+    allow_tag_base=True allows tag-pinned non-latest FROM lines before S6I resolves manifest digests."""
     errors = []
     if dockerfile_text.rstrip().endswith("\\"):
         errors.append("unfinished Dockerfile line continuation before the required tail")
     refs = bases(dockerfile_text)
     if not refs:
-        errors.append("missing digest-pinned FROM")
+        errors.append("missing FROM" if allow_tag_base else "missing digest-pinned FROM")
     user = "root"
     stages = set()
     workdir = "."
@@ -406,9 +407,12 @@ def lint(dockerfile_text: str, context: Path | None = None) -> list[str]:
             parts = args.split()
             if parts and parts[0] == "--platform=linux/amd64":
                 parts.pop(0)
-            if not parts or not valid_base(parts[0]) or "@" not in parts[0] or not (
-                    len(parts) == 1 or len(parts) == 3 and parts[1].lower() == "as"):
-                errors.append(f"FROM must pin a non-latest base by digest: {args}")
+            bad_ref = (not parts or not valid_base(parts[0])
+                       or (not allow_tag_base and "@" not in parts[0])
+                       or not (len(parts) == 1 or len(parts) == 3 and parts[1].lower() == "as"))
+            if bad_ref:
+                msg = "FROM must pin a non-latest base by tag or digest" if allow_tag_base else "FROM must pin a non-latest base by digest"
+                errors.append(f"{msg}: {args}")
             if len(parts) == 3:
                 stages.add(parts[2])
         elif op == "WORKDIR":
@@ -451,6 +455,73 @@ def lint(dockerfile_text: str, context: Path | None = None) -> list[str]:
     return errors
 
 
+def lint_authored(env: Path, spec: dict | None = None) -> list[str]:
+    """Pre-pin lint of an authored task/environment directory (and optional spec.json) before S6I build."""
+    env = Path(env)
+    errors = context_errors(env)
+    df = env / "Dockerfile"
+    if not df.is_file() or df.is_symlink():
+        if not errors:
+            errors.append("missing Dockerfile")
+        return errors
+    text = df.read_text(errors="replace")
+    errors.extend(lint(text, env, allow_tag_base=True))
+    refs = bases(text)
+    if refs and isinstance(spec, dict) and isinstance(spec.get("image"), dict):
+        final = refs[-1]
+        image = spec["image"]
+        pinned = image.get("base")
+        source = image.get("base_resolved_from")
+        if pinned and final != pinned and not (source and final == source and str(pinned).startswith(source + "@")):
+            errors.append(f"spec.image.base ({pinned}) must match the final FROM ({final})")
+    return errors
+
+
+_LINT_SCRIPT_MAIN = r"""
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) < 2:
+        print("usage: lint_image.py <task/environment> [spec.json]", file=sys.stderr)
+        sys.exit(2)
+    env_dir = Path(sys.argv[1])
+    spec_doc = None
+    if len(sys.argv) >= 3 and Path(sys.argv[2]).is_file():
+        try:
+            spec_doc = json.loads(Path(sys.argv[2]).read_text())
+        except Exception:
+            spec_doc = None
+    errs = lint_authored(env_dir, spec_doc)
+    if errs:
+        for e in errs:
+            print("LINT ERROR:", e)
+        sys.exit(1)
+    print("OK")
+"""
+
+
+def dockerfile_lint_script() -> str:
+    """Self-contained stdlib script (/work/contract/lint_image.py) running the exact taskimage lint checks."""
+    import inspect
+    header = (
+        "#!/usr/bin/env python3\n"
+        "from __future__ import annotations\n"
+        "import json, posixpath, re, shlex\n"
+        "from pathlib import Path\n\n"
+        f"DIGEST = {DIGEST!r}\n"
+        f"BASE_REF = re.compile({BASE_REF.pattern!r}, re.ASCII)\n"
+        f"FROM_ARGS = re.compile({FROM_ARGS.pattern!r}, re.I)\n"
+        f"CONTEXT_FILE = re.compile({CONTEXT_FILE.pattern!r})\n"
+        f"PIP_PIN = re.compile({PIP_PIN.pattern!r})\n"
+        f"CONDA_PIN = re.compile({CONDA_PIN.pattern!r})\n"
+        f"APT_PIN = re.compile({APT_PIN.pattern!r})\n"
+        f"INSTALLER = re.compile({INSTALLER.pattern!r})\n\n"
+    )
+    funcs = (valid_base, _logical_lines, _instructions, bases, _copy, _context_sources, context_errors,
+             _pinned_environment, _manifest_ok, _install_errors, _download_target, _run_errors, lint, lint_authored)
+    body = "\n\n".join(inspect.getsource(fn) for fn in funcs)
+    return header + body + "\n" + _LINT_SCRIPT_MAIN
+
+
 def _resolve_tag(cfg, ref):
     builder = cfg["taskimage"].get("builder")
     cmd = ["docker", "buildx", "imagetools", "inspect"]
@@ -488,6 +559,10 @@ def _resolve_tag(cfg, ref):
     return ref + "@" + digest
 
 
+class AuthoredBaseError(ValueError):
+    """Static FROM syntax or image contract mismatch."""
+
+
 def _pin_bases(cfg, item_dir, spec):
     env = item_dir / "task/environment"
     errors = context_errors(env)
@@ -501,11 +576,11 @@ def _pin_bases(cfg, item_dir, spec):
         if parts[0].upper() == "FROM":
             match = FROM_ARGS.fullmatch(parts[1]) if len(parts) == 2 else None
             if not match or not valid_base(match["ref"]):
-                raise ValueError(f"FROM needs a specific tag or digest: {line}")
+                raise AuthoredBaseError(f"FROM needs a specific tag or digest: {line}")
             stages.append((start, end, match))
     image = spec["image"]
     if not stages:
-        raise ValueError("missing FROM")
+        raise AuthoredBaseError("missing FROM")
     final = stages[-1][2]["ref"]
     pinned = image["base"]
     source = image.get("base_resolved_from")
@@ -514,7 +589,7 @@ def _pin_bases(cfg, item_dir, spec):
         # A prior attempt may have committed the spec immediately before its Dockerfile rename.
         resolved[source] = pinned
     if resolved.get(final, final) != pinned:
-        raise ValueError(f"spec.image.base must match the final FROM {final}")
+        raise AuthoredBaseError(f"spec.image.base must match the final FROM {final}")
     changed = False
     for start, end, match in reversed(stages):
         ref = match["ref"]
@@ -960,6 +1035,8 @@ def build(cfg, item_dir, *, state=None):
     except ImageUnavailable:
         raise
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+        if isinstance(e, AuthoredBaseError) and cfg["code"].get("dockerfile_lint_repair", False):
+            gate = "lint"
         gates[gate] = False
         details = str(e)[-3500:]
         if gate in ("offline_imports", "verifier_floor") and result.get("probe_log"):

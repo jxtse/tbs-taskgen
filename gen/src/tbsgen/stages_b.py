@@ -157,12 +157,19 @@ def s8(P, it):
     if not gate_log or not reason.startswith("gates:"):
         gate_log = read_json(it.p("S6_failure.json"))
     slim = json.dumps(_slim(gate_log), default=str)[:20000]
-    user = S8_REPAIR.format(gates=slim, depgraph=json.dumps(spec["depgraph"]), files=repair.files_for_repair(task, gate_log),
-                            metrics_api=METRICS_API)
+    files = repair.files_for_repair(task, gate_log)
+    graph = json.dumps(spec["depgraph"])
+    options = {}
+    if rounds and P.cfg["gen"].get("prompt_cache", False):
+        options["cached_prefix"] = f"{METRICS_API}\nDependency graph (fixed): {graph}\nCurrent files:\n{files}\n"
+        graph, files, api = "(shown above)", "(shown above)", ""
+    else:
+        api = METRICS_API
+    user = S8_REPAIR.format(gates=slim, depgraph=graph, files=files, metrics_api=api)
     if "assumptions_stated" in (gate_log or {}).get("blocking", []):
         user += quote_block(spec.get("generator_assumptions", []))
     r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
-                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"))
+                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"), **options)
     save_raw(it, "S8", r)
     patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     rv = repair.review(task, patch, spec["depgraph"])
@@ -409,7 +416,7 @@ def finish_job_stage(P, it, status, reason, **info):
             if call is not None:
                 agent["ledger_call"] = call
             agent.update(state="cancelled_unstarted", not_started=True, cost_usd=0.0, cost_kind="cancelled_unstarted")
-            write_json(path, agent)
+            write_json(path, agent, pool_index=it.pool_index)
     for job_stage_name, save in (("S9R", _save_review), ("S9", _save_run)):
         for rec in _job_runs(P.cfg, it, job_stage_name):
             if _unstarted(rec):
@@ -913,7 +920,7 @@ def pkg(P, it):
             for run in cohort:
                 run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
             if cohort:
-                write_json(it.p("calib", "runs.json"), runs)
+                write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
         it.state.pop("rescore_pending", None)
     it.state.pop("locked_tree_sha", None)
     it.state.pop("thresholds_locked", None)     # a review revision's lock ends with the new package
@@ -1036,7 +1043,7 @@ def _rescore_pending(P, it):
                 if run.get("outcome") not in ("pass", "fail", "infra"):
                     continue
                 run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
-            write_json(it.p("calib", "runs.json"), runs)
+            write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
         if not res["keep"]:
             _archive_calibration(it)
             it.state.pop("calib_label", None)
@@ -1069,19 +1076,37 @@ def _holds_slots(it) -> bool:
                 it.state.get("status") == "parked" and not _remote_parked(it))
 
 
-def _occupied_slots(P):
+def _occupied_slots(P, item_ids=None, active_items: set[str] | None = None):
     """Harbor jobs holding a calib.max_concurrent_jobs slot: records of the item's current stage (S9 -> calibration
     runs, S9R -> review runs; the stage's watcher is what settles them) without an outcome that are launched,
     reserved (about to launch / recovering), or whose job already exists."""
     out = []
     invalid = []
-    owners = [(it, job_stage(it)) for it in P.store.items(invalid=invalid)
-              if job_stage(it) in ("S9", "S9R") and _holds_slots(it)]
+    if item_ids is None:
+        from . import pools
+        item_ids = pools.active_item_ids(P)
+    if item_ids is not None:
+        owners = []
+        for iid in item_ids:
+            try:
+                it = P.store.item(iid)
+            except ValueError:
+                from .state import Item
+                invalid.append(Item(P.store.root, iid))
+                continue
+            st = job_stage(it)
+            if st in ("S9", "S9R") and _holds_slots(it):
+                owners.append((it, st))
+    else:
+        owners = [(it, job_stage(it)) for it in P.store.items(invalid=invalid)
+                  if job_stage(it) in ("S9", "S9R") and _holds_slots(it)]
     owners.extend((it, stage) for it in invalid for stage in ("S9", "S9R"))
     for it, st in owners:
         for r in _job_runs(P.cfg, it, st):
             if r.get("outcome") is None and (r.get("state") in ("launched", "reserved") or calib.job_started(r)
                                              or calib.remote_job(r, P.ledger)):
+                if active_items is not None:
+                    active_items.add(it.item_id)
                 out.append((r.get("job_name") or "?", "review" if st == "S9R" else r.get("who")))
     return out
 
@@ -1118,19 +1143,26 @@ def _slots_full(P, own: str | None = None, who: str | None = None) -> str | None
 
 
 @contextlib.contextmanager
-def slot_lock(P):
-    """Run-wide admission lock (flock on <run>/.calib-slots.lock), held only from the slot check through the
-    launch (never around preparation), so concurrent `run` / `calib watch` processes cannot both take the last
-    slot.  Taken inside an item lock; nothing takes an item lock while holding it.
+def slot_lock(P, who: str | None = None):
+    """Run-wide admission lock, held only from the slot check through the launch (never around preparation), so
+    concurrent `run` / `calib watch` processes cannot both take the last slot.  Taken inside an item lock; nothing
+    takes an item lock while holding it.
 
-    With [concurrency] the pool locks of the S9 / S9R routes are taken inside it (item lock -> calib slots lock
-    -> pool locks): the pool check and the runs.json write are then one critical section for every worker."""
+    With [concurrency] configured and a specific `who` ('glm', 'teacher', 'review'), only the pool lock for that
+    route is acquired, so launches on different pools (e.g. DeepSeek students vs Opus teachers/reviews) never block
+    each other.  Without `who` (or without [concurrency]), the legacy `.calib-slots.lock` and all calibration pool
+    locks are taken in lock order (item lock -> calib slots lock -> pool locks)."""
     import fcntl
     from . import pools
     pool_mode = pools.enabled(P.cfg)
     if not pool_mode and P.cfg["calib"].get("max_concurrent_jobs") is None \
             and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
         yield
+        return
+    if pool_mode and who and P.cfg["run"].get("split_locks", False):
+        route = "S9R" if who == "review" else f"S9:{who}"
+        with pools.hold(P, (route,)):
+            yield
         return
     p = Path(P.cfg["run"]["root"]) / ".calib-slots.lock"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1163,7 +1195,7 @@ def _save_run(it, rec):
             break
     else:
         runs.append(rec)
-    write_json(it.p("calib", "runs.json"), runs)
+    write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
 
 
 def _finish_unkept_label(P, it, label):
@@ -1202,6 +1234,7 @@ def _s9(P, it):
         # The package the runs must measure is decided before anything is launched: a leftover intent of another
         # policy / package would be launched on the old package first (money spent on the wrong task).
         return None
+    _cancel_surplus_teachers(P, it, runs)
     for rec in runs:                                         # reconcile interrupted submissions
         if rec.get("outcome") is None and calib.remote_job(rec, P.ledger):
             if _reconcile_remote(P, it, rec, _save_run) == "remote_unknown":
@@ -1210,7 +1243,10 @@ def _s9(P, it):
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
         if rec.get("outcome") is None and rec.get("state") in ("intent", "reserved"):
-            if not c.get("allow_submit") and not rec.get("launch_attempted"):
+            reconcile_teacher = (rec.get("who") == "teacher" and calib.policy(P.cfg) == "ds4" and
+                                 (not c.get("ds4_teacher_on_medium", True) or c.get("ds4_teacher_early_stop", False))
+                                 and calib.job_started(rec))
+            if not c.get("allow_submit") and not rec.get("launch_attempted") and not reconcile_teacher:
                 return it.finish("waiting", f"calib {rec['job_name']} in state {rec['state']}; submit disabled")
             started = calib.launch_evidence(c, rec)
             if started is None:
@@ -1234,7 +1270,7 @@ def _s9(P, it):
                     return it.finish("waiting", f"calib blocked: prepare_command failed "
                                                 f"({(prep.get('error') or '')[:120]}); fix and run "
                                                 "`tbsgen calib prepare --item ID`")
-            with slot_lock(P):
+            with slot_lock(P, rec.get("who")):
                 full = _slots_full(P, rec["job_name"], rec["who"]) if rec["state"] == "intent" and needs_launch else None
                 if not full:
                     rec = calib.launch(P.cfg, rec, P.ledger, lambda r: _save_run(it, r), started=started)
@@ -1286,6 +1322,40 @@ def _identity_runs(runs, sha, epoch):
         return []
     return [r for r in runs if (r.get("pkg_sha"), r.get("epoch")) == (sha, epoch)
             or (r.get("rescored_pkg_sha"), r.get("rescored_epoch")) == (sha, epoch)]
+
+
+def _cancel_surplus_teachers(P, it, runs):
+    for rec in _surplus_teachers(P, it, runs):
+        calib.bind_reservation(rec, P.ledger)
+        _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+
+
+def _teacher_policy_changed(cfg):
+    c = cfg["calib"]
+    return calib.policy(cfg) == "ds4" and (not c.get("ds4_teacher_on_medium", True)
+                                            or c.get("ds4_teacher_early_stop", False))
+
+
+def _surplus_teachers(P, it, runs):
+    if not _teacher_policy_changed(P.cfg):
+        return []
+    candidates = [r for r in runs if r.get("who") == "teacher" and _unstarted(r)
+              and not calib.remote_job(r, P.ledger) and not
+              (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
+    if not candidates:
+        return []
+    current = calib.current_runs(_package_runs(it, runs), P.cfg)
+    unsent = [r for r in current if r in candidates]
+    if unsent:
+        action, who, count = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
+        needed = count if (action, who) == ("run", "teacher") else 0
+        return unsent[needed:]
+    return []
+
+
+def _started_teacher_intents(runs):
+    return [r for r in runs if r.get("who") == "teacher" and r.get("outcome") is None
+            and r.get("state") in ("intent", "reserved") and calib.job_started(r)]
 
 
 def _ds4_repackage(P, it, runs) -> bool:
@@ -1485,7 +1555,7 @@ def _launch_calib_run(P, it, what, *, wave=None):
         # actual spend reaches the cap no further run is started (review #6)
         return "stop", it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})")
     it.state.pop("infra_backoff_until", None)     # a new scheduled run ends the no-model backoff
-    with slot_lock(P):
+    with slot_lock(P, what):
         full = _slots_full(P, rec["job_name"], rec["who"])
         if not full:
             _save_run(it, rec)                               # intent persisted before reserve/launch (review #3)
@@ -1560,6 +1630,8 @@ def manual_launch(P, it, job, attempt):
         review_job = stage == "S9R"
         directory = "review" if review_job else "calib"
         runs = _job_runs(P.cfg, it, stage) or []
+        if not review_job:
+            _cancel_surplus_teachers(P, it, runs)
         rec = next((r for r in runs if r.get("job_name") == job), runs[-1] if runs else {})
         if (rec.get("job_name") != job or rec.get("attempt", rec.get("n")) != attempt
                 or rec.get("outcome") is not None or rec.get("state") not in ("intent", "reserved")
@@ -1583,6 +1655,14 @@ def manual_launch(P, it, job, attempt):
         if not isinstance(conf, dict):
             raise ValueError("prepared job config is missing or unreadable")
         if review_job:
+            from .models import ModelError
+            try:
+                calib.check_review_agent(cfg, rec, conf)
+            except ModelError as e:
+                # same outcome as the automatic path (pipeline: model:config pause), persisted under the item lock
+                it.finish("paused", f"model:{e.cls}", paused_stage=stage)
+                P.store.event("stage_error", item=it.item_id, stage=stage, cls=e.cls, err=str(e)[:300])
+                raise ValueError(str(e)) from e
             stale = review.bind_launch_snapshot(it.dir, rec, conf)
         else:
             stale = calib.bind_launch_task(cfg, it.dir, rec, conf)
@@ -1615,6 +1695,7 @@ def manual_launch(P, it, job, attempt):
                 rec["state"] = "intent"
                 save(it, rec)
             raise
+        calib.apply_review_budget(cfg, rec, P.ledger, rec["ledger_call"], conf)
         try:
             Path(permit).rename(permit + ".claimed")
         except FileNotFoundError:
@@ -1624,6 +1705,7 @@ def manual_launch(P, it, job, attempt):
         # The wrapper records the exit even if the operator's CLI is interrupted.
         try:
             wrapper = ["sh", "-c", '"$@"; rc=$?; echo "$rc" > "$0"; exit "$rc"', str(log) + ".exit"]
+            argv = calib.review_launcher_argv(cfg, rec, P.ledger, argv)
             with log.open("w") as output:
                 process = subprocess.Popen(wrapper + argv, cwd=root if root and launcher else None,
                                            stdout=output, stderr=subprocess.STDOUT)
@@ -1739,7 +1821,7 @@ def _resolve_remote_agent(P, it, stage, job, synced, ended_without_result, remot
                            failure_class=verdict.kind, error_signature=verdict.signature,
                            error_signature_short=verdict.short)
                 calib.archive_run_marker(rec)
-                write_json(path, rec)
+                write_json(path, rec, pool_index=it.pool_index)
             else:
                 _check_remote_not_started(P, jd, rec, force_local_gone)
                 rec["ledger_call"] = P.ledger.cancel_unstarted_job(
@@ -1747,7 +1829,7 @@ def _resolve_remote_agent(P, it, stage, job, synced, ended_without_result, remot
                     rec.get("ledger_call"), "not_launched")
                 calib.archive_run_marker(rec)
                 rec.update(state="launch_failed", not_started=True, cost_kind="not_launched", cost_usd=0.0)
-                write_json(path, rec)
+                write_json(path, rec, pool_index=it.pool_index)
         elif rec.get("state") not in ("launch_failed", "finished"):
             raise ValueError(f"no remote_unknown run named {job} for this item")
         if rec.get("not_started"):
@@ -2137,6 +2219,9 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
         return False  # the watcher completes the saved terminal transition after settlement
     disabled = stage == "S9R" and not cfg["review"]["enabled"]
     runs = _job_runs(cfg, it, stage) or []
+    if (P is not None and stage == "S9" and not cfg["calib"].get("allow_submit")
+            and _teacher_policy_changed(cfg) and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs))):
+        return True
     if not disabled and not cfg["calib"].get("allow_submit") and not any(
             r.get("launch_attempted") and r.get("state") in ("intent", "reserved") for r in runs):
         return False
@@ -2169,114 +2254,153 @@ def poll_calibration(P, it):
         if stage not in ("S9", "S9R") or not (it.state["status"] in ("waiting", "paused") or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
-        live = [r for r in runs if calib.pending_launcher(
-            r, P.ledger, include_attempted=it.state["status"] == "paused" or r.get("abandon_pending"))]
-        # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
-        # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
-        # only after every finished sibling has been collected
-        paused = it.state.get("status") == "paused"
-        done = [r for r in live if r.get("state") != "remote_unknown"
-                and not (paused and calib.remote_job(r, P.ledger))
-                and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
-        cur = (done[0] if done else None) or next(
-            (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
-        if (_remote_parked(it) or paused) and not done:
-            remote_runs = ([r for r in live if calib.remote_job(r, P.ledger)] if paused else
-                           [r for r in live if r.get("state") == "remote_unknown"])
-            for cur in remote_runs:
-                save = _save_run if stage == "S9" else _save_review
-                cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
-                action = calib.reconcile_remote(cfg, cur, P.ledger, lambda r: save(it, r))
-                if action not in ("not_started", "awaiting_ingest"):
-                    if calib.remember_remote_marker(cur):
-                        save(it, cur)
-                    continue
-                # the launcher's end is proven: unpark and let this tick attach / reschedule through the normal path
-                if action == "not_started":
-                    it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
-                if not paused and not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
-                    it.state["status"] = "active"
-                    it.state.pop("reason", None)
-                it.save()
-                P.store.event("remote_unknown_reconciled", item=it.item_id, stage=stage, job=cur["job_name"],
-                              action=action)
-                if action == "awaiting_ingest":
-                    try:
-                        t = _ingest_run(P, it, cur, stage, Path(cur["job_dir"]))
-                        return dict(item=it.item_id, action="reconciled_ingest", job=cur["job_name"],
-                                    outcome=t.get("outcome"), result_type=t.get("result_type"))
-                    except ValueError as e:
-                        return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
-                if it.state.get("probe_migration_job_stage") == stage:
-                    _after_ingest(P, it, cur, stage)
-                return dict(item=it.item_id, action="reconciled", job=cur["job_name"], result=action)
-            cur = next((r for r in live if not calib.remote_job(r, P.ledger)), None)
-            if not paused or cur is None:
-                return None
-        if cur is None:
-            if runs and runs[-1].get("outcome") is not None and (
-                    it.state.get("pending_job_finish") or it.state.get("probe_migration_job_stage")):
-                _after_ingest(P, it, runs[-1], stage)
-                return dict(item=it.item_id, action="recovered", job=runs[-1]["job_name"])
-            return None
-        remote = calib.remote_job(cur, P.ledger)
-        if remote:
+        if (stage == "S9" and it.state["status"] in ("waiting", "paused") and not P.cfg["calib"].get("allow_submit")
+                and _teacher_policy_changed(P.cfg)):
+            return _poll_frozen_teachers(P, it, runs)
+        return _poll_job_runs(P, it, stage, runs)
+
+
+def _poll_frozen_teachers(P, it, runs):
+    surplus = _surplus_teachers(P, it, runs)
+    result = None
+    error = None
+    for rec in runs:
+        if rec.get("who") != "teacher" or rec.get("outcome") is not None:
+            continue
+        try:
+            if rec in surplus:
+                calib.bind_reservation(rec, P.ledger)
+                _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            elif rec.get("state") in ("intent", "reserved") and calib.job_started(rec):
+                calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+            else:
+                action = _poll_job_runs(P, it, "S9", [rec])
+                if action and action["action"] == "ingest_error":
+                    raise ValueError(action["error"])
+                result = action or result
+                continue
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    students = [r for r in runs if r.get("who") != "teacher"]
+    if students or not (result or error):
+        # Preserve pending terminal transitions when every teacher is finished.
+        pending = students if any(r.get("outcome") is None for r in runs) else runs
+        result = _poll_job_runs(P, it, "S9", pending) or result
+    return error or result
+
+
+def _poll_job_runs(P, it, stage, runs):
+    live = [r for r in runs if calib.pending_launcher(
+        r, P.ledger, include_attempted=it.state["status"] == "paused" or r.get("abandon_pending"))]
+    # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
+    # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
+    # only after every finished sibling has been collected
+    paused = it.state.get("status") == "paused"
+    done = [r for r in live if r.get("state") != "remote_unknown"
+            and not (paused and calib.remote_job(r, P.ledger))
+            and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
+    cur = (done[0] if done else None) or next(
+        (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
+    if (_remote_parked(it) or paused) and not done:
+        remote_runs = ([r for r in live if calib.remote_job(r, P.ledger)] if paused else
+                       [r for r in live if r.get("state") == "remote_unknown"])
+        for cur in remote_runs:
             save = _save_run if stage == "S9" else _save_review
-            action = _reconcile_remote(P, it, cur, save)
-            if action == "remote_unknown":
-                return dict(item=it.item_id, action=action, job=cur["job_name"])
-            if action != "awaiting_ingest":
-                return None
+            cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
+            action = calib.reconcile_remote(cfg, cur, P.ledger, lambda r: save(it, r))
+            if action not in ("not_started", "awaiting_ingest"):
+                if calib.remember_remote_marker(cur):
+                    save(it, cur)
+                continue
+            # the launcher's end is proven: unpark and let this tick attach / reschedule through the normal path
+            if action == "not_started":
+                it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
+            if not paused and not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
+                it.state["status"] = "active"
+                it.state.pop("reason", None)
+            it.save()
+            P.store.event("remote_unknown_reconciled", item=it.item_id, stage=stage, job=cur["job_name"],
+                          action=action)
+            if action == "awaiting_ingest":
+                try:
+                    t = _ingest_run(P, it, cur, stage, Path(cur["job_dir"]))
+                    return dict(item=it.item_id, action="reconciled_ingest", job=cur["job_name"],
+                                outcome=t.get("outcome"), result_type=t.get("result_type"))
+                except ValueError as e:
+                    return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
+            if it.state.get("probe_migration_job_stage") == stage:
+                _after_ingest(P, it, cur, stage)
+            return dict(item=it.item_id, action="reconciled", job=cur["job_name"], result=action)
+        cur = next((r for r in live if not calib.remote_job(r, P.ledger)), None)
+        if not paused or cur is None:
+            return None
+    if cur is None:
+        if runs and runs[-1].get("outcome") is not None and (
+                it.state.get("pending_job_finish") or it.state.get("probe_migration_job_stage")):
+            _after_ingest(P, it, runs[-1], stage)
+            return dict(item=it.item_id, action="recovered", job=runs[-1]["job_name"])
+        return None
+    remote = calib.remote_job(cur, P.ledger)
+    if remote:
+        save = _save_run if stage == "S9" else _save_review
+        action = _reconcile_remote(P, it, cur, save)
+        if action == "remote_unknown":
+            return dict(item=it.item_id, action=action, job=cur["job_name"])
+        if action != "awaiting_ingest":
+            return None
+    jd = Path(cur["job_dir"])
+    if remote or (read_json(jd / "result.json", {}) or {}).get("finished_at"):
+        try:
+            t = _ingest_run(P, it, cur, stage, jd)
+            return dict(item=it.item_id, action="ingest", job=cur["job_name"], outcome=t.get("outcome"),
+                        result_type=t.get("result_type"))
+        except ValueError as e:
+            return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
+    c = P.cfg["calib"]
+    kind = "launcher_failed" if calib.launcher_failed(cur, c) else \
+        "job_died" if calib.launcher_died(cur, c) else None
+    if kind is None and it.state.get("status") == "paused":
+        for sibling in live:
+            if sibling is cur:
+                continue
+            if calib.launcher_failed(sibling, c):
+                cur, kind = sibling, "launcher_failed"
+                break
+            if calib.launcher_died(sibling, c):
+                cur, kind = sibling, "job_died"
+                break
+    if kind is None:
+        return None
+    if cur.get("abandon_pending"):
+        save = _save_run if stage == "S9" else _save_review
+        _abandon_run(P, it, cur, save, stage, "abandoned")
+        if cur.get("outcome") is not None:
+            _after_ingest(P, it, cur, stage)
+    elif it.state.get("status") == "paused":
+        save = _save_run if stage == "S9" else _save_review
         jd = Path(cur["job_dir"])
-        if remote or (read_json(jd / "result.json", {}) or {}).get("finished_at"):
-            try:
-                t = _ingest_run(P, it, cur, stage, jd)
-                return dict(item=it.item_id, action="ingest", job=cur["job_name"], outcome=t.get("outcome"),
-                            result_type=t.get("result_type"))
-            except ValueError as e:
-                return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
-        c = P.cfg["calib"]
-        kind = "launcher_failed" if calib.launcher_failed(cur, c) else \
-            "job_died" if calib.launcher_died(cur, c) else None
-        if kind is None and it.state.get("status") == "paused":
-            for sibling in live:
-                if sibling is cur:
-                    continue
-                if calib.launcher_failed(sibling, c):
-                    cur, kind = sibling, "launcher_failed"
-                    break
-                if calib.launcher_died(sibling, c):
-                    cur, kind = sibling, "job_died"
-                    break
-        if kind is None:
-            return None
-        if cur.get("abandon_pending"):
-            save = _save_run if stage == "S9" else _save_review
-            _abandon_run(P, it, cur, save, stage, "abandoned")
-            if cur.get("outcome") is not None:
-                _after_ingest(P, it, cur, stage)
-        elif it.state.get("status") == "paused":
-            save = _save_run if stage == "S9" else _save_review
-            jd = Path(cur["job_dir"])
-            if kind == "launcher_failed" and not (jd / "config.json").exists() and not any(jd.glob("*/result.json")):
-                _settle_not_launched(P, it, cur, save, "launcher ended without a job")
-            else:
-                _settle_dead_job(P, it, cur, save=save)
-            it.save()
-        elif it.state.get("probe_migration_job_stage"):
-            save = _save_run if stage == "S9" else _save_review
-            job_dir = Path(cur["job_dir"])
-            if ((job_dir / "config.json").exists() or (job_dir / "result.json").exists()
-                    or any(job_dir.glob("*/result.json"))):
-                _settle_dead_job(P, it, cur, save=save)
-            else:
-                _cancel_probe_job(P, it, cur, save)
-            if cur.get("outcome") is not None:
-                _after_ingest(P, it, cur, stage)
+        if kind == "launcher_failed" and not (jd / "config.json").exists() and not any(jd.glob("*/result.json")):
+            _settle_not_launched(P, it, cur, save, "launcher ended without a job")
         else:
-            it.state["status"] = "active"       # s9() / s9r() reconcile the dead launch
-            it.save()
-        return dict(item=it.item_id, action=kind, job=cur["job_name"])
+            _settle_dead_job(P, it, cur, save=save)
+        it.save()
+    elif it.state.get("probe_migration_job_stage"):
+        save = _save_run if stage == "S9" else _save_review
+        job_dir = Path(cur["job_dir"])
+        if ((job_dir / "config.json").exists() or (job_dir / "result.json").exists()
+                or any(job_dir.glob("*/result.json"))):
+            _settle_dead_job(P, it, cur, save=save)
+        else:
+            _cancel_probe_job(P, it, cur, save)
+        if cur.get("outcome") is not None:
+            _after_ingest(P, it, cur, stage)
+    else:
+        it.state["status"] = "active"       # s9() / s9r() reconcile the dead launch
+        it.save()
+    return dict(item=it.item_id, action=kind, job=cur["job_name"])
 
 
 def watch_tick(P, only: list[str] | None = None, max_steps: int = 50) -> dict:
@@ -2343,7 +2467,7 @@ def _save_review(it, rec):
             break
     else:
         runs.append(rec)
-    write_json(it.p("review", "runs.json"), runs)
+    write_json(it.p("review", "runs.json"), runs, pool_index=it.pool_index)
 
 
 def s9r(P, it):
@@ -2410,7 +2534,7 @@ def _s9r(P, it):
                 save(rec)
                 return it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})",
                                  paused_stage="S9R")
-            with slot_lock(P):
+            with slot_lock(P, "review"):
                 full = _slots_full(P, rec["job_name"], "review") if rec["state"] == "intent" and needs_launch else None
                 if not full:
                     rec = calib.launch(rcfg, rec, P.ledger, save, started=started)
@@ -2497,7 +2621,7 @@ def _s9r(P, it):
     if cap is not None:
         return it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})",
                          paused_stage="S9R")
-    with slot_lock(P):
+    with slot_lock(P, "review"):
         full = _slots_full(P, rec["job_name"], "review")
         if not full:
             save(rec)
@@ -2804,8 +2928,10 @@ def _s8_review(P, it):
         return _s8_review_locked_(P, it)
 
 
-def _request_revision_patch(P, it, user, *, record_cost=None, on_reserved=None):
+def _request_revision_patch(P, it, user, *, record_cost=None, on_reserved=None, cached_prefix=None):
     options = dict(retry_thinking=False, require_price=True, on_reserved=on_reserved) if record_cost else {}
+    if cached_prefix:
+        options["cached_prefix"] = cached_prefix
     r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
                                 max_tokens=P.cfg["gen"].get("s6a_max_tokens"), **options)
     if record_cost:
@@ -2841,15 +2967,19 @@ def _s8_review_locked_(P, it):
     spec = read_json(it.p("_spec", "spec.json"))
     task = it.p("task")
     th = read_json(it.p("thresholds.json"))["thresholds"]
+    thresholds = json.dumps({k: {"direction": v["direction"], "threshold": v["threshold"]} for k, v in th.items()})
+    files = review.files_for_revision(it.dir)
+    options = {}
+    if n and P.cfg["gen"].get("prompt_cache", False):
+        options["cached_prefix"] = f"Fixed thresholds: {thresholds}\nCurrent files:\n{files}\n"
+        thresholds = files = "(shown above)"
     user = S8_REVIEW.format(issues=json.dumps(issues, indent=1, ensure_ascii=False)[:30000],
-                            thresholds=json.dumps({k: {"direction": v["direction"], "threshold": v["threshold"]}
-                                                   for k, v in th.items()}),
-                            files=review.files_for_revision(it.dir), allowed=", ".join(review.REVISION_PATHS)
+                            thresholds=thresholds, files=files, allowed=", ".join(review.REVISION_PATHS)
                                                                      + ", baselines/exploit_*.py, "
                                                                      + review.GATING_PATH,
                             gating=json.dumps(bool(spec.get("resource_metric_gating"))))
     user += quote_block(spec.get("generator_assumptions", []))     # a revision may rewrite instruction.md too
-    patch = _request_revision_patch(P, it, user)
+    patch = _request_revision_patch(P, it, user, **options)
     chk = review.revision_review(task, patch, spec["depgraph"], th)
     d = it.p("repair", f"review-{n + 1}")
     d.mkdir(parents=True, exist_ok=True)

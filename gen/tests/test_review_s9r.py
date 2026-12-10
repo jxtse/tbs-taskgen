@@ -2989,6 +2989,21 @@ def test_synced_remote_task_recovers_waiting_identity(tmp_path, stage):
 
 
 @pytest.mark.parametrize("stage", ["S9", "S9R"])
+def test_ended_without_result_accepts_null_agents(tmp_path, stage):
+    from tbsgen.cli import main
+
+    pipeline, item, directory, rec, jd, cmd = _remote_launch(tmp_path, stage)
+    Path(rec["log"] + ".exit").write_text("143")
+    watch_tick(pipeline, max_steps=0)
+    write_json(jd / "config.json", {"job_name": rec["job_name"], "agents": None})
+    assert main(cmd + ["--ended-without-result"]) == 0
+    dead, = _runs(pipeline, item.item_id, directory)
+    assert (dead["state"], dead["outcome"]) == ("died", "infra")
+    with pipeline.ledger._db() as db:
+        assert db.execute("SELECT status FROM calls WHERE id=?", (rec["ledger_call"],)).fetchone() == ("error",)
+
+
+@pytest.mark.parametrize("stage", ["S9", "S9R"])
 @pytest.mark.parametrize("cost", [None, 7])
 @pytest.mark.parametrize("finished", [False, True])
 def test_ended_without_result_charges_and_retries(tmp_path, stage, cost, finished):
@@ -3153,3 +3168,166 @@ def test_crash_parking_releases_only_unstarted_jobs(tmp_path, monkeypatch, stage
         assert starting["outcome"] == "infra" and starting["abandoned"] is True
         assert starting["state"] == "reserved" and starting["job_name"] == "starting"
     assert P.item_cost(iid)["calls"] == 1
+
+
+@pytest.mark.parametrize("spent,estimate", [(7, 3), (0, 20), (0, 3)])
+def test_review_remaining_allowance(tmp_path, spent, estimate):
+    from tbsgen import stages_b
+    route = "s9t_agent:ClaudeCodeS9Teacher" if estimate == 3 else None
+    P, iid, _ = _env(tmp_path, est_usd_per_run=estimate, teacher_agent=route)
+    P.cfg["budget"]["item_review_usd_cap"] = 10
+    if spent:
+        P.ledger.settle(P.ledger.reserve("opus", "S9R", iid, True, est_usd=spent), spent)
+    it = P.store.item(iid)
+    it.state.update(review_round=1, calib_label="hard")
+    it.goto("S9R", "calibrated")
+    stages_b.s9r(P, it)
+    [rec] = _runs(P, iid, "review")
+    assert rec["submitted"]
+    with P.ledger._db() as db:
+        held, = db.execute("SELECT est_usd FROM calls WHERE id=?", (rec["ledger_call"],)).fetchone()
+    assert held == min(estimate, 10 - spent)
+    agent, = read_json(Path(rec["config"]))["agents"]
+    assert float(agent["kwargs"]["max_budget_usd"]) == pytest.approx(held - 0.01)
+    assert read_json(Path(rec["config"]))["retry"]["max_retries"] == 0
+    P.ledger.settle(rec["ledger_call"], None)
+    assert P.ledger.settled_usd(rec["ledger_call"], iid, "S9R") == held
+
+
+@pytest.mark.parametrize("spent", [7, 10])
+def test_unsent_review_cap_rollout(tmp_path, spent):
+    from tbsgen.budget import BudgetStop
+    P, iid, _ = _env(tmp_path)
+    hold = P.ledger.reserve("opus", "S9R", iid, True, est_usd=8, reservation_key="pending")
+    P.ledger.settle(P.ledger.reserve("opus", "S9R", iid, True, est_usd=spent), spent)
+    P.cfg["budget"]["item_review_usd_cap"] = 10
+    def send():
+        return P.ledger.reserve("opus", "S9R", iid, True, est_usd=8, reservation_key="pending", send=True)
+    if spent == 10:
+        with pytest.raises(BudgetStop) as exc:
+            send()
+        assert exc.value.cancelled_unstarted
+    else:
+        assert send() == hold
+    with P.ledger._db() as db:
+        assert db.execute("SELECT status, COALESCE(usd,est_usd) FROM calls WHERE id=?", (hold,)).fetchone() == (
+            ("cancelled", 0) if spent == 10 else ("sent", 3))
+
+
+def test_unverified_review_agent_fails_closed():
+    with pytest.raises(ValueError, match="max-budget-usd"):
+        load_config(overrides={"budget": {"item_review_usd_cap": 30}, "calib": {"teacher_agent": "other:Agent"}})
+
+
+
+@pytest.mark.parametrize("budget", [{"item_review_usd_cap": float("nan")},
+                                    {"item_review_usd_cap": 30, "item_review_usd_cap_stages": ["S8"]}])
+def test_review_cap_cannot_bypass_its_stage(budget):
+    with pytest.raises(ValueError, match="item_review_usd_cap"):
+        load_config(overrides={"budget": budget})
+
+
+@pytest.mark.parametrize("outcome,agent,expected", [
+    ("cancelled_unstarted", 0, 0), ("probe_migration_cancelled", 0, 0),
+    ("not_started", 0, 0.01), ("reported", 0.55, 0.56)])
+def test_review_books_only_invoked_launcher(tmp_path, outcome, agent, expected):
+    from tbsgen import calib, stages_b
+    P, iid, jobs = _env(tmp_path, stale_remote_grace_s=0)
+    P.cfg["budget"]["item_review_usd_cap"] = 1
+    if outcome in ("cancelled_unstarted", "probe_migration_cancelled"):
+        call = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="intent")
+        P.ledger.cancel_unstarted_job(iid, "S9R", "intent", call, outcome)
+    else:
+        if outcome == "not_started":
+            P.cfg["calib"]["remote_launchers"] = ["teach.sh"]
+            (tmp_path / "harbor/teach.sh").write_text(
+                "#!/bin/bash\necho 'relay preflight http=200'\necho 'image build failed'\nexit 1\n")
+        it = P.store.item(iid)
+        it.state.update(review_round=1, calib_label="hard")
+        it.goto("S9R", "calibrated")
+        stages_b.s9r(P, it)
+        [rec] = _runs(P, iid, "review")
+        call = rec["ledger_call"]
+        if outcome == "not_started":
+            assert calib.reconcile_remote(P.cfg, rec, P.ledger, lambda r: stages_b._save_review(it, r)) == "not_started"
+        else:
+            _finish(jobs, rec["job_name"], cost=agent, verdict=V("pass"))
+            ingest(P, it)
+        assert P.ledger.settled_usd(call, iid, "S9R") == pytest.approx(expected)
+        P.ledger.settle(call, agent, kind=outcome)
+    assert P.ledger.settled_usd(call, iid, "S9R") == pytest.approx(expected)
+    retry = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="retry")
+    assert P.ledger.review_job_allowance(iid, "S9R", retry) == pytest.approx(1 - expected)
+
+
+def test_uncapped_review_ignores_preflight():
+    from tbsgen import calib
+    cfg = {"budget": {}, "review": {"preflight_usd": 99}}
+    conf = {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}}
+    calib.apply_review_budget(cfg, {"who": "review"}, None, None, conf)
+    assert conf == {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}}
+
+
+
+def test_missing_review_executable_releases_preflight(tmp_path):
+    from tbsgen import review_preflight
+    P, iid, _ = _env(tmp_path)
+    P.cfg["budget"]["item_review_usd_cap"] = 1
+    call = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="missing", send=True)
+    with pytest.raises(FileNotFoundError):
+        review_preflight.main(P.ledger.path, call, 0.01, str(tmp_path / "missing-launcher"))
+    P.ledger.cancel_unstarted_job(iid, "S9R", "missing", call, "cancelled_unstarted")
+    assert P.ledger.settled_usd(call, iid, "S9R") == 0
+
+
+def test_capped_review_runs_one_attempt():
+    """The agent budget is per Harbor trial: a capped prepared review must run exactly one attempt."""
+    from tbsgen import calib
+    class L:
+        def review_job_allowance(self, *a):
+            return 5.0
+    cfg = {"budget": {"item_review_usd_cap": 30}, "review": {"preflight_usd": 0.01}}
+    conf = {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}, "n_attempts": 2, "n_concurrent_trials": 2}
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        rec = {"who": "review", "item": "x", "ledger_stage": "S9R", "config": os.path.join(d, "job.json")}
+        calib.apply_review_budget(cfg, rec, L(), 1, conf)
+    assert conf["n_attempts"] == 1 and conf["n_concurrent_trials"] == 1
+    assert conf["retry"]["max_retries"] == 0
+    assert float(conf["agents"][0]["kwargs"]["max_budget_usd"]) == pytest.approx(4.99)
+
+
+@pytest.mark.parametrize("extra", [{"datasets": [{"path": "/tmp/ds"}]}, {"tasks": [{"path": "a"}, {"path": "b"}]}])
+def test_capped_review_rejects_multi_task_configs(extra):
+    """A capped review must resolve to one Harbor trial: datasets or several tasks would multiply the agent budget."""
+    from tbsgen import calib
+    from tbsgen.models import ModelError
+    cfg = {"budget": {"item_review_usd_cap": 30}}
+    conf = {"agents": [{"name": "claude-code", "kwargs": {}}], "tasks": [{"path": "a"}], **extra}
+    with pytest.raises(ModelError, match="exactly one task"):
+        calib.check_review_agent(cfg, {"who": "review"}, conf)
+    single = {"agents": [{"name": "claude-code", "kwargs": {}}], "tasks": [{"path": "a"}]}
+    calib.check_review_agent(cfg, {"who": "review"}, single)                 # one explicit task is accepted
+    calib.check_review_agent({"budget": {}}, {"who": "review"}, dict(single, **extra))   # uncapped: unchanged
+
+
+def test_manual_capped_review_with_dataset_pauses_item(tmp_path):
+    """Manual launch of a capped review whose config resolves to several trials pauses the item (model:config),
+    like the automatic path, and sends nothing."""
+    from tbsgen import stages_b
+    P, iid, jobs = _env(tmp_path, allow_submit=False, remote_launchers=None)
+    it = P.store.item(iid)
+    it.state.update(review_round=1, calib_label="hard")
+    it.goto("S9R", "calibrated")
+    stages_b.s9r(P, it)
+    [rec] = _runs(P, iid, "review")
+    P.cfg["budget"]["item_review_usd_cap"] = 30
+    config = Path(rec["config"])
+    conf = read_json(config)
+    conf["datasets"] = [{"path": str(tmp_path / "ds")}]
+    write_json(config, conf)
+    with pytest.raises(ValueError, match="exactly one task"):
+        stages_b.manual_launch(P, it, rec["job_name"], rec["attempt"])
+    st = it.load().state
+    assert st["status"] == "paused" and st["reason"] == "model:config"
+    assert not (jobs / rec["job_name"] / "config.json").exists()

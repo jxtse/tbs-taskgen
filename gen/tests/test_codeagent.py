@@ -335,11 +335,12 @@ def test_s4c_unbacked_runnable_verdict_after_agent_error_retries(tmp_path, monke
 
 def test_s4c_complete_negative_verdict_after_agent_error_is_kept(tmp_path, monkeypatch):
     P, it, _ = _agent_item(tmp_path, monkeypatch, {
-        "runnability.json": json.dumps({"runnable": False, "reason": "needs_gpu"}), "HOWTO.md": "x"}, stage="S4c")
+        "runnability.json": json.dumps({"runnable": False, "reason": "needs_gpu"}), "HOWTO.md": "x", "setup.sh": "diagnostic"}, stage="S4c")
     P.step(it.load())
     _agent_failure(it, "S4c", "AgentTimeoutError")
     P.step(it.load())
     st = it.load().state
+    assert it.p("S4c/setup.sh").read_text() == "diagnostic"
     assert st["status"] == "dropped" and st["reason"] == "code_needs_gpu"
 
 
@@ -355,9 +356,11 @@ def test_s4c_runnable_then_s5g(tmp_path, monkeypatch):
     assert read_json(task / "environment" / "work" / ".tbsgen-remote-repo") == {"repo_dir": "/r/x/repo", "pin": "abc"}
     assert "/work/repo.PIN" in (task / "environment" / "Dockerfile").read_text()
     assert not (task / "environment" / "work" / "repo").exists()      # never copied off the build host
+    it.p("S4c", "setup.sh").write_text("old install")
     P.run(max_steps=2, until="S4c")
     st = P.store.item(it.item_id).state
     assert st["stage"] == "S5G", st
+    assert it.p("S4c", "setup.sh").read_text() == "old install"
     assert read_json(it.p("S4c_runnability.json"))["cost_usd"] == 3.5
     with P.ledger._db() as db:
         rows = db.execute("SELECT stage, usd, status FROM calls WHERE item=?", (it.item_id,)).fetchall()
@@ -749,3 +752,29 @@ def test_zenodo_pick_follows_a_superseded_record(monkeypatch):
         200, {"id": 10615686, "files": [{"key": "scCASE_zenodo.zip", "size": 1_000_000}]}))
     spec = codeagent._zenodo_pick(dict(kind="archive", url="first", zenodo="8382876"), 500, {})
     assert spec["url"] == "https://zenodo.org/records/10615686/files/scCASE_zenodo.zip?download=1"
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_staging_admission_interleaving(tmp_path, monkeypatch, split):
+    import fcntl
+    from tbsgen import stages_a
+    P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G", max_concurrent_agent_jobs=1)
+    P.cfg["run"]["split_locks"] = split
+    original = codeagent.stage_inputs
+    checked = []
+    def stage(*args):
+        with (P.store.root / ".agent-slots.lock").open("a") as contender:
+            if split:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                competing = P.store.item("competitor")
+                assert "slots full" in stages_a._agent_admission(P, competing, "S5G")
+                assert read_json(it.p("S5G/run.json"))["ledger_call"]
+            else:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checked.append(True)
+        return original(*args)
+    monkeypatch.setattr(codeagent, "stage_inputs", stage)
+    P.step(it)
+    assert checked == [True]
+    assert read_json(it.p("S5G/run.json"))["state"] == "launched"

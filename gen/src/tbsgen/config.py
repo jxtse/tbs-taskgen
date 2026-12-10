@@ -22,6 +22,10 @@ HARBOR_ROOT = os.environ.get("TBS_HARBOR_ROOT") or None     # directory holding 
 
 DEFAULTS: dict[str, Any] = {
     "run": {
+        "split_locks": False,  # reserve before staging and lock only the selected calibration pool
+        "pool_index": False,  # enable only after every writer supports index publication
+        "prioritize_live_polls": False,
+        "throttle_idle_status": False,
         "root": None,                       # run directory; required
         "tasks_per_paper": 1,               # MVP: 1 task per paper (variants = S9b, calib.variant_depth)
     },
@@ -47,6 +51,10 @@ DEFAULTS: dict[str, Any] = {
         # authored harder; those stages + S7, reservations tagged calls.variant).  Independent of the hardening
         # rounds' cap, so an item whose item_harden_usd_cap is spent still gets its variant rounds
         "item_variant_usd_cap": 15.0,
+        # Per-paper review admission allowance (None = unlimited). Clamp each reservation to remaining USD.
+        # The CLI receives the hold less review.preflight_usd for the launcher.
+        "item_review_usd_cap": None,
+        "item_review_usd_cap_stages": ["S9R"],
         "run_calls_per_model": {},
         "max_calls_per_item": 24,           # all stages, all attempts, one item
         "breaker_consecutive_errors": 4,    # N consecutive failed calls -> breaker opens for that model
@@ -403,6 +411,17 @@ DEFAULTS: dict[str, Any] = {
         "no_model_retry_limit": 6,
         "infra_repeat_park": 2,
         "infra_repeat_park_transient": 3,
+        # S5G image-author Stop hook (check_spec/deliverables/self_check before the agent exits; max 2 blocks)
+        "stop_hook": False,
+        # append the context/token hygiene section to the image-author prompt (version cg-v10.1-lessons-context)
+        "context_hygiene": False,
+        # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
+        # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
+        "spec_repair": False,
+        # Stage verified setup and Dockerfile lint for S5G image authors.
+        "image_lint_contract": False,
+        # Try one Dockerfile lint repair to rescue an S6I item after its S5G re-authoring jobs are exhausted.
+        "dockerfile_lint_repair": False,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup
@@ -451,6 +470,7 @@ DEFAULTS: dict[str, Any] = {
         # e2e-prod-20261109 the gross case was 9e11x (p22 relerr) and the mild ones 1.2-9.8x (S8's domain).
         "ref_gross_ratio": 10.0,
         "ref_rewrite_max": 1,
+        "prompt_cache": False,
         "continue_calls": 1,                # missing files after a truncated multi-file answer -> 1 continuation
     },
     "thresholds": {
@@ -494,6 +514,11 @@ DEFAULTS: dict[str, Any] = {
         "tdm_verbatim_max_chars": 200,
         "tdm_verbatim_channels": ["elsevier", "wiley"],
         "tdm_verbatim_unknown": False,      # True: a full text of unknown channel is checked too
+        # S7/S6A_run throughput: run independent arms/probes concurrently inside one item (1 = sequential default;
+        # raise e.g. to 4 on multi-core production hosts) and skip advisory robustness probes on blocking failures.
+        "hidden_ref_cache": False,
+        "parallel_workers": 1,
+        "skip_advisory_on_blocking_fail": False,
     },
     "diversity": {"max_area_share": 0.25, "max_per_template": 2, "min_released": 20, "enforce": False,
                   # official-task quota before S5G authoring (diversity.o70_quota); off unless an inventory is set
@@ -511,6 +536,9 @@ DEFAULTS: dict[str, Any] = {
                                             # authors' code runs on the build host only)
         "host": None, "remote_dir": None,   # ssh backend: host and per-call work directory there
         "docker_config": None,              # ssh backend: DOCKER_CONFIG on the host (None = default)
+        # True when sandbox.host is the same filesystem as the orchestrator (e.g. loopback tbs-local): bind-mount
+        # host paths directly into Docker without per-call rsync roundtrips or a second cleanup container.
+        "local_mounts": False,
         "image": "tbsgen-base:py311-sci-v2",
         "cpus": 2, "memory": "4g", "pids": 512,
     },
@@ -592,6 +620,11 @@ DEFAULTS: dict[str, Any] = {
         "ds4_student_runs": 4,
         "ds4_teacher_runs": 2,
         "ds4_medium_min": 2,
+        # Cost-saving ds4 toggles (conservative defaults preserve legacy tests; in prod set false / true):
+        #   ds4_teacher_on_medium=False skips Opus teacher runs when ds_pass >= ds4_medium_min (label is already medium)
+        #   ds4_teacher_early_stop=True launches teacher runs 1 at a time on hard/frontier and stops on first pass
+        "ds4_teacher_on_medium": True,
+        "ds4_teacher_early_stop": False,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
@@ -647,6 +680,7 @@ DEFAULTS: dict[str, Any] = {
     #     S4c = "deepseek"; S5G = "opus"; "S9:glm" = "deepseek"; "S9:teacher" = "opus"; S9R = "opus"
     "concurrency": None,
     "review": {
+        "preflight_usd": 0.01,  # reserved per capped launch and booked alongside reported agent spend
         # A Claude Code agent (fresh context, inside the task's own image, model endpoint only) audits every task
         # S9 would keep (calib.keep_labels; under ds4 hard / medium / frontier) and, as a diagnosis, the labels in
         # review_parked.  Verdicts pass /
@@ -680,6 +714,9 @@ DEFAULTS: dict[str, Any] = {
         "review_parked": ["parked:teacher_failed"],   # also reviewed (diagnosis only; never released by S9R)
         "infra_retries": 2,                 # review runs without a usable verdict (infra + invalid) before drop
         "trace_digest_kb": 150,             # per calibration run, in the review bundle
+        # True: keep full trace_digest.md once per distinct passing student digest and a concise pointer for duplicate
+        # passing student runs (all failing student runs, all teacher runs, and all runs.json / verifier files stay full).
+        "dedup_pass_student_traces": False,
         # `tbsgen review summary` anomaly alerts: drop rate over this (and other structural warnings)
         "summary_alerts": {"drop_rate": 0.5},
     },
@@ -730,6 +767,12 @@ def _merge(a: dict, b: dict) -> dict:
     return out
 
 
+def review_agent_supports_budget(import_path, harness):
+    if import_path:
+        return import_path == "s9t_agent:ClaudeCodeS9Teacher"
+    return harness == "claude-code"
+
+
 def load_config(path: str | Path | None = None, overrides: dict | None = None) -> dict:
     cfg = copy.deepcopy(DEFAULTS)
     settings = {}
@@ -756,6 +799,23 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     if "hosts" in cfg["fulltext"]["remote"]:
         raise ValueError("fetch.remote.hosts is unsupported: configure a single remote host with remote.host")
     calib = cfg["calib"]
+    if cfg["budget"].get("item_review_usd_cap") is not None:
+        from math import isfinite
+        cap = float(cfg["budget"]["item_review_usd_cap"])
+        preflight = float(cfg["review"].get("preflight_usd", 0.01))
+        if not isfinite(preflight) or preflight < 0:
+            raise ValueError("review.preflight_usd must be finite and nonnegative")
+        if not isfinite(cap) or cap < 0:
+            raise ValueError("item_review_usd_cap must be a finite nonnegative number")
+        if "S9R" not in (cfg["budget"].get("item_review_usd_cap_stages") or ["S9R"]):
+            raise ValueError("item_review_usd_cap_stages must include S9R when the review cap is set")
+        agent = cfg["review"].get("agent") or calib.get("teacher_agent")
+        if not review_agent_supports_budget(agent, calib["harness"]):
+            raise ValueError("item_review_usd_cap requires a review agent that supports --max-budget-usd")
+        estimate = cfg["review"].get("est_usd_per_run")
+        estimate = float(calib["est_usd_per_run"] if estimate is None else estimate)
+        if not isfinite(estimate) or estimate <= 0:
+            raise ValueError("item_review_usd_cap requires a positive review estimate")
     for key in ("ds4_student_runs", "ds4_teacher_runs", "ds4_medium_min"):
         if type(calib[key]) is not int or calib[key] < 1:
             raise ValueError(f"calib.{key} must be a positive integer")

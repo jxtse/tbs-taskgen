@@ -343,9 +343,106 @@ AGENT_DOCKERFILE = """FROM {image}
 # toolchains are installed by the agent while it works (allowlisted package hosts), not at build time
 WORKDIR /app
 COPY work /work
-{repo_check}
+{repo_check}{hook_setup}
 RUN mkdir -p /app/out /logs/verifier && chmod -R a+rwX /work /app
 """
+
+IMAGE_LINT_CHECK = r"""        linter = Path("/work/contract/lint_image.py")
+        if not bad_dirs and (env / "Dockerfile").is_file() and linter.is_file():
+            cmd = [sys.executable, str(linter), str(env)]
+            if spec.is_file():
+                cmd.append(str(spec))
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                msg = (r.stdout or r.stderr or "lint_image.py failed").strip()
+                problems.append("task/environment/Dockerfile failed /work/contract/lint_image.py:\n" + msg[:1500])"""
+
+
+STOP_HOOK_SCRIPT = r"""#!/usr/bin/env python3
+# Claude Code Stop hook for S5G authoring jobs: run spec + deliverable preflight before exiting so a small
+# schema or environment lint mistake is fixed in 1 hot-cache turn instead of dropping a $7+ authoring job.
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+NEED = {need}
+IMAGE_OUTPUTS = {image_outputs}
+COUNTER = Path("/tmp/.tbsgen_stop_blocks")
+MAX_BLOCKS = 2
+
+
+def main():
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        ev = json.loads(raw) if raw.strip() else {{}}
+    except ValueError:
+        ev = {{}}
+    if ev.get("stop_hook_active"):
+        return
+    try:
+        used = int(COUNTER.read_text().strip()) if COUNTER.exists() else 0
+    except (OSError, ValueError):
+        used = 0
+    if used >= MAX_BLOCKS:
+        return
+
+    out = Path("/app/out")
+    problems = []
+    missing = [p for p in NEED if not (out / p).is_file()]
+    if missing:
+        problems.append("Missing required deliverables under /app/out: " + ", ".join(missing))
+
+    spec = out / "_spec/spec.json"
+    checker = Path("/work/contract/check_spec.py")
+    if spec.is_file() and checker.is_file():
+        r = subprocess.run([sys.executable, str(checker), str(spec)], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            msg = (r.stdout or r.stderr or "check_spec.py failed").strip()
+            problems.append("spec.json failed /work/contract/check_spec.py:\n" + msg[:1500])
+
+    env = out / "task/environment"
+    if IMAGE_OUTPUTS and env.is_dir():
+        bad_dirs = [p.name for p in env.iterdir() if p.is_dir()]
+        if bad_dirs:
+            problems.append("Remove subdirectories from /app/out/task/environment/ before finishing: " + ", ".join(sorted(bad_dirs)))
+{lint_check}
+    self_check = Path("/work/contract/self_check.py")
+    task_dir = out / "task"
+    if task_dir.is_dir() and self_check.is_file():
+        r = subprocess.run([sys.executable, str(self_check), str(out)], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            msg = (r.stdout or r.stderr or "").strip()
+            if msg:
+                problems.append("task failed /work/contract/self_check.py:\n" + msg[:1500])
+
+    if not problems:
+        return
+    try:
+        COUNTER.write_text(str(used + 1))
+    except OSError:
+        pass
+    reason = ("Fix these preflight issues before finishing (attempt "
+              f"{{used + 1}}/{{MAX_BLOCKS}}):\n\n" + "\n\n".join(problems))
+    print(json.dumps({{"decision": "block", "reason": reason}}))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+CLAUDE_STOP_SETTINGS = json.dumps({
+    "hooks": {
+        "Stop": [{
+            "hooks": [{
+                "type": "command",
+                "command": "python3 /work/contract/stop_check.py",
+                "timeout": 45,
+            }]
+        }]
+    }
+}, indent=2) + "\n"
 
 RUN_WRAPPER = """#!/bin/bash
 # usage: /work/tbsgen-run.sh <command...>   runs the command, records a receipt in /app/out/runs/ (cmd, rc, seconds)
@@ -400,8 +497,19 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
     check = (f"RUN test -d /work/repo && test -n \"$(ls -A /work/repo)\" && "
              f"test \"$(cat /work/repo.PIN)\" = {json.dumps(str(marker.get('pin')))} || "
              f"(echo 'authors repo not injected or pin mismatch' >&2; exit 1)") if marker else ""
+    hook_setup = ""
+    if kind == "S5G" and image_outputs and _c(cfg).get("stop_hook", False) and (out / "environment" / "work" / "contract" / "check_spec.py").is_file():
+        hook_script = out / "environment" / "work" / "contract" / "stop_check.py"
+        lint = image_outputs and _c(cfg).get("image_lint_contract", False)
+        hook_script.write_text(STOP_HOOK_SCRIPT.format(need=json.dumps(need), image_outputs=repr(bool(image_outputs)),
+                                                      lint_check=IMAGE_LINT_CHECK + "\n" if lint else ""))
+        hook_script.chmod(0o755)
+        (out / "environment" / "work" / "contract" / "claude-stop-settings.json").write_text(CLAUDE_STOP_SETTINGS)
+        hook_setup = ("\nRUN mkdir -p /app/.claude /root/.claude && "
+                      "cp /work/contract/claude-stop-settings.json /app/.claude/settings.json && "
+                      "cp /work/contract/claude-stop-settings.json /root/.claude/settings.json")
     (out / "environment" / "Dockerfile").write_text(AGENT_DOCKERFILE.format(
-        image=image or _c(cfg).get("agent_base_image", "python:3.11-slim"), repo_check=check))
+        image=image or _c(cfg).get("agent_base_image", "python:3.11-slim"), repo_check=check, hook_setup=hook_setup))
     # S4c run receipts: the agent runs the authors' example through this wrapper (command, exit code, log)
     (out / "environment" / "work" / "tbsgen-run.sh").write_text(RUN_WRAPPER)
     (out / "environment" / "work" / "tbsgen-run.sh").chmod(0o755)
@@ -481,7 +589,7 @@ def recover_legacy_agent_call(it, kind, rec, conf, ledger):
     call = ledger.adopt_legacy_agent_call(key, it.item_id, kind, model, rec["ts"])
     if call is not None:
         rec.update(state="reserved", model=model, reservation_key=key, ledger_call=call)
-        write_json(it.p(kind, "run.json"), rec)
+        write_json(it.p(kind, "run.json"), rec, pool_index=it.pool_index)
 
 
 def read_agent_run(cfg, it, kind):
@@ -523,7 +631,7 @@ def _fail_launch(cfg, it, kind, rec, ledger):
         rec["ledger_call"] = ledger.cancel_unstarted_job(
             recp.parent.parent.name, recp.parent.name, rec.get("reservation_key"), rec.get("ledger_call"),
             "not_launched", rec["error"])
-    write_json(recp, rec)
+    write_json(recp, rec, pool_index=it.pool_index)
     return rec
 
 
@@ -534,7 +642,7 @@ def _confirm_launch(cfg, it, kind, rec, ledger):
     if not started:
         return _fail_launch(cfg, it, kind, rec, ledger)
     del rec["confirm_launch_after"]
-    write_json(it.p(kind, "run.json"), rec)
+    write_json(it.p(kind, "run.json"), rec, pool_index=it.pool_index)
     return rec
 
 
@@ -688,11 +796,11 @@ def reconcile_remote_agent(cfg, it, kind, rec, ledger):
     rec.setdefault("model", stage_model(cfg, kind))
     rec.setdefault("task", str(it.p(kind, "task").resolve()))
     rec.setdefault("reservation_key", json.dumps([it.item_id, kind, rec["job_name"]]))
-    return calib.reconcile_remote(cfg, rec, ledger, lambda r: write_json(it.p(kind, "run.json"), r))
+    return calib.reconcile_remote(cfg, rec, ledger, lambda r: write_json(it.p(kind, "run.json"), r, pool_index=it.pool_index))
 
 
 def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, extra: dict | None = None,
-                 on_launch_intent=None, started=None) -> dict:
+                 on_launch_intent=None, started=None, reserve_only=False) -> dict:
     """intent -> reserved -> launched, persisted in <item>/<kind>/run.json (one job per stage attempt).  extra:
     fields stored with the intent (e.g. budget, harden_round) so a resumed job keeps them."""
     from . import calib
@@ -709,7 +817,7 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
         (d / "job.json").write_text(json.dumps(conf, indent=1))
         if ledger is not None:
             rec["reservation_key"] = json.dumps([it.item_id, kind, conf["job_name"]])
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
     else:
         recover_legacy_agent_call(it, kind, rec, conf, ledger)
     model = conf["agents"][0]["model_name"]
@@ -719,8 +827,8 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             return None
         if not rec.get("reservation_key"):
             rec["reservation_key"] = json.dumps([it.item_id, kind, conf["job_name"]])
-            write_json(recp, rec)
-        return ledger.reserve_job(rec, lambda r: write_json(recp, r), model, kind, it.item_id, float(est_usd),
+            write_json(recp, rec, pool_index=it.pool_index)
+        return ledger.reserve_job(rec, lambda r: write_json(recp, r, pool_index=it.pool_index), model, kind, it.item_id, float(est_usd),
                                   send=send, adopt_started=adopt_started)
 
     if calib.remote_job(rec, ledger) and rec["state"] not in ("finished", "launch_failed"):
@@ -735,10 +843,10 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             if not rec.get("ledger_call"):
                 rec["ledger_call"] = reserve_job(adopt_started=True)
                 rec["state"] = "reserved"
-                write_json(recp, rec)
+                write_json(recp, rec, pool_index=it.pool_index)
             rec.pop("confirm_launch_after", None)
             rec["state"] = "launched"
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         if rec.get("launch_attempted"):
             return _fail_launch(cfg, it, kind, rec, ledger)
@@ -746,7 +854,9 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
         rec["ledger_call"] = reserve_job()
         rec["model"] = model
         rec["state"] = "reserved"
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
+    if reserve_only:
+        return rec
     if rec["state"] == "reserved":
         # one log / exit file per job: an earlier job's launcher (it may exit after its result.json appeared) can
         # never write the exit status this job is judged by
@@ -760,19 +870,19 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             rec.update(state="launch_failed", error="code.agent_harbor_root / agent_launcher not set")
             if ledger is not None and rec.get("ledger_call"):
                 ledger.settle(rec["ledger_call"], 0.0, status="error", kind="not_launched", note=rec["error"])
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         inner = (f"cd {shlex.quote(root)} && env -u PYTHONPATH -u VIRTUAL_ENV ./{launcher} run "
                  f"{shlex.quote(rec['config'])} > {shlex.quote(str(log))} 2>&1; echo $? > {shlex.quote(str(log))}.exit")
         inner = calib.permit_command(rec, d, inner)
         rec.update(launch_attempted=time.time(), log=str(log), tmux=conf["job_name"][-60:], remote_route=remote_route)
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
         if on_launch_intent:
             on_launch_intent(rec)
         call = reserve_job(send=True)
         if call != rec.get("ledger_call"):
             rec["ledger_call"] = call
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
         try:
             r = subprocess.run([tmux_bin, "new-session", "-d", "-s", rec["tmux"], "bash", "-lc",
                                 inner], capture_output=True, text=True, timeout=60)
@@ -790,10 +900,10 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             if started is False:
                 return _fail_launch(cfg, it, kind, rec, ledger)
             if started is None:
-                write_json(recp, rec)
+                write_json(recp, rec, pool_index=it.pool_index)
                 return rec
         rec["state"] = "launched"
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
     return rec
 
 
@@ -839,7 +949,7 @@ def poll_agent(cfg: dict, it, kind: str, ledger) -> dict | None:
                        error=Path(rec["log"]).read_text(errors="replace")[-400:] if Path(rec["log"]).exists() else "")
             if ledger is not None and rec.get("ledger_call"):
                 ledger.settle(rec["ledger_call"], 0.0, status="error", kind="not_launched", note=rec["error"][:300])
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         if exitf.exists() and time.time() - exitf.stat().st_mtime > 300:
             verdict = failclass.classify(jd, rec)
@@ -854,7 +964,7 @@ def poll_agent(cfg: dict, it, kind: str, ledger) -> dict | None:
             if ledger is not None and rec.get("ledger_call"):
                 ledger.settle(rec["ledger_call"], usd, status="error", kind=kind,
                               note=f"job ended without result.json ({failclass.note(verdict)})")
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         return None
     return collect_agent(cfg, recp, rec, ledger)
@@ -897,7 +1007,7 @@ def collect_agent(cfg, recp, rec, ledger):
         ledger.settle(rec["ledger_call"], usd, status="ok" if not exc else "error",
                       kind=kind, usage=usage, note=f"{recp.parent.name} agent {rec['job_name']}")
     archive_run_marker(rec)
-    write_json(recp, rec)
+    write_json(recp, rec, pool_index=cfg["run"].get("pool_index", False))
     return rec
 
 
@@ -964,14 +1074,25 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         (work / "contract" / "METRICS_API.txt").write_text(METRICS_API)
         from .runner import metrics_template
         (work / "contract" / "_metrics_template.py").write_text(metrics_template(images))
+        lint = images and _c(cfg).get("image_lint_contract", False)
         # the same spec check S5G applies to the result, runnable by the agent before it finishes
-        from .prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION
+        from .prompts_code import author_version
         from .spec import spec_checker_script
         (work / "contract" / "check_spec.py").write_text(spec_checker_script(
-            cfg["spec"]["allowed_forms"], CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION, images))
+            cfg["spec"]["allowed_forms"], author_version(cfg, images), images))
         # the lessons' mechanical rules (verifier safety, statement limits, exploit count); S7 runs the same code
         from .lessons import self_check_script
         (work / "contract" / "self_check.py").write_text(self_check_script())
+        if lint:
+            receipt = read_json(it.p("S4c/accepted_setup.json"), {}) or {}
+            trial = (read_json(it.p("S4c/run.json"), {}) or {}).get("trial")
+            setup = it.p("S4c/setup.sh")
+            if trial and receipt.get("trial") == trial and setup.is_file():
+                body = setup.read_bytes()
+                if hashlib.sha256(body).hexdigest() == receipt.get("sha256"):
+                    (work / "setup.sh").write_bytes(body)
+            from .taskimage import dockerfile_lint_script
+            (work / "contract" / "lint_image.py").write_text(dockerfile_lint_script())
     return dict(work=str(work))
 
 

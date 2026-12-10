@@ -168,7 +168,50 @@ last edit of spec.json (and after any Dockerfile change), fix every reported err
 # what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
 _LESSONS = __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
 S5G_AUTHOR += _LESSONS
+
+CONTEXT_HYGIENE = """
+## Context and token hygiene (keep sessions fast and concise)
+- Redirect verbose install, build, and test logs (`pip`, `apt-get`, `conda`, `R`, `pytest`, long runs) to a file
+  such as `/tmp/cmd.log` and inspect only the exit code and `tail -n 50 /tmp/cmd.log`.
+- Never `Read` images (PNG/PDF), archives, or large data files (>50 KB) into context; summarize them with short
+  Python scripts instead.
+- Read `/work/paper.txt` selectively (outline section headings or grep for method/equations/experiments) rather
+  than printing the entire paper at once.
+- Batch related inspection or validation commands into one Bash call to minimize round-trips, and avoid single
+  blocking commands longer than ~4 minutes where possible so prompt cache stays warm.
+"""
+
+
+def author_version(cfg, images):
+    """Recorded S5G prompt version: the base version unless an opt-in section is appended (code.context_hygiene,
+    code.image_lint_contract); each opt-in section gets its own minor version, both share the same numeric gates."""
+    if not images:
+        return LEGACY_CODE_PROMPT_VERSION
+    c = cfg["code"]
+    return author_prompt_version(images, c.get("image_lint_contract", False), c.get("context_hygiene", False))
+
 LEGACY_AUTHOR += _LESSONS          # the authoring job without task images (taskimage.enabled = false) gets them too
+
+IMAGE_LINT_SECTION = """
+## Image dependency setup and lint
+- If `/work/setup.sh` exists (from S4c runnability), inspect and reuse its verified system/Python package versions
+  instead of rediscovering dependencies from scratch.
+- If delivering `task/environment/Dockerfile`, run `python3 /work/contract/lint_image.py /app/out/task/environment /app/out/_spec/spec.json`
+  and fix every reported error before finishing.
+"""
+
+
+def author_prompt_version(images, lint_contract, context_hygiene=False):
+    if not images:
+        return LEGACY_CODE_PROMPT_VERSION
+    if lint_contract and context_hygiene:
+        return "cg-v10.1-lessons-context-image-lint"
+    if lint_contract:
+        return "cg-v10.1-image-lint"
+    if context_hygiene:
+        return "cg-v10.1-lessons-context"
+    return CODE_PROMPT_VERSION
+
 
 # appended to S5G_AUTHOR when difficulty.profile_path is set (difficulty.py)
 S5G_DIFFICULTY = """

@@ -350,7 +350,7 @@ def apply(root, spec):
     return False
 
 
-def hidden_main(spec_json):
+def hidden_main(spec_json, *, use_cache=False):
     """wrapper solution_cli.py body (runs as the sandbox `nobody` account inside the verifier): run the reference
     CLI into a temp dir, transform, copy to the output dir, report [set name, changed]."""
     account = pwd.getpwnam("nobody")
@@ -359,7 +359,11 @@ def hidden_main(spec_json):
     spec = json.loads(spec_json)
     input_dir, dest = sys.argv[1:3]
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run([sys.executable, str(Path(__file__).with_name(REF_NAME)), input_dir, tmp], check=True)
+        cached = Path("/probe_hidden_cache") / Path(input_dir).name
+        if use_cache and cached.is_dir():
+            shutil.copytree(cached, tmp, dirs_exist_ok=True)
+        else:
+            subprocess.run([sys.executable, str(Path(__file__).with_name(REF_NAME)), input_dir, tmp], check=True)
         changed = apply(tmp, spec)
         shutil.copytree(tmp, dest, dirs_exist_ok=True)
     # last stderr line, `TBSGEN_PROBE ` prefix: _metrics keeps exactly that line when TBSGEN_PROBE_REPORT=1

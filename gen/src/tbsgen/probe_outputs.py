@@ -309,7 +309,7 @@ def mutation_report(root, arm, identity=False):
     return files, uncertain
 
 
-def hidden_main(arm, target, identity=False):
+def hidden_main(arm, target, identity=False, *, use_cache=False):
     """Run the unprivileged reference into a temp directory. Mutate only the trial target, or exercise
     the identity transform on every set in a control run."""
     account = pwd.getpwnam("nobody")
@@ -318,8 +318,12 @@ def hidden_main(arm, target, identity=False):
     input_dir, dest = sys.argv[1:]
     name = Path(input_dir).name
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run([sys.executable, str(Path(__file__).with_name("_probe_reference.py")), input_dir, tmp],
-                       check=True)
+        cached = Path("/probe_hidden_cache") / name
+        if use_cache and not identity and cached.is_dir():
+            shutil.copytree(cached, tmp, dirs_exist_ok=True)
+        else:
+            subprocess.run([sys.executable, str(Path(__file__).with_name("_probe_reference.py")), input_dir, tmp],
+                           check=True)
         # The timer includes this wrapper on every set. Do the same work on non-target sets as the shared control.
         files, uncertain = mutation_report(Path(tmp), arm, identity=identity or name != target)
         shutil.copytree(tmp, dest, dirs_exist_ok=True)

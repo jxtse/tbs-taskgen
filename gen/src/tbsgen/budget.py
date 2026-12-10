@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS calls(
   status TEXT, est_usd REAL, usd REAL, in_tok INTEGER, out_tok INTEGER, cache_read INTEGER, cache_write INTEGER,
   error_class TEXT, error TEXT, latency REAL, resp_model TEXT, prompt_sha TEXT, harden INTEGER, variant INTEGER);
 CREATE INDEX IF NOT EXISTS calls_day ON calls(day, model);
+CREATE INDEX IF NOT EXISTS calls_item_stage ON calls(item, stage);
 CREATE TABLE IF NOT EXISTS breaker(model TEXT PRIMARY KEY, open INTEGER, reason TEXT, ts REAL, consecutive INTEGER);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, data TEXT);
 """
@@ -129,6 +130,8 @@ class Ledger:
         with self._db(init_deadline) as db:
             sqlite_wait(db, lambda: db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA), init_deadline, "run ledger")
             cols = {r[1] for r in db.execute("PRAGMA table_info(calls)")}
+            if "preflight_usd" not in cols:
+                db.execute("ALTER TABLE calls ADD COLUMN preflight_usd REAL")
             if "cost_kind" not in cols:     # added for S9 runs: reported / tokens / reservation (older ledgers: NULL)
                 db.execute("ALTER TABLE calls ADD COLUMN cost_kind TEXT")
             if "harden" not in cols:        # hardening round of the call (older ledgers: NULL = first version)
@@ -144,6 +147,7 @@ class Ledger:
             db.execute("DROP INDEX IF EXISTS calls_reservation")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS calls_open_reservation ON calls(reservation_key) "
                        "WHERE reservation_key IS NOT NULL AND status='reserved'")
+            db.execute("CREATE INDEX IF NOT EXISTS calls_item_stage ON calls(item, stage)")
 
     def _db(self, deadline=None):
         db = sqlite3.connect(self.path, timeout=60, isolation_level=None)
@@ -154,6 +158,23 @@ class Ledger:
     def settled_usd(self, call_id: int, item: str, stage: str) -> float | None:
         with contextlib.closing(self._db()) as db:
             return settled_call_usd(db, call_id, item, stage)
+
+    def repair_was_sent(self, key, item, stage, saved_id=None):
+        """Called under the item lock. Close a send interrupted before client settlement."""
+        with contextlib.closing(self._db()) as db:
+            row = db.execute("SELECT id, status FROM calls WHERE item=? AND stage=? "
+                             "AND (reservation_key=? OR id=?) ORDER BY id DESC LIMIT 1",
+                             (item, stage, key, saved_id)).fetchone()
+            if row and row[1] == "sent":
+                db.execute("UPDATE calls SET status='error', ended=?, usd=est_usd, cost_kind='reservation', "
+                           "error='interrupted after send' WHERE id=? AND status='sent'", (time.time(), row[0]))
+            return bool(row and row[1] in ("sent", "error", "ok"))
+
+    def confirmed_unsent(self, call_id, item, stage):
+        with contextlib.closing(self._db()) as db:
+            return db.execute("SELECT 1 FROM calls WHERE id=? AND item=? AND stage=? AND "
+                              "status='cancelled' AND cost_kind='expired_unsent'",
+                              (call_id, item, stage)).fetchone() is not None
 
     def reserved_call(self, key: str) -> int | None:
         with self._db() as db:
@@ -250,6 +271,11 @@ class Ledger:
                 save(rec)
             raise
 
+    def review_job_allowance(self, item, stage, call):
+        with contextlib.closing(self._db()) as db:
+            return db.execute("SELECT est_usd FROM calls WHERE id=? AND item=? AND stage=?",
+                              (call, item, stage)).fetchone()[0]
+
     def window_usage(self, db=None, day=None):
         if db is None:
             with self._db() as conn:
@@ -279,7 +305,8 @@ class Ledger:
 
     def reserve(self, model: str, stage: str, item: str, real: bool, prompt_sha: str = "",
                 est_usd: float | None = None, reservation_key: str | None = None, *, send: bool = False,
-                reserved_id: int | None = None, adopt_started: bool = False) -> int:
+                reserved_id: int | None = None, adopt_started: bool = False,
+                fallback_job: tuple[str, float] | None = None) -> int:
         b = self.cfg["budget"]
         est = (float(b.get("est_usd_per_call", 0.0)) if est_usd is None else float(est_usd)) if real else 0.0
         hk = harden_round_now()
@@ -308,98 +335,47 @@ class Ledger:
                                (time.time(), reservation_key, day, job))
                 held = db.execute("SELECT id FROM calls WHERE reservation_key=? AND "
                                   "(status='reserved' OR (? AND status='sent'))", (reservation_key, job)).fetchone()
-                if held:
+                readmit = (held and send and job and not adopt_started and real
+                           and _review_remaining(db, b, item, stage) is not None)
+                if readmit:
+                    # Admission is atomic with send. Remove the previous unsent hold from every cap
+                    # while evaluating the replacement, and commit cancellation if admission fails.
+                    db.execute("UPDATE calls SET status='cancelled', usd=0, ended=?, cost_kind='expired_unsent' "
+                               "WHERE id=?", (time.time(), held[0]))
+                elif held:
                     if send:
                         db.execute("UPDATE calls SET status='sent' WHERE id=?", held)
                     db.commit()
                     return held[0]
-            row = db.execute("SELECT open, reason FROM breaker WHERE model=?", (model,)).fetchone()
-            if row and row[0]:
-                raise BudgetStop("breaker_open", f"{model}: {row[1]}")
             if real:
-                if b.get("daily_usd_total") is None:
-                    raise BudgetStop("budget_unset", "set budget.daily_usd_total explicitly before real model calls")
-
-                def spent(where: str, *args) -> float:
-                    q = f"SELECT COALESCE(SUM(COALESCE(usd, est_usd)),0) FROM calls WHERE day=? AND real=1 {where}"
-                    return db.execute(q, (day, *args)).fetchone()[0]
-
-                # budget.daily_total_exempt_models: models outside the shared daily total -- neither checked
-                # against it nor counted in it (their own daily_usd_per_model cap, item caps and breakers still apply)
-                exempt = [str(m) for m in (b.get("daily_total_exempt_models") or [])]
-                if model not in exempt:
-                    marks = ",".join("?" * len(exempt))
-                    shared = spent(f"AND model NOT IN ({marks})", *exempt) if exempt else spent("")
-                    if shared + est > float(b["daily_usd_total"]) + 1e-12:
-                        raise BudgetStop("daily_total", f"{b['daily_usd_total']} USD")
-                if b.get("run_usd_total") is not None:     # whole-run cap across days (daily caps reset at 0:00)
-                    allrun = db.execute("SELECT COALESCE(SUM(COALESCE(usd, est_usd)),0) FROM calls WHERE real=1"
-                                        ).fetchone()[0]
-                    if allrun + est > float(b["run_usd_total"]) + 1e-12:
-                        raise BudgetStop("run_total", f"{b['run_usd_total']} USD")
-                cap_m = (b.get("daily_usd_per_model") or {}).get(model)
-                if cap_m is not None and spent("AND model=?", model) + est > float(cap_m) + 1e-12:
-                    raise BudgetStop("daily_model", f"{model} {cap_m} USD")
-                cap_s = (b.get("daily_usd_per_stage") or {}).get(stage)
-                if cap_s is not None and spent("AND stage=?", stage) + est > float(cap_s) + 1e-12:
-                    raise BudgetStop("daily_stage", f"{stage} {cap_s} USD")
-                for w in self.window_usage(db, day):
-                    if w["active"] and w["model"] in ("*", model) and w["used_usd"] + est > w["usd"] + 1e-12:
-                        raise BudgetStop("window:" + w["name"], f"{model} {w['usd']} USD", model=model, est_usd=est)
-            cap_r = (b.get("run_calls_per_model") or {}).get(model)
-            # call-count caps count calls that were made: a reservation the model relay refused at its preflight
-            # (cost_kind relay_refused, calib.relay_preflight_refused: no Harbor job, no model call) is no call
-            made = f"AND COALESCE(cost_kind,'') NOT IN ('relay_refused', 'diversity_parked') AND {EXCLUDE_UNSTARTED_JOBS}"
-            if cap_r is not None:
-                n = db.execute(f"SELECT count(*) FROM calls WHERE model=? AND real=1 {made}", (model,)).fetchone()[0]
-                if n >= int(cap_r):
-                    raise BudgetStop("run_calls", f"{model} {cap_r} calls")
-            cap_c = (b.get("daily_calls_per_model") or {}).get(model)
-            if cap_c is not None:
-                n = db.execute(f"SELECT count(*) FROM calls WHERE day=? AND model=? {made}", (day, model)).fetchone()[0]
-                if n >= int(cap_c):
-                    raise BudgetStop("daily_calls", f"{model} {cap_c} calls")
-            cap_u, cap_h = b.get("item_usd_cap"), b.get("item_harden_usd_cap")
-            cap_v = b.get("item_variant_usd_cap")
-            if item and hk and cap_h is not None:
-                # a hardening round with its own allowance: all its authoring spend, never the first version's
-                st = _harden_stages(b)
-                if stage in st:
-                    used = _item_used(db, item, st, "AND COALESCE(harden,0)>0")
-                    if used + est > float(cap_h) + 1e-9:
-                        raise BudgetStop("item_harden_usd", f"{item} {used:.2f}+{est:.2f} > {cap_h} USD (hardening)")
-            elif item and vk and cap_v is not None:
-                # an S9b variant round with its own allowance: separate from the hardening rounds' spend and from
-                # the first version's, so an item that used up item_harden_usd_cap still gets variant rounds
-                st = _harden_stages(b)
-                if stage in st:
-                    used = _item_used(db, item, st, "AND COALESCE(variant,0)>0")
-                    if used + est > float(cap_v) + 1e-9:
-                        raise BudgetStop("item_variant_usd",
-                                         f"{item} {used:.2f}+{est:.2f} > {cap_v} USD (S9b variant)")
-            elif cap_u is not None and item and stage in (b.get("item_usd_cap_stages") or []):
-                st = list(b.get("item_usd_cap_stages") or [])
-                # without item_harden_usd_cap / item_variant_usd_cap the rounds share item_usd_cap (the original
-                # rule); a set cap keeps that round's spend out of the first version's bucket
-                extra = ("AND COALESCE(harden,0)=0" if cap_h is not None else "") + \
-                        (" AND COALESCE(variant,0)=0" if cap_v is not None else "")
-                used = _item_used(db, item, st, extra)
-                if used + est > float(cap_u) + 1e-9:
-                    raise BudgetStop("item_usd", f"{item} {used:.2f}+{est:.2f} > {cap_u} USD")
-            cap_i = b.get("max_calls_per_item")
-            # authoring calls only: S9 runs have their own caps; S2/S4 screening calls (Jev, ~$0.0001) do not
-            # use up an item's authoring budget
-            if cap_i is not None and item and stage not in ("S9", "S9P", "S2", "S4", "S3b", "S4c", "S5G"):
-                n = db.execute("SELECT count(*) FROM calls WHERE item=? AND stage NOT IN "
-                               f"('S9','S9P','S2','S4','S3b','S4c','S5G') {made}",
-                               (item,)).fetchone()[0]
-                if n >= int(cap_i):
-                    raise BudgetStop("item_calls", f"{item} {cap_i} calls")
+                remaining = _review_remaining(db, b, item, stage)
+                if remaining is not None:
+                    if remaining <= 0:
+                        raise BudgetStop("item_review_usd", f"{item} review allowance exhausted")
+                    est = min(est, remaining)
+                    if stage == "S9R" and job:
+                        preflight = float(self.cfg["review"].get("preflight_usd", 0.01))
+                        if est <= preflight:
+                            raise BudgetStop("item_review_usd", "remaining review hold cannot fund the agent")
+            self._check_caps(db, day, model, stage, item, real, est, hk, vk)
+            if reservation_key is not None and readmit:
+                db.execute("UPDATE calls SET status='sent', est_usd=?, preflight_usd=NULL, usd=NULL, ended=NULL, cost_kind=NULL "
+                           "WHERE id=?", (est, held[0]))
+                db.commit()
+                return held[0]
             cur = db.execute(
                 "INSERT INTO calls(day,started,model,real,stage,item,status,est_usd,prompt_sha,harden,variant,reservation_key) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (day, time.time(), model, int(real), stage, item, "sent" if send else "reserved", est, prompt_sha, hk or None,
                  vk or None, reservation_key))
+            if real and fallback_job is not None:
+                # The tentative repair row counts against exactly the caps shared with the base job.
+                fallback_model, fallback_est = fallback_job
+                try:
+                    self._check_caps(db, day, fallback_model, "S5G", item, True, fallback_est, hk, vk)
+                except BudgetStop:
+                    db.execute("DELETE FROM calls WHERE id=?", (cur.lastrowid,))
+                    raise
             db.execute("COMMIT")
             return cur.lastrowid
         except BudgetStop as exc:
@@ -415,20 +391,113 @@ class Ledger:
         finally:
             db.close()
 
+    def _check_caps(self, db, day, model, stage, item, real, est, hk, vk):
+        b = self.cfg["budget"]
+        row = db.execute("SELECT open, reason FROM breaker WHERE model=?", (model,)).fetchone()
+        if row and row[0]:
+            raise BudgetStop("breaker_open", f"{model}: {row[1]}")
+        if real:
+            if b.get("daily_usd_total") is None:
+                raise BudgetStop("budget_unset", "set budget.daily_usd_total explicitly before real model calls")
+
+            def spent(where: str, *args) -> float:
+                q = f"SELECT COALESCE(SUM(COALESCE(usd, est_usd)),0) FROM calls WHERE day=? AND real=1 {where}"
+                return db.execute(q, (day, *args)).fetchone()[0]
+
+            # budget.daily_total_exempt_models: models outside the shared daily total -- neither checked
+            # against it nor counted in it (their own daily_usd_per_model cap, item caps and breakers still apply)
+            exempt = [str(m) for m in (b.get("daily_total_exempt_models") or [])]
+            if model not in exempt:
+                marks = ",".join("?" * len(exempt))
+                shared = spent(f"AND model NOT IN ({marks})", *exempt) if exempt else spent("")
+                if shared + est > float(b["daily_usd_total"]) + 1e-12:
+                    raise BudgetStop("daily_total", f"{b['daily_usd_total']} USD")
+            if b.get("run_usd_total") is not None:     # whole-run cap across days (daily caps reset at 0:00)
+                allrun = db.execute("SELECT COALESCE(SUM(COALESCE(usd, est_usd)),0) FROM calls WHERE real=1"
+                                    ).fetchone()[0]
+                if allrun + est > float(b["run_usd_total"]) + 1e-12:
+                    raise BudgetStop("run_total", f"{b['run_usd_total']} USD")
+            cap_m = (b.get("daily_usd_per_model") or {}).get(model)
+            if cap_m is not None and spent("AND model=?", model) + est > float(cap_m) + 1e-12:
+                raise BudgetStop("daily_model", f"{model} {cap_m} USD")
+            cap_s = (b.get("daily_usd_per_stage") or {}).get(stage)
+            if cap_s is not None and spent("AND stage=?", stage) + est > float(cap_s) + 1e-12:
+                raise BudgetStop("daily_stage", f"{stage} {cap_s} USD")
+            for w in self.window_usage(db, day):
+                if w["active"] and w["model"] in ("*", model) and w["used_usd"] + est > w["usd"] + 1e-12:
+                    raise BudgetStop("window:" + w["name"], f"{model} {w['usd']} USD", model=model, est_usd=est)
+        cap_r = (b.get("run_calls_per_model") or {}).get(model)
+        # call-count caps count calls that were made: a reservation the model relay refused at its preflight
+        # (cost_kind relay_refused, calib.relay_preflight_refused: no Harbor job, no model call) is no call
+        made = f"AND COALESCE(cost_kind,'') NOT IN ('relay_refused', 'diversity_parked') AND {EXCLUDE_UNSTARTED_JOBS}"
+        if cap_r is not None:
+            n = db.execute(f"SELECT count(*) FROM calls WHERE model=? AND real=1 {made}", (model,)).fetchone()[0]
+            if n >= int(cap_r):
+                raise BudgetStop("run_calls", f"{model} {cap_r} calls")
+        cap_c = (b.get("daily_calls_per_model") or {}).get(model)
+        if cap_c is not None:
+            n = db.execute(f"SELECT count(*) FROM calls WHERE day=? AND model=? {made}", (day, model)).fetchone()[0]
+            if n >= int(cap_c):
+                raise BudgetStop("daily_calls", f"{model} {cap_c} calls")
+        cap_u, cap_h = b.get("item_usd_cap"), b.get("item_harden_usd_cap")
+        cap_v = b.get("item_variant_usd_cap")
+        if item and hk and cap_h is not None:
+            # a hardening round with its own allowance: all its authoring spend, never the first version's
+            st = _harden_stages(b)
+            if stage in st:
+                used = _item_used(db, item, st, "AND COALESCE(harden,0)>0")
+                if used + est > float(cap_h) + 1e-9:
+                    raise BudgetStop("item_harden_usd", f"{item} {used:.2f}+{est:.2f} > {cap_h} USD (hardening)")
+        elif item and vk and cap_v is not None:
+            # an S9b variant round with its own allowance: separate from the hardening rounds' spend and from
+            # the first version's, so an item that used up item_harden_usd_cap still gets variant rounds
+            st = _harden_stages(b)
+            if stage in st:
+                used = _item_used(db, item, st, "AND COALESCE(variant,0)>0")
+                if used + est > float(cap_v) + 1e-9:
+                    raise BudgetStop("item_variant_usd",
+                                     f"{item} {used:.2f}+{est:.2f} > {cap_v} USD (S9b variant)")
+        elif cap_u is not None and item and stage in (b.get("item_usd_cap_stages") or []):
+            st = list(b.get("item_usd_cap_stages") or [])
+            # without item_harden_usd_cap / item_variant_usd_cap the rounds share item_usd_cap (the original
+            # rule); a set cap keeps that round's spend out of the first version's bucket
+            extra = ("AND COALESCE(harden,0)=0" if cap_h is not None else "") + \
+                    (" AND COALESCE(variant,0)=0" if cap_v is not None else "")
+            used = _item_used(db, item, st, extra)
+            if used + est > float(cap_u) + 1e-9:
+                raise BudgetStop("item_usd", f"{item} {used:.2f}+{est:.2f} > {cap_u} USD")
+        cap_i = b.get("max_calls_per_item")
+        # authoring calls only: S9 runs have their own caps; S2/S4 screening calls (Jev, ~$0.0001) do not
+        # use up an item's authoring budget
+        if cap_i is not None and item and stage not in ("S9", "S9P", "S2", "S4", "S3b", "S4c", "S5G"):
+            n = db.execute("SELECT count(*) FROM calls WHERE item=? AND stage NOT IN "
+                           f"('S9','S9P','S2','S4','S3b','S4c','S5G') {made}",
+                           (item,)).fetchone()[0]
+            if n >= int(cap_i):
+                raise BudgetStop("item_calls", f"{item} {cap_i} calls")
+
     def finish(self, call_id: int, usage: dict | None = None, error_class: str | None = None,
-               error: str | None = None, latency: float | None = None, resp_model: str | None = None) -> float:
+               error: str | None = None, latency: float | None = None, resp_model: str | None = None,
+               keep_unknown_estimate: bool = False, optional_repair: bool = False) -> float:
         usage = usage or {}
         db = self._db()
         try:
             db.execute("BEGIN IMMEDIATE")
-            model, real = db.execute("SELECT model, real FROM calls WHERE id=?", (call_id,)).fetchone()
+            model, real, estimate = db.execute("SELECT model, real, est_usd FROM calls WHERE id=?", (call_id,)).fetchone()
             usd = price_usd(self.cfg["models"].get("prices", {}), model, usage) if real else 0.0
-            db.execute("UPDATE calls SET ended=?,status=?,usd=?,cost_kind=NULL,in_tok=?,out_tok=?,cache_read=?,cache_write=?,"
+            estimated = real and not usage and keep_unknown_estimate
+            if estimated:
+                usd = estimate
+            db.execute("UPDATE calls SET ended=?,status=?,usd=?,cost_kind=?,in_tok=?,out_tok=?,cache_read=?,cache_write=?,"
                        "error_class=?,error=?,latency=?,resp_model=? WHERE id=?",
-                       (time.time(), "error" if error_class else "ok", usd, usage.get("input_tokens", 0),
+                       (time.time(), "error" if error_class else "ok", usd, "reservation" if estimated else None,
+                        usage.get("input_tokens", 0),
                         usage.get("output_tokens", 0), usage.get("cache_read_input_tokens", 0),
                         usage.get("cache_creation_input_tokens", 0), error_class, (error or "")[:500], latency,
                         resp_model, call_id))
+            if optional_repair:
+                db.commit()
+                return usd
             row = db.execute("SELECT consecutive FROM breaker WHERE model=?", (model,)).fetchone()
             consec = (row[0] if row else 0) + 1 if error_class else 0
             b = self.cfg["budget"]
@@ -462,7 +531,8 @@ class Ledger:
     def _settle(db, call_id, usd, status, note, kind, usage):
         kind = "reservation" if usd is None else (kind or "reported")
         u = usage or {}
-        db.execute("UPDATE calls SET ended=?, status=?, usd=COALESCE(?, est_usd), error=?, cost_kind=?, "
+        db.execute("UPDATE calls SET ended=?, status=?, preflight_usd=CASE WHEN status='reserved' THEN NULL ELSE preflight_usd END, "
+                   "usd=COALESCE(? + CASE WHEN status='reserved' THEN 0 ELSE COALESCE(preflight_usd,0) END, est_usd), error=?, cost_kind=?, "
                    "in_tok=COALESCE(?, in_tok), out_tok=COALESCE(?, out_tok), cache_read=COALESCE(?, cache_read), "
                    "cache_write=COALESCE(?, cache_write) WHERE id=?",
                    (time.time(), status, usd, note[:500], kind, u.get("input_tokens"), u.get("output_tokens"),
@@ -514,6 +584,15 @@ def _item_used(db, item: str, stages: list[str], extra: str = "") -> float:
     q = (f"SELECT COALESCE(SUM(COALESCE(usd, est_usd)),0) FROM calls WHERE item=? AND real=1 AND "
          f"stage IN ({','.join('?' * len(stages))}) {extra}")
     return float(db.execute(q, (item, *stages)).fetchone()[0])
+
+
+def _review_remaining(db, budget, item, stage, own_call=None):
+    cap = budget.get("item_review_usd_cap")
+    stages = budget.get("item_review_usd_cap_stages") or ["S9R"]
+    if cap is None or not item or stage not in stages:
+        return None
+    extra = "" if own_call is None else f"AND id != {int(own_call)}"
+    return float(cap) - _item_used(db, item, stages, extra)
 
 
 def item_usd_left(ledger, cfg: dict, item: str, harden: int | None = None) -> float | None:

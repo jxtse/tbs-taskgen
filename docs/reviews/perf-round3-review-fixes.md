@@ -1,0 +1,27 @@
+# Round 3 performance review fixes
+
+The review baseline was `42a2dfa` on `fix/perf-round2`. Each regression ran offline against the checked-out pre-fix source with the new test in place, then against the restored fixed source. Backups and pytest output stayed under the clone’s `.tmp/`.
+
+| Finding | Reproduced? | Commit | Tests | Failed-before/passes-after | Notes |
+|---|---|---|---|---|---|
+| P1 stale diversity inventory | Yes | `3507547` | `test_inventory_timestamp_preserving_rewrite` | Group A after rewrite / group B | An in-place, equal-length rewrite restored the original mtime. Even a first fix adding ctime failed on this filesystem. Admission now rereads inventory, manifest, candidates, specs and provenance. Only the clustering calculation is cached, by the complete freshly read template values. There are no file-stat cache signatures. |
+| P1 pool bootstrap publication | Yes | `2995ca4` | `test_publication_spanning_bootstrap` | Ready index empty after publication / owner present | The test completes bootstrap between the writer identifying an active record and replacing its canonical file. Publication checks index existence under the lock, writes the marker first and holds the lock through replacement. The synchronized scan below uses the same lock. |
+| P1 interrupted S5G and S6I repairs | Yes, four windows | `f91d2b3` | `test_spec_repair_scope_and_restart[received,uncertain]`, `test_lint_repair_crash_at_response[True,False]` | Four restart cases failed / all four passed | Both paths atomically persist and fsync a keyed attempt before sending and the raw model response on return. The journal records the ledger call ID at reservation. Restart replays a response or falls back on an uncertain send, unless the associated ledger row confirms an expired unsent reservation. S5G binds job, trial, source bytes and contract. S6I saves the validated candidate before installation and the repaired flag. |
+| P1 frozen DS4 reconciliation | Yes | `adeb312` | `test_old_teacher_reservation_after_policy_change` | Waiting step skipped / hold cancelled and any started sibling adopted | Covers four finished students, a reserved teacher, and both the presence and absence of a legacy sibling with start evidence. Frozen reconciliation runs under the item lock with submission disabled. The test makes any invocation of the launcher fail. |
+| P1 launcher readiness spend outside review allowance | Documented from review evidence | `906605d` | `test_review_cap_documents_launcher_prices` | Cap declaration omitted exclusion / exclusion and dollar amounts match configured prices | Documentation-only production change. Launcher behavior comes from the review and supplied retry/token limits. The regression checks the config comment and cost calculation offline. |
+| P2 invalid pool index persists after repair | Yes | `65d081e` | `test_invalid_index_recovers_after_validated_rebuild` | Index still disabled after repair / indexed owner returned | A directory at the marker path forces a real publication error. Rebuild scans under the writer lock, checks every required marker, publishes readiness and only then clears the sentinel. |
+| P2 stopped spec model suppresses S5G | Yes | `702731f` | `test_stopped_spec_model_ingests_finished_job` | Both completed jobs skipped before ingestion / valid job advances, invalid job defers its fresh call | A stopped spec model allows polling and receipt replay. Deferring a fresh send creates no attempt journal and consumes no repair call. |
+
+## Review allowance and launcher cost
+
+`budget.item_review_usd_cap` covers admitted review agent and Harbor trial spend. Each launched job can also incur the external launcher's readiness ping. At the repository’s default Opus rates of $5 per million input tokens and $25 per million output tokens, six tries at four output tokens each cost at most **$0.000600 in output per job**, plus **$0.000005 per billed input token**. For a fixed ping of *I* billed input tokens per try, the six-try worst case is **$0.000600 + $0.000030 × I**. The four-token limit bounds output. An exact all-in dollar figure requires the billed input length including message framing. The launcher and actual provider billing were outside this offline check. See `gen/src/tbsgen/config.py` (pricing and cap declaration), `calib.apply_review_budget`, and the launcher lines cited in `REVIEW-3.md`.
+
+## Configuration
+
+Round 3 adds no keys and changes no defaults. The [round-2 configuration table](perf-round2-review-fixes.md) still applies. The two paid repairs default off, as does pool indexing. Frozen teacher reconciliation uses the existing opt-in DS4 policy changes. The inventory freshness fix applies with unchanged config.
+
+## Full offline suite
+
+**2,249 passed, 35 skipped, zero failures in 687.07 seconds (11m 27s).** The tested source tree is `702731f`. The run used the requested interpreter, clone-local temp directory, single-threaded BLAS/OMP, `tests --ignore=tests/test_integration.py`, and `-m 'not docker and not live'`. A seccomp filter blocked non-Unix sockets in pytest and its subprocesses. The complete output is in `.tmp/round3-final.log`.
+
+Both known browser timing tests passed in the full run. A separate offline run of those two tests on the clone-local base archive reproduced the login-to-challenge timeout at line 726 and passed the STOP test. The browser implementation and test file in that archive match the Git blobs at `2bc9be9`.

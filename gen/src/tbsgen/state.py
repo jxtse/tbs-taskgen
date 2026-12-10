@@ -34,11 +34,69 @@ STAGES = ["S1", "S2a", "S2", "S3", "S3b", "S3c", "S4", "S4c", "S5", "S5G", "S6I"
 TERMINAL = {"done", "dropped", "parked"}
 
 
-def write_json(path: Path, obj, atomic: bool = True):
+_ACTIVE_SLOT_STATES = frozenset({"reserved", "launched", "remote_unknown"})
+
+
+def mark_pool_active(root: Path, item_id: str) -> None:
+    """Record an item in `<run>/.pool-active/<item_id>` so pool occupancy scans stay O(active)."""
+    if not item_id or item_id.startswith(".") or "/" in item_id or "\\" in item_id:
+        return
+    idx = Path(root) / ".pool-active"
+    idx.mkdir(parents=True, exist_ok=True)
+    try:
+        marker = idx / item_id
+        with marker.open("a"):
+            os.utime(marker, None)
+    except OSError:
+        # Keep admissions on the canonical records after an index I/O error.
+        # If even this fails, abort publication before replacing the job record.
+        (idx / ".invalid").touch()
+
+
+@contextlib.contextmanager
+def pool_index_lock(root):
+    with (root / ".pool-index.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _active_item_dir(path: Path, obj) -> Path | None:
+    """Maintain `<run>/.pool-active/<item_id>` before replacing a job record with an active slot."""
+    name = path.name
+    if name not in ("run.json", "runs.json"):
+        return
+    parent = path.parent
+    if name == "run.json":
+        if parent.name not in ("S4c", "S5G") or not isinstance(obj, dict):
+            return
+        if obj.get("state") not in _ACTIVE_SLOT_STATES:
+            return
+    else:
+        if parent.name not in ("calib", "review") or not isinstance(obj, list):
+            return
+        if not any(isinstance(r, dict) and r.get("outcome") is None for r in obj):
+            return
+    item_dir = parent.parent
+    if item_dir.parent.name != "items":
+        return
+    return item_dir
+
+
+def write_json(path: Path, obj, atomic: bool = True, *, pool_index=False):
     path.parent.mkdir(parents=True, exist_ok=True)
+    item = _active_item_dir(path, obj)
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=str))
-    os.replace(tmp, path) if atomic else tmp.rename(path)
+    if item and not pool_index:
+        # Lock-free writers permanently fence off both bootstrap and indexed reads.
+        unaware = item.parent.parent / ".pool-index-unaware"
+        if not unaware.exists():
+            unaware.touch()
+        item = None
+    with pool_index_lock(item.parent.parent) if item else contextlib.nullcontext():
+        if item and (item.parent.parent / ".pool-active").is_dir():
+            mark_pool_active(item.parent.parent, item.name)
+        os.replace(tmp, path) if atomic else tmp.rename(path)
 
 
 def read_json(path: Path, default=None):
@@ -94,6 +152,7 @@ class Item:
     root: Path
     item_id: str
     state: dict = field(default_factory=dict)
+    pool_index: bool = False
 
     @property
     def dir(self) -> Path:
@@ -208,12 +267,13 @@ def item_lock(it, deadline=None):
 
 
 class Store:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, pool_index=False):
+        self.pool_index = pool_index
         self.root = Path(root).resolve()
         (self.root / "items").mkdir(parents=True, exist_ok=True)
 
     def item(self, item_id: str) -> Item:
-        return Item(self.root, item_id).load()
+        return Item(self.root, item_id, pool_index=self.pool_index).load()
 
     def items(self, *, invalid: list[Item] | None = None) -> list[Item]:
         items = []

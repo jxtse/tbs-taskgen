@@ -74,14 +74,48 @@ def run_remote(cfg: dict, mounts: list[tuple], cmd: str, timeout: int, name: str
     import shlex
     sb = cfg["sandbox"]
     host, base = sb.get("host"), sb.get("remote_dir")
-    if not host or not base:
+    local_mounts = bool(sb.get("local_mounts"))
+    if not host or (not local_mounts and not base):
         raise ValueError("sandbox.backend=ssh needs sandbox.host and sandbox.remote_dir")
-    rd = f"{base.rstrip('/')}/{name}"
     t0 = time.time()
+    user = "0:0" if root else "$(id -u):$(id -g)"
+    dargs = ["docker", "run", "--rm", "--name", name, "--network", "none", "--cpus", str(sb["cpus"]),
+             "--memory", sb["memory"], "--memory-swap", sb["memory"], "--pids-limit", str(sb["pids"]),
+             "-e", "HOME=/tmp", "-e", f"OMP_NUM_THREADS={_threads(sb)}", "-e", f"OPENBLAS_NUM_THREADS={_threads(sb)}",
+             "-e", "MPLCONFIGDIR=/tmp"]
+    if image and image.startswith(("tbsgen-task:", "sha256:")):
+        dargs.append("--pull=never")
+    env = f"DOCKER_CONFIG={shlex.quote(sb['docker_config'])} " if sb.get("docker_config") else ""
+
+    if local_mounts:
+        # Shared local filesystem (e.g. loopback tbs-local): bind-mount directly without rsync or a 2nd container.
+        margs = []
+        rw_dsts = []
+        for src, dst, mode in mounts:
+            src_p = Path(src).resolve()
+            margs += ["-v", f"{src_p}:{dst}:{mode}"]
+            if mode == "rw":
+                rw_dsts.append(dst)
+        run_cmd = cmd
+        if root and rw_dsts:
+            # Make root-created files inside rw mounts (e.g. /logs/verifier) removable by the host user before exit.
+            ch = " ".join(shlex.quote(d) for d in rw_dsts)
+            run_cmd = f"({cmd}); __tbs_rc=$?; chmod -R a+rwX {ch} 2>/dev/null || true; exit $__tbs_rc"
+        line = (" ".join(shlex.quote(a) for a in dargs) + f" --user {user} " +
+                " ".join(shlex.quote(a) for a in margs) + f" {shlex.quote(image or sb['image'])} bash -lc {shlex.quote(run_cmd)}")
+        r = sh(_ssh(host) + [f"{env}timeout -k 30 {int(timeout) + 30} {line}"], timeout + 120)
+        if r["rc"] != 0:
+            sh(_ssh(host) + [f"{env}docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true"], 60)
+        r["sec"] = round(time.time() - t0, 2)
+        r["remote"] = host
+        return r
+
+    rd = f"{base.rstrip('/')}/{name}"
     r = sh(_ssh(host) + [f"mkdir -p {shlex.quote(rd)}"], 60)
     if r["rc"] != 0:
         return dict(rc=-1, out="", err="ssh mkdir failed: " + r["err"], sec=round(time.time() - t0, 2))
     margs = []
+    rw_dsts = []
     for i, (src, dst, mode) in enumerate(mounts):
         src = Path(src).resolve()
         sub = f"{rd}/m{i}"
@@ -93,18 +127,12 @@ def run_remote(cfg: dict, mounts: list[tuple], cmd: str, timeout: int, name: str
             sh(_ssh(host) + [f"rm -rf {shlex.quote(rd)}"], 120)
             return dict(rc=-1, out="", err=f"rsync to {host} failed: {r['err'][-300:]}", sec=round(time.time() - t0, 2))
         margs += ["-v", f"{sub}:{dst}:{mode}"]
-    user = "0:0" if root else "$(id -u):$(id -g)"
-    dargs = ["docker", "run", "--rm", "--name", name, "--network", "none", "--cpus", str(sb["cpus"]),
-             "--memory", sb["memory"], "--memory-swap", sb["memory"], "--pids-limit", str(sb["pids"]),
-             "-e", "HOME=/tmp", "-e", f"OMP_NUM_THREADS={_threads(sb)}", "-e", f"OPENBLAS_NUM_THREADS={_threads(sb)}",
-             "-e", "MPLCONFIGDIR=/tmp"]
-    if image and image.startswith(("tbsgen-task:", "sha256:")):
-        dargs.append("--pull=never")
+        if mode == "rw":
+            rw_dsts.append(dst)
     line = (" ".join(shlex.quote(a) for a in dargs) + f" --user {user} " +
             " ".join(shlex.quote(a) for a in margs) + f" {shlex.quote(image or sb['image'])} bash -lc {shlex.quote(cmd)}")
     # rw mounts are written by container users other than the ssh user: make them writable for everyone
     prep = " ".join(f"chmod -R a+rwX {shlex.quote(f'{rd}/m{i}')};" for i, (_, _, m) in enumerate(mounts) if m == "rw")
-    env = f"DOCKER_CONFIG={shlex.quote(sb['docker_config'])} " if sb.get("docker_config") else ""
     r = sh(_ssh(host) + [f"{prep} {env}timeout -k 30 {int(timeout) + 30} {line}"], timeout + 120)
     sh(_ssh(host) + [f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1; "
                      f"docker run --rm -v {shlex.quote(rd)}:/x {shlex.quote(sb.get('cleanup_image') or sb['image'])} chmod -R a+rwX /x "

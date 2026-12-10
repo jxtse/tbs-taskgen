@@ -810,7 +810,7 @@ def test_model_reservation_entry_points():
                 send = next(kw.value for kw in call.keywords if kw.arg == "send")
                 sites.append((path.name, ast.unparse(send)))
     assert sorted(sites) == [("budget.py", "send"), ("calib.py", "send"), ("codeagent.py", "send"),
-                             ("models.py", "self.real"), ("screen_jev.py", "True"), ("smoke.py", "True"),
+                             ("models.py", "self.real or reservation_key is not None"), ("screen_jev.py", "True"), ("smoke.py", "True"),
                              ("stages_b.py", "True")]
 
 
