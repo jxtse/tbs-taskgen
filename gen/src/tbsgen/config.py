@@ -310,6 +310,30 @@ DEFAULTS: dict[str, Any] = {
         # already placed earlier in that target is moved behind the others (method near-duplicates); 0 disables
         "similar_title_jaccard": 0.5,
     },
+    # ---------------------------------------------------------------- automatic retry (retry.py)
+    # Transient failures are retried automatically instead of waiting for a human: a class per failure kind, each
+    # with a backoff schedule, an attempt budget and a cost kind (a "paid" attempt spends model money and is capped
+    # per day; "free" attempts only re-run local work).  Classes: calib_prepare (S9 environment hook), review_infra
+    # (S9R review with no verdict), model_error (S5/S6A/S6M/S6C/S8 endpoint server / stream / network / empty),
+    # code_launch (S4c / S5G launch never started), code_fetch (S3c code download), code_host (S3b host unavailable).
+    # Deterministic failures (spec_invalid, gates, repair_limit, review:drop / human / invalid, item_*_usd_cap,
+    # s5g_budget_exhausted) and operator decisions (budget:*, diversity:*, label:*, parked:*) are never retried;
+    # fulltext_unavailable and remote_unknown are known but owned by the fetch queue / the remote reconciliation.
+    # A class's counter resets when the item reaches another stage; after its attempt budget it parks once with
+    # auto_retry_exhausted:<class>: <reason>.
+    "retry": {
+        "enabled": True,
+        "sweep_interval_s": 300,             # Pipeline.run sweeps at most this often; `tbsgen retry` forces a sweep
+        "max_paid_per_day": 50,              # attempts that spend model money, per UTC+8 day
+        "classes": {                         # per-class overrides, e.g. {model_error = {max_attempts = 2}}
+            # "calib_prepare": {"enabled": True, "max_attempts": 3, "backoff": [600, 1800, 7200]},
+            # "review_infra": {"max_attempts": 2, "backoff": [1800, 7200, 21600]},
+            # "model_error": {"max_attempts": 4, "backoff": [600, 1800, 7200, 21600]},
+            # "code_launch": {"max_attempts": 3, "backoff": [600, 1800, 7200]},
+            # "code_fetch": {"max_attempts": 2, "backoff": [1800, 7200, 21600]},
+            # "code_host": {"max_attempts": 3, "backoff": [600, 3600, 21600]},
+        },
+    },
     # ---------------------------------------------------------------- code-grounded generation
     # Tasks are built from the paper AND its authors' published code (decision 2026-11-11).  grounded=true:
     # S1 -> S2a (code signal, no download quota) -> S2 -> S3 (full text) -> S3b (own code confirmed on its host)

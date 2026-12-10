@@ -2228,7 +2228,8 @@ def _s9r(P, it):
         return it.advance("S9R", "S10", label=label)
     # a run the model relay refused at its preflight is no attempt and uses up no retry (calib.relay_preflight_refused)
     n_infra = sum(1 for r in runs if r.get("outcome") == "infra" and not r.get("preflight_refused")
-                  and not r.get("obsolete_probe_review") and not r.get("obsolete_probe_job"))
+                  and not r.get("obsolete_probe_review") and not r.get("obsolete_probe_job")
+                  and not r.get("retry_reopened"))
     n_invalid = sum(1 for r in runs if r.get("outcome") == "invalid")
     if n_infra + n_invalid > int(rv.get("infra_retries", 2)):
         if n_invalid:

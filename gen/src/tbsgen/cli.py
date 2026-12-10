@@ -7,6 +7,9 @@
   tbsgen resume  --run DIR [--only ID,..] [--stage S9,..] [--reason budget:,model:]
                                                                  re-activate paused items (default reasons budget:/model:);
                                                                  --only / --stage / --reason narrow which ones
+  tbsgen retry   --run DIR [--dry-run] [--only ID,..]            one automatic-retry sweep now (classes and backoff in
+                                                                 the retry section; run already sweeps every
+                                                                 retry.sweep_interval_s)
   tbsgen status  --run DIR
   tbsgen report  --run DIR [--day YYYY-MM-DD | --throughput [--days N] | --prereview]
   tbsgen ledger  --run DIR                                       spend summary (all days)
@@ -87,7 +90,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("ingest", "run", "resume", "status", "report", "ledger", "diversity", "breaker", "calib-ingest", "ping", "reset",
                  "harbor-local", "fetch", "remote", "fulltext", "calib", "taskimage", "requeue-image", "review", "regate", "harden", "variant",
-                 "smoke", "harden-reclassify", "harden-cancel"):
+                 "smoke", "harden-reclassify", "harden-cancel", "retry"):
         s = sub.add_parser(name)
         s.add_argument("--run", required=True)
         s.add_argument("--config", default=None)
@@ -110,6 +113,9 @@ def main(argv=None):
             s.add_argument("--stage", default="", help="STAGE[,STAGE]: just items paused at these stages")
             s.add_argument("--reason", default=",".join(DEFAULT_RESUME_REASONS),
                            help="reason prefixes (comma-separated)")
+        if name == "retry":
+            s.add_argument("--dry-run", action="store_true", help="report what is due; change nothing")
+            s.add_argument("--only", default="", help="ID[,ID]: just these items")
         if name == "taskimage":
             s.add_argument("action", choices=["gc"])
             s.add_argument("--dry-run", action="store_true")
@@ -324,6 +330,10 @@ def main(argv=None):
         print(json.dumps(dict(item=a.item, round=rnd, task=str(out))))
     elif a.cmd == "status":
         print(json.dumps(P.status(), indent=1, ensure_ascii=False))
+    elif a.cmd == "retry":
+        from . import retry
+        out = retry.sweep(P, dry_run=a.dry_run, only=_ids(a.only), force=True)
+        print(json.dumps(dict(retry=out, summary=retry.summary(P)), indent=1, ensure_ascii=False))
     elif a.cmd == "report":
         print(json.dumps(throughput(P, a.days), indent=1) if a.throughput else daily_report(P, a.day))
     elif a.cmd == "ledger":
