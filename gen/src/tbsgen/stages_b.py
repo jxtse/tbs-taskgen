@@ -495,16 +495,18 @@ def _regate(P, it, reason, recalibrate, report_id=None):
                pkg_sha=old_sha, calib_epoch=st.get("calib_epoch", 0), label=st.get("calib_label"))
     if report_id:
         rec["probe_report_id"] = report_id
-        st.pop("repair_from", None)
-        st.pop("regen_6c", None)
+        if packaged or st.get("thresholds_locked"):
+            st.pop("repair_from", None)
+            st.pop("regen_6c", None)
         st["gates_attempt"] = None
     st.setdefault("regates", []).append(rec)
     if not st.get("thresholds_locked") or not st.get("revision_data_hash"):
         st["revision_data_hash"] = review.pkg_data_hash(it.p("pkg")) if packaged else None
     if packaged and not st.get("thresholds_locked"):
         st["locked_tree_sha"] = _baseline_locked_tree_sha(it, old_sha)
-    st["thresholds_locked"] = True
-    st["post_regate"] = True
+    if packaged or st.get("thresholds_locked"):
+        st["thresholds_locked"] = True
+        st["post_regate"] = True
     rescore = (P.cfg.get("review") or {}).get("rescore_scoring_only", True)
     defer_archive = (packaged and not recalibrate and not rescore
                      and _regate_timeout_candidate(P.cfg, it.p("pkg")))

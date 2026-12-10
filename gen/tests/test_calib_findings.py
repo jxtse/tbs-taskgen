@@ -358,3 +358,31 @@ def test_frontier_manifest_counts_teacher_infra(tmp_path, monkeypatch):
     assert record["frontier"]["teacher_runs"] == 3
     assert record["frontier"]["teacher_infra"] == 1
     assert len(record["calib_runs"]) == 6
+
+
+def test_unpublished_regate_preserves_s8_repair(tmp_path, monkeypatch):
+    P = pipeline(tmp_path)
+    it = item(P, "S8", "active", "")
+    it.state.update(repair_from="gates:reference", regen_6c=True, repair_rounds=1)
+    it.save()
+    write_json(it.p("thresholds.json"), {"thresholds": {}})
+    write_json(it.p("gates/attempt-2.json"), dict(attempt=2, ok=False, probe_policy_version=2, blocking=["reference"]))
+    assert stages_b.migrate_probe_report(P, it)
+    assert it.state["regen_6c"] and it.state["repair_from"] == "gates:reference"
+    assert it.state["gates_attempt"] is None
+    it.goto("S7", "remeasured")
+    write_json(it.p("_spec/spec.json"), {"depgraph": {}})
+    monkeypatch.setattr(stages_b.gates, "run_gates", lambda *_: dict(ok=False, blocking=["reference"]))
+    stages_b.s7(P, it)
+    assert it.state["stage"] == "S8"
+
+    class OrdinaryRepair(Exception):
+        pass
+    def client(role):
+        assert role == "repair"
+        raise OrdinaryRepair
+    monkeypatch.setattr(P, "client", client)
+    with pytest.raises(OrdinaryRepair):
+        stages_b.s8(P, it)
+    assert it.state["repair_rounds"] == 1
+

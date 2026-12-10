@@ -28,7 +28,9 @@ def test_unpacked_migration_then_first_package_repairs_timeout(tmp_path):
     pipeline, it, _ = _setup(tmp_path, "run_solution(900)")
     assert not it.p("pkg").exists()
     assert _upgrade_from(stages_b).migrate_probe_report(pipeline, it)
-    assert it.load().state["stage"] == "S6A_run" and it.state["thresholds_locked"]
+    assert it.load().state["stage"] == "S6A_run"
+    if not os.getenv("TBSGEN_UPGRADE_FROM_SRC"):
+        assert not it.state.get("thresholds_locked")
     assert it.state["revision_data_hash"] is None and it.state["regates"][-1]["pkg_sha"] is None
     # Supply the passing S7 report and verifier log for the migrated item.
     write_json(it.p("gates/attempt-1.json"), dict(attempt=1, gates={}, probe_policy_version=gates.PROBE_POLICY_VERSION))

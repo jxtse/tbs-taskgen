@@ -1404,7 +1404,10 @@ def test_legacy_report_regates_once_without_spend(tmp_path, stage, status):
     assert (it.state["stage"], it.state["status"]) == ("S6A_run", "active")
     [record] = it.state["regates"]
     assert record["probe_report_id"] and record["reason"] == "probe_policy_migration"
-    assert it.state["thresholds_locked"] and "repair_from" not in it.state
+    if stage in ("S8", "PKG"):
+        assert not it.state.get("thresholds_locked") and it.state["repair_from"] == "gates:coverage"
+    else:
+        assert it.state["thresholds_locked"] and "repair_from" not in it.state
     assert it.state["attempts"] == {"S7": 4, "S5G": 2}
     assert it.state["repair_rounds"] == 2 and it.state["review_revisions"] == 1
     assert P.item_cost(iid) == before and _runs(P, iid, "review") == []
