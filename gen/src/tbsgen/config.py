@@ -732,12 +732,11 @@ def _merge(a: dict, b: dict) -> dict:
 def load_config(path: str | Path | None = None, overrides: dict | None = None) -> dict:
     cfg = copy.deepcopy(DEFAULTS)
     settings = {}
-    if path:
+    if path is not None:
         p = Path(path)
-        if p.exists():
-            settings = tomllib.loads(p.read_text())
-            cfg = _merge(cfg, settings)
-            cfg["config_path"] = str(p.resolve())
+        settings = tomllib.loads(p.read_text())
+        cfg = _merge(cfg, settings)
+        cfg["config_path"] = str(p.resolve())
     if overrides:
         cfg = _merge(cfg, overrides)
     # [concurrency] is documented in DEFAULTS but is only *in force* when the run's TOML (or an override) sets it:

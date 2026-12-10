@@ -79,6 +79,11 @@ from .stages import reset_id
 from .state import read_json, write_json
 
 
+def _run_config(a):
+    default = Path(a.run) / "config.toml"
+    return a.config if a.config is not None else default if default.exists() else None
+
+
 def _pipeline(a, overrides=None) -> Pipeline:
     ov = {"run": {"root": a.run}}
     if overrides:
@@ -237,6 +242,8 @@ def main(argv=None):
         return _ping(a)
     if a.cmd == "smoke":
         return _smoke(a)
+    if a.config is not None and (a.cmd == "diversity" or (a.cmd == "report" and a.prereview)):
+        load_config(a.config)
     if a.cmd == "report" and a.prereview:
         if a.day or a.throughput:
             ap.error("--prereview cannot be combined with --day or --throughput")
@@ -250,7 +257,7 @@ def main(argv=None):
         return 0
     if a.cmd == "taskimage":
         from . import taskimage
-        cfg = load_config(a.config or Path(a.run) / "config.toml", {"run": {"root": a.run}})
+        cfg = load_config(_run_config(a), {"run": {"root": a.run}})
         print(json.dumps(taskimage.gc(cfg, dry_run=a.dry_run), indent=2))
         return 0
     if a.cmd == "fetch":
@@ -730,7 +737,7 @@ def _ping(a):
 def _smoke(a):
     """Preflight the run's environment (`tbsgen smoke`); no production item is touched."""
     from . import smoke
-    cfg = load_config(a.config or Path(a.run) / "config.toml", {"run": {"root": a.run}})
+    cfg = load_config(_run_config(a), {"run": {"root": a.run}})
     rep = smoke.run_smoke(cfg, stage_job_flag=a.stage_job, max_usd=a.budget_usd, skip=a.skip,
                           dry_run=a.dry_run, base_image=a.base_image, timeout=a.timeout,
                           stage_job_timeout=a.stage_job_timeout)

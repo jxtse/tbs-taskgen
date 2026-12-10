@@ -16,3 +16,9 @@ def test_ds4_config_bounds(key, value):
 
 def test_worker_groups_cover_handlers():
     assert set(HANDLERS) <= set.union(*STAGE_GROUPS.values())
+
+
+@pytest.mark.parametrize("command", [["status"], ["diversity"], ["report", "--prereview"]])
+def test_missing_explicit_config(tmp_path, command):
+    with pytest.raises(FileNotFoundError):
+        cli.main([*command, "--run", str(tmp_path), "--config", str(tmp_path / "missing.toml")])
