@@ -1652,3 +1652,20 @@ def test_reference_thresholds_on_second_seed(tmp_path, monkeypatch, wired_gates)
 
 def test_pre_threshold_gate_report_is_stale():
     assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v2", "ok": True})
+
+
+def test_baseline_thresholds_on_second_seed(tmp_path, monkeypatch, wired_gates):
+    cfg, spec, _, _ = wired_gates
+    cfg["gen"]["seeds"] = [0, 1]
+    expected = {m["name"]: dict(direction="<=", threshold=1) for m in spec["metrics"]}
+    original = runner.test
+
+    def verifier(*args):
+        result = original(*args)
+        if args[-1] == "mid1":
+            result["metrics"][0]["threshold"] = 2
+        return result
+
+    monkeypatch.setattr(runner, "test", verifier)
+    rep = gates.run_gates(cfg, tmp_path, spec, expected, 1)
+    assert "runtime_thresholds" in rep["blocking"]

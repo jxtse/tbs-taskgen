@@ -365,12 +365,13 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
             if s == seeds[0] and tag == "ref":
                 sd[tag]["verifier"] = {k: t[k] for k in ("out", "err", "metrics") if k in t}
         ref = sd["ref"]
-        observed = {(m.get("name"), m.get("direction"), m.get("threshold"))
-                    for m in ref["metrics"] if not m.get("aux")}
-        if observed != expected:
-            ok["runtime_thresholds"] = False
-            det.setdefault("runtime_thresholds", {})[s] = dict(expected=list(sorted(expected, key=str)),
-                                                               observed=list(sorted(observed, key=str)))
+        for tag, arm in sd.items():
+            observed = {(m.get("name"), m.get("direction"), m.get("threshold"))
+                        for m in arm["metrics"] if not m.get("aux")}
+            if not observed <= expected or (tag == "ref" and observed != expected):
+                ok["runtime_thresholds"] = False
+                det.setdefault("runtime_thresholds", {}).setdefault(s, {})[tag] = dict(
+                    expected=sorted(expected, key=str), observed=sorted(observed, key=str))
         ok["oracle"] &= ref["passed"] and ref["solve_rc"] == 0
         ok["nop"] &= not sd["nop"]["passed"]
         ok["naive"] &= (not sd["naive"]["passed"]) and sd["naive"]["n_failed"] >= cfg["gates"]["naive_fail_min"]
