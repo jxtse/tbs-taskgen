@@ -276,7 +276,7 @@ def _reopen_review(it, round_no: int | None) -> int:
         rec["retry_reopened"] = True
         changed += 1
     if changed:
-        write_json(path, runs)
+        write_json(path, runs, pool_index=it.pool_index)
     return changed
 
 

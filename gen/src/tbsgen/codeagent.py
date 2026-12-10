@@ -589,7 +589,7 @@ def recover_legacy_agent_call(it, kind, rec, conf, ledger):
     call = ledger.adopt_legacy_agent_call(key, it.item_id, kind, model, rec["ts"])
     if call is not None:
         rec.update(state="reserved", model=model, reservation_key=key, ledger_call=call)
-        write_json(it.p(kind, "run.json"), rec)
+        write_json(it.p(kind, "run.json"), rec, pool_index=it.pool_index)
 
 
 def read_agent_run(cfg, it, kind):
@@ -631,7 +631,7 @@ def _fail_launch(cfg, it, kind, rec, ledger):
         rec["ledger_call"] = ledger.cancel_unstarted_job(
             recp.parent.parent.name, recp.parent.name, rec.get("reservation_key"), rec.get("ledger_call"),
             "not_launched", rec["error"])
-    write_json(recp, rec)
+    write_json(recp, rec, pool_index=it.pool_index)
     return rec
 
 
@@ -642,7 +642,7 @@ def _confirm_launch(cfg, it, kind, rec, ledger):
     if not started:
         return _fail_launch(cfg, it, kind, rec, ledger)
     del rec["confirm_launch_after"]
-    write_json(it.p(kind, "run.json"), rec)
+    write_json(it.p(kind, "run.json"), rec, pool_index=it.pool_index)
     return rec
 
 
@@ -796,7 +796,7 @@ def reconcile_remote_agent(cfg, it, kind, rec, ledger):
     rec.setdefault("model", stage_model(cfg, kind))
     rec.setdefault("task", str(it.p(kind, "task").resolve()))
     rec.setdefault("reservation_key", json.dumps([it.item_id, kind, rec["job_name"]]))
-    return calib.reconcile_remote(cfg, rec, ledger, lambda r: write_json(it.p(kind, "run.json"), r))
+    return calib.reconcile_remote(cfg, rec, ledger, lambda r: write_json(it.p(kind, "run.json"), r, pool_index=it.pool_index))
 
 
 def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, extra: dict | None = None,
@@ -817,7 +817,7 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
         (d / "job.json").write_text(json.dumps(conf, indent=1))
         if ledger is not None:
             rec["reservation_key"] = json.dumps([it.item_id, kind, conf["job_name"]])
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
     else:
         recover_legacy_agent_call(it, kind, rec, conf, ledger)
     model = conf["agents"][0]["model_name"]
@@ -827,8 +827,8 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             return None
         if not rec.get("reservation_key"):
             rec["reservation_key"] = json.dumps([it.item_id, kind, conf["job_name"]])
-            write_json(recp, rec)
-        return ledger.reserve_job(rec, lambda r: write_json(recp, r), model, kind, it.item_id, float(est_usd),
+            write_json(recp, rec, pool_index=it.pool_index)
+        return ledger.reserve_job(rec, lambda r: write_json(recp, r, pool_index=it.pool_index), model, kind, it.item_id, float(est_usd),
                                   send=send, adopt_started=adopt_started)
 
     if calib.remote_job(rec, ledger) and rec["state"] not in ("finished", "launch_failed"):
@@ -843,10 +843,10 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             if not rec.get("ledger_call"):
                 rec["ledger_call"] = reserve_job(adopt_started=True)
                 rec["state"] = "reserved"
-                write_json(recp, rec)
+                write_json(recp, rec, pool_index=it.pool_index)
             rec.pop("confirm_launch_after", None)
             rec["state"] = "launched"
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         if rec.get("launch_attempted"):
             return _fail_launch(cfg, it, kind, rec, ledger)
@@ -854,7 +854,7 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
         rec["ledger_call"] = reserve_job()
         rec["model"] = model
         rec["state"] = "reserved"
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
     if reserve_only:
         return rec
     if rec["state"] == "reserved":
@@ -870,19 +870,19 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             rec.update(state="launch_failed", error="code.agent_harbor_root / agent_launcher not set")
             if ledger is not None and rec.get("ledger_call"):
                 ledger.settle(rec["ledger_call"], 0.0, status="error", kind="not_launched", note=rec["error"])
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         inner = (f"cd {shlex.quote(root)} && env -u PYTHONPATH -u VIRTUAL_ENV ./{launcher} run "
                  f"{shlex.quote(rec['config'])} > {shlex.quote(str(log))} 2>&1; echo $? > {shlex.quote(str(log))}.exit")
         inner = calib.permit_command(rec, d, inner)
         rec.update(launch_attempted=time.time(), log=str(log), tmux=conf["job_name"][-60:], remote_route=remote_route)
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
         if on_launch_intent:
             on_launch_intent(rec)
         call = reserve_job(send=True)
         if call != rec.get("ledger_call"):
             rec["ledger_call"] = call
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
         try:
             r = subprocess.run([tmux_bin, "new-session", "-d", "-s", rec["tmux"], "bash", "-lc",
                                 inner], capture_output=True, text=True, timeout=60)
@@ -900,10 +900,10 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
             if started is False:
                 return _fail_launch(cfg, it, kind, rec, ledger)
             if started is None:
-                write_json(recp, rec)
+                write_json(recp, rec, pool_index=it.pool_index)
                 return rec
         rec["state"] = "launched"
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
     return rec
 
 
@@ -949,7 +949,7 @@ def poll_agent(cfg: dict, it, kind: str, ledger) -> dict | None:
                        error=Path(rec["log"]).read_text(errors="replace")[-400:] if Path(rec["log"]).exists() else "")
             if ledger is not None and rec.get("ledger_call"):
                 ledger.settle(rec["ledger_call"], 0.0, status="error", kind="not_launched", note=rec["error"][:300])
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         if exitf.exists() and time.time() - exitf.stat().st_mtime > 300:
             verdict = failclass.classify(jd, rec)
@@ -964,7 +964,7 @@ def poll_agent(cfg: dict, it, kind: str, ledger) -> dict | None:
             if ledger is not None and rec.get("ledger_call"):
                 ledger.settle(rec["ledger_call"], usd, status="error", kind=kind,
                               note=f"job ended without result.json ({failclass.note(verdict)})")
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
             return rec
         return None
     return collect_agent(cfg, recp, rec, ledger)
@@ -1007,7 +1007,7 @@ def collect_agent(cfg, recp, rec, ledger):
         ledger.settle(rec["ledger_call"], usd, status="ok" if not exc else "error",
                       kind=kind, usage=usage, note=f"{recp.parent.name} agent {rec['job_name']}")
     archive_run_marker(rec)
-    write_json(recp, rec)
+    write_json(recp, rec, pool_index=cfg["run"].get("pool_index", False))
     return rec
 
 

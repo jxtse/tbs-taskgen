@@ -416,7 +416,7 @@ def finish_job_stage(P, it, status, reason, **info):
             if call is not None:
                 agent["ledger_call"] = call
             agent.update(state="cancelled_unstarted", not_started=True, cost_usd=0.0, cost_kind="cancelled_unstarted")
-            write_json(path, agent)
+            write_json(path, agent, pool_index=it.pool_index)
     for job_stage_name, save in (("S9R", _save_review), ("S9", _save_run)):
         for rec in _job_runs(P.cfg, it, job_stage_name):
             if _unstarted(rec):
@@ -929,7 +929,7 @@ def pkg(P, it):
             for run in cohort:
                 run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
             if cohort:
-                write_json(it.p("calib", "runs.json"), runs)
+                write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
         it.state.pop("rescore_pending", None)
     it.state.pop("locked_tree_sha", None)
     it.state.pop("thresholds_locked", None)     # a review revision's lock ends with the new package
@@ -1052,7 +1052,7 @@ def _rescore_pending(P, it):
                 if run.get("outcome") not in ("pass", "fail", "infra"):
                     continue
                 run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
-            write_json(it.p("calib", "runs.json"), runs)
+            write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
         if not res["keep"]:
             _archive_calibration(it)
             it.state.pop("calib_label", None)
@@ -1204,7 +1204,7 @@ def _save_run(it, rec):
             break
     else:
         runs.append(rec)
-    write_json(it.p("calib", "runs.json"), runs)
+    write_json(it.p("calib", "runs.json"), runs, pool_index=it.pool_index)
 
 
 def _finish_unkept_label(P, it, label):
@@ -1822,7 +1822,7 @@ def _resolve_remote_agent(P, it, stage, job, synced, ended_without_result, remot
                            failure_class=verdict.kind, error_signature=verdict.signature,
                            error_signature_short=verdict.short)
                 calib.archive_run_marker(rec)
-                write_json(path, rec)
+                write_json(path, rec, pool_index=it.pool_index)
             else:
                 _check_remote_not_started(P, jd, rec, force_local_gone)
                 rec["ledger_call"] = P.ledger.cancel_unstarted_job(
@@ -1830,7 +1830,7 @@ def _resolve_remote_agent(P, it, stage, job, synced, ended_without_result, remot
                     rec.get("ledger_call"), "not_launched")
                 calib.archive_run_marker(rec)
                 rec.update(state="launch_failed", not_started=True, cost_kind="not_launched", cost_usd=0.0)
-                write_json(path, rec)
+                write_json(path, rec, pool_index=it.pool_index)
         elif rec.get("state") not in ("launch_failed", "finished"):
             raise ValueError(f"no remote_unknown run named {job} for this item")
         if rec.get("not_started"):
@@ -2444,7 +2444,7 @@ def _save_review(it, rec):
             break
     else:
         runs.append(rec)
-    write_json(it.p("review", "runs.json"), runs)
+    write_json(it.p("review", "runs.json"), runs, pool_index=it.pool_index)
 
 
 def s9r(P, it):

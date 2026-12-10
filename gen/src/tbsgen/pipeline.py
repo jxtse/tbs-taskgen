@@ -115,7 +115,7 @@ class Pipeline:
         if not root:
             raise ValueError("cfg.run.root is required")
         self.cfg = cfg
-        self.store = Store(root)
+        self.store = Store(root, pool_index=cfg["run"].get("pool_index", False))
         self.ledger = Ledger(Path(root) / "ledger.sqlite", cfg, init_deadline=init_deadline)
         migrate_manual_commands(self.store, cfg.get("config_path"), deadline=init_deadline)
         self._clients = dict(clients or {})

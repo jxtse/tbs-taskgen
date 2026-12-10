@@ -240,6 +240,8 @@ def _index_ready_fresh(idx: Path) -> bool:
 
 def _bootstrap_index(P, dirs: list[Path], calib_occupied_items: set[str], agent_active_items: set[str]) -> None:
     """Populate `<run>/.pool-active/` after a full scan so subsequent checks stay O(active)."""
+    if (Path(P.store.root) / ".pool-index-unaware").exists():
+        return
     idx = _index_dir(P)
     try:
         idx.mkdir(parents=True, exist_ok=True)
@@ -266,7 +268,7 @@ def _unresolved(item):
 
 def active_item_ids(P) -> list[str] | None:
     """Active item ids from `<run>/.pool-active/` when the index is ready and fresh, else None (full scan)."""
-    if not P.cfg["run"].get("pool_index", False):
+    if not P.cfg["run"].get("pool_index", False) or (Path(P.store.root) / ".pool-index-unaware").exists():
         return None
     idx = _index_dir(P)
     if (idx / ".invalid").exists() or not _index_ready_fresh(idx):

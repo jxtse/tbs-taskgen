@@ -36,11 +36,11 @@ def test_pool_active_index_is_o_active_and_tracks_direct_writes(tmp_path, monkey
     })
     P = Pipeline(cfg)
     ids = P.ingest([dict(doi=f"10.1/idx-{i}") for i in range(10)])
-    write_json(P.store.item(ids[0]).p("S5G", "run.json"), {"state": "launched", "job_name": "j0"})
+    write_json(P.store.item(ids[0]).p("S5G", "run.json"), {"state": "launched", "job_name": "j0"}, pool_index=True)
     it1 = P.store.item(ids[1])
     it1.state.update(stage="S9", status="waiting")
     it1.save()
-    write_json(it1.p("calib", "runs.json"), [dict(job_name="t1", who="teacher", state="launched", outcome=None, n=1)])
+    write_json(it1.p("calib", "runs.json"), [dict(job_name="t1", who="teacher", state="launched", outcome=None, n=1)], pool_index=True)
 
     # First call bootstraps .pool-active/.ready
     u1 = pools.usage(P)
@@ -52,7 +52,7 @@ def test_pool_active_index_is_o_active_and_tracks_direct_writes(tmp_path, monkey
     assert pools.usage(P)["opus"]["used"] == 2
 
     # Direct write_json of a newly launched job is immediately visible via marker-before-replace
-    write_json(P.store.item(ids[2]).p("S5G", "run.json"), {"state": "launched", "job_name": "j2"})
+    write_json(P.store.item(ids[2]).p("S5G", "run.json"), {"state": "launched", "job_name": "j2"}, pool_index=True)
     assert pools.usage(P)["opus"]["used"] == 3
 
     # Corrupt state.json on an active item keeps its calib slot
@@ -60,7 +60,7 @@ def test_pool_active_index_is_o_active_and_tracks_direct_writes(tmp_path, monkey
     assert pools.usage(P)["opus"]["used"] == 3
 
     # Finished job drops occupancy immediately and marker is lazily pruned after PRUNE_GRACE_S
-    write_json(P.store.item(ids[2]).p("S5G", "run.json"), {"state": "finished", "job_name": "j2"})
+    write_json(P.store.item(ids[2]).p("S5G", "run.json"), {"state": "finished", "job_name": "j2"}, pool_index=True)
     assert pools.usage(P)["opus"]["used"] == 2
     marker = P.store.root / pools.INDEX_DIR / ids[2]
     old = time.time() - pools.PRUNE_GRACE_S - 5

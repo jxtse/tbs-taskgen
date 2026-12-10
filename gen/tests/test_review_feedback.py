@@ -603,7 +603,7 @@ def test_orphan_reservation_settled_before_relaunch(tmp_path, monkeypatch):
     # finding 4: crash after run.json went back to intent but before the settle -> settled on the next pass,
     # as diversity_parked (finding 7: not counted as a model call)
     calls = []
-    P = SimpleNamespace(ledger=SimpleNamespace(settle=lambda *a, **k: calls.append((a, k))))
+    P = SimpleNamespace(cfg={"run": {}}, ledger=SimpleNamespace(settle=lambda *a, **k: calls.append((a, k))))
     recp = tmp_path / "run.json"
     rec = {"state": "intent", "ledger_call": None, "orphan_calls": [13]}
     write_json(recp, rec)
@@ -809,10 +809,10 @@ def test_diversity_resume_reuses_committed_reservation(tmp_path, monkeypatch):
     monkeypatch.setattr(stages_a, "_agent_admission", lambda *a: None)
     # Stand-in for Harbor's already-created config; no external launcher is needed.
     write_json(tmp_path / job / "config.json", conf)
-    def crash(path, data):
+    def crash(path, data, **kwargs):
         if path == recp and data.get("state") == "reserved":
             raise InterruptedError("after reserve commit")
-        write_json(path, data)
+        write_json(path, data, **kwargs)
     with monkeypatch.context() as m:
         m.setattr(codeagent, "write_json", crash)
         with pytest.raises(InterruptedError):
@@ -1012,10 +1012,10 @@ def test_resume_b88e514_reservation(tmp_path, monkeypatch, resume_day):
         stages_a._agent_stage(P, it, "S5G", "", [], 30, 1, 1, True)
 
     # Kill the upgrade after it committed the key, before that key made it to disk in run.json.
-    def crash(path, data):
+    def crash(path, data, **kwargs):
         if data.get("state") == "reserved":
             raise InterruptedError
-        write_json(path, data)
+        write_json(path, data, **kwargs)
 
     with monkeypatch.context() as m:
         m.setattr(codeagent, "write_json", crash)

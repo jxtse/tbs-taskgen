@@ -657,13 +657,13 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
     rec = read_json(recp, None)
     if rec is not None and rec.get("state") == "finished" and it.state.get(f"{kind}_rerun"):
         rec["retry"] = True                     # S6B sent the task back: author it again (with feedback)
-        write_json(recp, rec)                   # persisted before the flag is dropped (crash / pause safe)
+        write_json(recp, rec, pool_index=it.pool_index)                   # persisted before the flag is dropped (crash / pause safe)
         it.state.pop(f"{kind}_rerun", None)
         it.save()
     if rnd is not None and rec is not None and rec.get("state") == "finished" and not rec.get("retry") and \
             rec.get("harden_round", 0) != rnd["round"]:
         rec["retry"] = True                     # a finished job of another version never counts for this round
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=it.pool_index)
     if rec is not None and rec.get("state") in ("launch_failed", "cancelled_unstarted"):
         if rec.get("failure_class") == failclass.NO_MODEL_CALL:
             parked = _record_infra_signature(P, it, kind, rec)   # same deterministic start failure again -> park
@@ -677,7 +677,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
         rec["state"] = "finished"
         if rec.get("not_started"):
             _record_nostart(it, kind, rec.get("job_name"))     # tmux never started it: no job of the paper ran
-        write_json(recp, rec)                   # persist the transition before a possible backoff return
+        write_json(recp, rec, pool_index=it.pool_index)                   # persist the transition before a possible backoff return
     if rec is not None and rec.get("state") == "finished" and rec.get("retry"):
         _account_refusal(P, it, kind, rec)      # idempotent: completes a refusal's accounting cut short by a crash
     if rec is None or (rec.get("state") == "finished" and rec.get("retry")):
@@ -713,7 +713,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                 verdict = failclass.classify(rec.get("job_dir"), rec)
                 rec["failure_class"], rec["error_signature"] = verdict.kind, verdict.signature
                 rec["error_signature_short"] = verdict.short
-                write_json(recp, rec)
+                write_json(recp, rec, pool_index=it.pool_index)
                 if verdict.kind == failclass.NO_MODEL_CALL:
                     usd, sec, cost_kind = 0.0, 0.0, "not_started"
                 elif _failed_before_harbor(rec):
@@ -793,7 +793,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
             else:
                 rec = _launch_admitted_agent(P, it, kind, conf, est_usd, checked_day, extra=extra)
                 rec.update(extra)
-                write_json(recp, rec)
+                write_json(recp, rec, pool_index=it.pool_index)
         if split:
             return _agent_stage(P, it, kind, instruction, need, timeout_s, max_usd, est_usd, with_contract, rnd)
         if rec.get("state") == "remote_unknown":
@@ -810,7 +810,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
         if rec.get("staging_pending"):
             stage_task(rec["budget"]["timeout_s"], bool(rec.get("image_outputs")))
             del rec["staging_pending"]
-            write_json(recp, rec)
+            write_json(recp, rec, pool_index=it.pool_index)
         with _agent_slot_lock(P), pools.hold(P, [kind]):
             _settle_orphans(P, recp, rec, "diversity: reservation released before launch")
             started = codeagent.launch_evidence(P.cfg, rec)
@@ -835,7 +835,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                     if why.startswith("budget:"):
                         P.ledger.cancel_unstarted(rec)
                         rec.update(state="cancelled_unstarted", ledger_call=None)
-                        write_json(recp, rec)
+                        write_json(recp, rec, pool_index=it.pool_index)
                     elif why.startswith("diversity:"):
                         if rec.get("job_name"):
                             _withdraw_admission(P, it, kind, job=rec["job_name"], why="diversity_parked")
@@ -846,7 +846,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                             orphan = P.ledger.reserved_call(key)
                         rec.update(state="intent", ledger_call=None,
                                    orphan_calls=list(rec.get("orphan_calls") or []) + ([orphan] if orphan else []))
-                        write_json(recp, rec)
+                        write_json(recp, rec, pool_index=it.pool_index)
                         _settle_orphans(P, recp, rec, why)
                     it.finish(_admission_status(why), why, paused_stage=kind)
                     return None
@@ -902,7 +902,7 @@ def _launch_admitted_agent(P, it, kind, conf, est_usd, checked_day, extra=None, 
                 P.ledger.cancel_unstarted(rec)
                 rec.pop("launch_attempted", None)  # admission refused before tmux
                 rec.update(state="cancelled_unstarted", ledger_call=None)
-                write_json(it.p(kind, "run.json"), rec)
+                write_json(it.p(kind, "run.json"), rec, pool_index=it.pool_index)
                 raise BudgetStop(why.removeprefix("budget:"))
         _agent_admit(P, it, kind)
 
@@ -927,7 +927,7 @@ def _settle_orphans(P, recp, rec, note: str) -> None:
     for call in list(rec.get("orphan_calls") or []):
         P.ledger.settle(call, 0., status="error", kind="diversity_parked", note=note[:300])
         rec["orphan_calls"].remove(call)
-        write_json(recp, rec)
+        write_json(recp, rec, pool_index=P.cfg["run"].get("pool_index", False))
 
 
 def relay_waiting(cfg: dict, it) -> bool:
@@ -974,7 +974,7 @@ def _account_refusal(P, it, kind: str, rec: dict) -> bool:
     with _agent_slot_lock(P):
         if not rec.get("preflight_refused"):
             rec.update(preflight_refused=True, refused_ts=time.time(), retry=True, not_started=True)
-            write_json(it.p(kind, "run.json"), rec)
+            write_json(it.p(kind, "run.json"), rec, pool_index=it.pool_index)
         if rec.get("ledger_call"):              # idempotent: the refused reservation is no call (budget call caps)
             P.ledger.settle(rec["ledger_call"], 0.0, status="error", kind="relay_refused",
                             note="relay preflight refused: no Harbor job, no model call")
@@ -1044,7 +1044,7 @@ def _retry_agent_infra(P, it, stage, rec):
     verdict = failclass.classify(rec.get("job_dir"), rec)
     rec["failure_class"], rec["error_signature"] = verdict.kind, verdict.signature
     rec["error_signature_short"] = verdict.short
-    write_json(it.p(stage, "run.json"), rec)
+    write_json(it.p(stage, "run.json"), rec, pool_index=it.pool_index)
     if verdict.kind == failclass.NO_MODEL_CALL:
         _record_nostart(it, stage, rec.get("job_name"))
     parked = _record_infra_signature(P, it, stage, rec)
@@ -1067,7 +1067,7 @@ def _retry_agent_infra(P, it, stage, rec):
         if it.state.get("attempts", {}).get(counter, 0) > limit:
             return "", ""
     rec["retry"] = True
-    write_json(it.p(stage, "run.json"), rec)
+    write_json(it.p(stage, "run.json"), rec, pool_index=it.pool_index)
     it.save()
     P.store.event("agent_infra_retry", item=it.item_id, stage=stage, job=rec.get("job_name"),
                   failure_class=verdict.kind, signature=verdict.signature, backoff=verdict.kind == failclass.NO_MODEL_CALL)

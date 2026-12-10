@@ -751,7 +751,7 @@ def migrate_manual_commands(store, config_path, *, deadline=None):
                     rec["command"] = manual_command(it.dir, rec["job_name"], rec.get("attempt", rec["n"]),
                                                     rec.get("config_path"))
                 if pending:
-                    write_json(path, runs)
+                    write_json(path, runs, pool_index=it.pool_index)
 
 
 def new_permit(run_dir):

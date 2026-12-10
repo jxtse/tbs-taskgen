@@ -82,11 +82,17 @@ def _active_item_dir(path: Path, obj) -> Path | None:
     return item_dir
 
 
-def write_json(path: Path, obj, atomic: bool = True):
+def write_json(path: Path, obj, atomic: bool = True, *, pool_index=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     item = _active_item_dir(path, obj)
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=str))
+    if item and not pool_index:
+        # Lock-free writers permanently fence off both bootstrap and indexed reads.
+        unaware = item.parent.parent / ".pool-index-unaware"
+        if not unaware.exists():
+            unaware.touch()
+        item = None
     with pool_index_lock(item.parent.parent) if item else contextlib.nullcontext():
         if item and (item.parent.parent / ".pool-active").is_dir():
             mark_pool_active(item.parent.parent, item.name)
@@ -146,6 +152,7 @@ class Item:
     root: Path
     item_id: str
     state: dict = field(default_factory=dict)
+    pool_index: bool = False
 
     @property
     def dir(self) -> Path:
@@ -260,12 +267,13 @@ def item_lock(it, deadline=None):
 
 
 class Store:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, pool_index=False):
+        self.pool_index = pool_index
         self.root = Path(root).resolve()
         (self.root / "items").mkdir(parents=True, exist_ok=True)
 
     def item(self, item_id: str) -> Item:
-        return Item(self.root, item_id).load()
+        return Item(self.root, item_id, pool_index=self.pool_index).load()
 
     def items(self, *, invalid: list[Item] | None = None) -> list[Item]:
         items = []
