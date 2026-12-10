@@ -407,3 +407,13 @@ def test_daily_total_exempt_models(tmp_path):
         led.reserve("opus", "S5G", "it", True, est_usd=3.0)    # 8 + 3 > 10 for the shared models
     with pytest.raises(BudgetStop, match="daily_model"):
         led.reserve("flash", "S4c", "it", True, est_usd=20.0)  # 32 + 20 > its own 50 cap
+
+
+def test_review_cap_documents_launcher_prices():
+    import inspect
+    from tbsgen import config
+    prices = config.load_config()["models"]["prices"]["claude-opus-5-5"]
+    doc = inspect.getsource(config).split('"item_review_usd_cap": None')[0].split('"item_variant_usd_cap":')[-1]
+    assert "readiness ping is excluded" in doc
+    assert f"${6 * 4 * prices['out'] / 1e6:.6f}" in doc
+    assert f"${prices['in'] / 1e6:.6f}" in doc

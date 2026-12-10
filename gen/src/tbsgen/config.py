@@ -53,6 +53,9 @@ DEFAULTS: dict[str, Any] = {
         "item_variant_usd_cap": 15.0,
         # Per-paper review admission allowance (None = unlimited). Clamp each reservation to remaining USD.
         # Each supported reviewer receives its admitted estimate as a per-attempt CLI budget.
+        # Bounds review agent + Harbor trial spend. The external launcher's readiness ping is excluded.
+        # At default Opus prices, six 4-output-token tries cost at most $0.000600 in output per job,
+        # plus $0.000005 per billed input token across the tries (including message framing).
         "item_review_usd_cap": None,
         "item_review_usd_cap_stages": ["S9R"],
         "run_calls_per_model": {},
