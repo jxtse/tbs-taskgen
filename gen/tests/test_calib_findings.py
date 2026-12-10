@@ -176,3 +176,21 @@ def test_abandoned_partial_trials_preserve_unknown_cost(tmp_path, monkeypatch):
     assert [usd for usd, _, _ in _settled(P, iid)][:2] == [2.5, 30]
 
 
+@pytest.mark.parametrize("entrypoint", ["auto", "manual", "budget_resume"])
+def test_stale_intent_cancelled(tmp_path, entrypoint):
+    P, [iid], _, _ = _ds4_env(tmp_path, allow_submit=False)
+    it = P.store.item(iid)
+    P.cfg["calib"]["policy"] = "sequential"
+    stages_b.s9(P, it)
+    [old] = _runs(P, iid)
+    P.cfg["calib"].update(policy="ds4", allow_submit=True)
+    it.goto("S9", "cutover")
+    if entrypoint == "manual":
+        with pytest.raises(ValueError, match="current ds4"):
+            stages_b.manual_launch(P, it, old["job_name"], old["n"])
+    else:
+        if entrypoint == "budget_resume":
+            write_json(it.p("calib", "runs.json"), [dict(old, state="cancelled_unstarted")])
+        stages_b.s9(P, it)
+    assert _runs(P, iid)[0]["state"] == "cancelled_unstarted"
+    assert not Path(old["job_dir"]).exists()

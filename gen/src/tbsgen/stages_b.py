@@ -322,7 +322,7 @@ def _cancel_probe_job(P, it, rec, save, kind="probe_migration_cancelled"):
 
 
 def _unstarted(rec):
-    return (rec.get("outcome") is None and rec.get("state") in ("intent", "reserved")
+    return (rec.get("outcome") is None and rec.get("state") in ("intent", "reserved", "cancelled_unstarted")
             and rec.get("job_dir") and not rec.get("launch_attempted") and not calib.job_started(rec))
 
 
@@ -1167,6 +1167,9 @@ def _ds4_repackage(P, it, runs) -> bool:
     or parked when the package limits cannot be read / the repackage kept failing).  Unstarted and mismatched runs
     are cancelled instead of being launched on the old package (money spent on the wrong task)."""
     have, want = calib.task_limits(it.p("pkg")), calib.wanted_limits(P.cfg)
+    for rec in runs:
+        if rec.get("outcome") is None and not calib.current_runs([rec], P.cfg) and _unstarted(rec):
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
     if have is not None and have == want:
         return False
     if have is None:
@@ -1184,7 +1187,7 @@ def _ds4_repackage(P, it, runs) -> bool:
     for rec in runs:
         if rec.get("outcome") is not None or (rec.get("limits") == want and rec.get("policy") == "ds4"):
             continue
-        if _unstarted(rec) or rec.get("state") in ("intent", "reserved"):
+        if _unstarted(rec):
             _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
         elif calib.pending_launcher(rec, P.ledger):
             it.finish("waiting", f"awaiting {rec['job_name']} under the old package limits, then PKG")
@@ -1437,6 +1440,9 @@ def manual_launch(P, it, job, attempt):
                 or rec.get("launch_attempted") or calib.job_started(rec) or calib.remote_job(rec, P.ledger)
                 or it.state.get("calib_epoch", 0) != rec.get("calib_epoch" if review_job else "epoch", 0)):
             raise ValueError("job is not the current open attempt")
+        if not review_job and calib.policy(P.cfg) == "ds4" and not calib.current_runs([rec], P.cfg):
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            raise ValueError("job is not a current ds4 attempt")
         if review_job and (not P.cfg["review"]["enabled"] or rec["n"] != (it.state.get("review_round") or 1)):
             raise ValueError("review is no longer current")
         if legacy_report_id(it) or (review_job and (review.job_contract(rec) != review.CURRENT_CONTRACT
