@@ -1055,3 +1055,16 @@ def test_rejected_second_deliverable_cannot_repair_previous_task(tmp_path, monke
     assert it.load().state["status"] == "dropped"
     assert not client.log and not it.state.get("dockerfile_lint_repaired")
     assert it.p("task/environment/Dockerfile").read_text() == DF
+
+
+@pytest.mark.parametrize("base", ["python", "python:3.12"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_static_base_error_gate(tmp_path, monkeypatch, base, enabled):
+    cfg = load_config(overrides={"code": {"dockerfile_lint_repair": enabled}})
+    env = tmp_path / "task/environment"
+    env.mkdir(parents=True)
+    (env / "Dockerfile").write_text(f"FROM {base}\n")
+    write_json(tmp_path / "_spec/spec.json", {"image": {"base": "python:3.11"}})
+    monkeypatch.setattr(ti, "_resolve_tag", lambda *args: pytest.fail("contacted registry"))
+    result = ti.build(cfg, tmp_path)
+    assert result["failed_gate"] == ("lint" if enabled else "resolve_base")

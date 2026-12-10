@@ -559,6 +559,10 @@ def _resolve_tag(cfg, ref):
     return ref + "@" + digest
 
 
+class AuthoredBaseError(ValueError):
+    """Static FROM syntax or image contract mismatch."""
+
+
 def _pin_bases(cfg, item_dir, spec):
     env = item_dir / "task/environment"
     errors = context_errors(env)
@@ -572,11 +576,11 @@ def _pin_bases(cfg, item_dir, spec):
         if parts[0].upper() == "FROM":
             match = FROM_ARGS.fullmatch(parts[1]) if len(parts) == 2 else None
             if not match or not valid_base(match["ref"]):
-                raise ValueError(f"FROM needs a specific tag or digest: {line}")
+                raise AuthoredBaseError(f"FROM needs a specific tag or digest: {line}")
             stages.append((start, end, match))
     image = spec["image"]
     if not stages:
-        raise ValueError("missing FROM")
+        raise AuthoredBaseError("missing FROM")
     final = stages[-1][2]["ref"]
     pinned = image["base"]
     source = image.get("base_resolved_from")
@@ -585,7 +589,7 @@ def _pin_bases(cfg, item_dir, spec):
         # A prior attempt may have committed the spec immediately before its Dockerfile rename.
         resolved[source] = pinned
     if resolved.get(final, final) != pinned:
-        raise ValueError(f"spec.image.base must match the final FROM {final}")
+        raise AuthoredBaseError(f"spec.image.base must match the final FROM {final}")
     changed = False
     for start, end, match in reversed(stages):
         ref = match["ref"]
@@ -1031,6 +1035,8 @@ def build(cfg, item_dir, *, state=None):
     except ImageUnavailable:
         raise
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+        if isinstance(e, AuthoredBaseError) and cfg["code"].get("dockerfile_lint_repair", False):
+            gate = "lint"
         gates[gate] = False
         details = str(e)[-3500:]
         if gate in ("offline_imports", "verifier_floor") and result.get("probe_log"):
