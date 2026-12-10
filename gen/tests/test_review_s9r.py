@@ -2989,6 +2989,21 @@ def test_synced_remote_task_recovers_waiting_identity(tmp_path, stage):
 
 
 @pytest.mark.parametrize("stage", ["S9", "S9R"])
+def test_ended_without_result_accepts_null_agents(tmp_path, stage):
+    from tbsgen.cli import main
+
+    pipeline, item, directory, rec, jd, cmd = _remote_launch(tmp_path, stage)
+    Path(rec["log"] + ".exit").write_text("143")
+    watch_tick(pipeline, max_steps=0)
+    write_json(jd / "config.json", {"job_name": rec["job_name"], "agents": None})
+    assert main(cmd + ["--ended-without-result"]) == 0
+    dead, = _runs(pipeline, item.item_id, directory)
+    assert (dead["state"], dead["outcome"]) == ("died", "infra")
+    with pipeline.ledger._db() as db:
+        assert db.execute("SELECT status FROM calls WHERE id=?", (rec["ledger_call"],)).fetchone() == ("error",)
+
+
+@pytest.mark.parametrize("stage", ["S9", "S9R"])
 @pytest.mark.parametrize("cost", [None, 7])
 @pytest.mark.parametrize("finished", [False, True])
 def test_ended_without_result_charges_and_retries(tmp_path, stage, cost, finished):
