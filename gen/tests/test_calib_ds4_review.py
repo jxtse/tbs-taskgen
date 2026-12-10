@@ -565,6 +565,9 @@ def test_route_review_never_drops_an_item_with_a_pass_verdict(tmp_path, monkeypa
     ("Time budget: about 2 hours; save results in /app/output.", "Save results in /app/output."),
     ("You have 2 hours to solve this, and write results to /app/output/res.csv.", "Write results to /app/output/res.csv."),
     ("Time budget: 2 hours, results go to /app/output/a.csv.", "Results go to /app/output/a.csv."),
+    ("Time budget: 2 hours; verifier timeout is 600 seconds.", "Verifier timeout is 600 seconds."),
+    ("Time budget: about 2 hours; the verifier runs solution_cli.py with a 900 s limit.",
+     "The verifier runs solution_cli.py with a 900 s limit."),
 ])
 def test_strip_time_budget_keeps_a_requirement_in_the_budget_sentence(text, keep):
     from tbsgen import package
