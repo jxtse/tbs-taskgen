@@ -1686,7 +1686,7 @@ def _ingest_run(P, it, rec, stage, jd, *, trial_dirs=None, settlement=None, conf
         _park_missing_trial(P, it, rec, _save_run, e)
     if not trials:
         raise ValueError("no trial results in job dir")
-    t = dict(trials[0], job_dir=str(jd.resolve()))
+    t = dict(calib.final_trial(jd, trials), job_dir=str(jd.resolve()))
     usd, kind, usage = settlement or calib.job_cost(trials)
     verdict = failclass.classify(jd, rec, trials=trials)
     rec.update(failure_class=verdict.kind, error_signature=verdict.signature,

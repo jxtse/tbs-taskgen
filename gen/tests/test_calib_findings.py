@@ -194,3 +194,17 @@ def test_stale_intent_cancelled(tmp_path, entrypoint):
         stages_b.s9(P, it)
     assert _runs(P, iid)[0]["state"] == "cancelled_unstarted"
     assert not Path(old["job_dir"]).exists()
+
+
+def test_harbor_retry_selects_final_trial(tmp_path):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    rec = _runs(P, iid)[0]
+    jd = _finish(jobs, rec["job_name"], reward=0, cost=1, exc="EnvironmentStartTimeoutError")
+    final = _trial(jd, reward=1, cost=2, name="trial__z")
+    for trial, hour in [(jd / "trial__a", "01"), (final, "04")]:
+        path = trial / "result.json"
+        write_json(path, dict(read_json(path), started_at=f"2026-11-09T{hour}:00:00Z"))
+    stages_b.ingest(P, P.store.item(iid), str(jd))
+    got = _runs(P, iid)[0]
+    assert (got["outcome"], got["cost_usd"]) == ("pass", 3)

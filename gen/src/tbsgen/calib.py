@@ -1629,6 +1629,32 @@ def collect(job_dir: Path, model: str | None = None, prices: dict | None = None,
     return [classify_trial(t, model, prices, require_metrics=require_metrics) for t in trial_dirs]
 
 
+def final_trial(job_dir: Path, trials: list[dict]) -> dict:
+    """Harbor retries run serially. Use the recorded attempt start time across retained trials."""
+    if len(trials) == 1:
+        return trials[0]
+    from datetime import datetime
+    attempts = []
+    for trial in trials:
+        result = read_json(job_dir / trial["trial"] / "result.json", {})
+        started = result.get("started_at") or (result.get("agent_execution") or {}).get("started_at")
+        if not started:
+            # Older Harbor artifacts can lack chronology. Only use them if every
+            # possible choice agrees on the outcome the planner consumes.
+            final = trials
+            break
+        attempts.append((datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp(), trial))
+    else:
+        latest = max(time for time, _ in attempts)
+        final = [trial for time, trial in attempts if time == latest]
+    # Older results can share a timestamp. Preserve their original order when the
+    # choice cannot affect the calibration decision (including timeout handling).
+    decisions = {(r["outcome"], r["result_type"], r["minutes"]) for r in final}
+    if len(decisions) != 1:
+        raise ValueError("ambiguous Harbor retry start times")
+    return final[0]
+
+
 def job_cost(trials: list[dict]) -> tuple[float | None, str, dict | None]:
     """Cost of a whole Harbor job (all its trials, retries included): (usd, kind, usage).  Any trial with an
     unknown cost makes the job's cost unknown (None, "reservation"); otherwise "reported" if every trial was
