@@ -59,3 +59,22 @@ def test_torn_event_line(tmp_path):
     (store.root / "events.jsonl").write_text('{"kind":"a"}\n{\n{"kind":"b"}\n')
     with pytest.warns(RuntimeWarning, match=r"events.jsonl:2"):
         assert [event["kind"] for event in store.events()] == ["a", "b"]
+
+
+@pytest.mark.parametrize("source", ["launch", "reservation", "pending"])
+def test_reset_preserves_job_owner(tmp_path, source):
+    p = pipeline(tmp_path)
+    it = item(p, "S9", "waiting", "awaiting job")
+    if source == "launch":
+        write_json(it.p("calib/runs.json"), [{"state": "launched", "job_name": "job-31"}])
+    elif source == "reservation":
+        p.ledger.reserve("fake", "S9", it.item_id, False, reservation_key="job-31")
+    else:
+        it.state["pending_job_finish"] = {"stage": "S9", "reason": "job-31"}
+        it.save()
+    args = ["reset", "--run", str(p.store.root), "--item", it.item_id, "--stage", "package"]
+    with pytest.raises(SystemExit, match="job-31"):
+        cli.main(args)
+    assert it.load().state["stage"] == "S9"
+    cli.main(args + ["--force"])
+    assert it.load().state["stage"] == "PKG"

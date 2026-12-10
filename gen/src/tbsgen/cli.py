@@ -191,6 +191,7 @@ def main(argv=None):
             s.add_argument("--item", required=True)
             s.add_argument("--stage", required=True, type=_reset_arg,
                            help="STAGE or a module name that covers exactly one stage (e.g. package)")
+            s.add_argument("--force", action="store_true", help="override outstanding job ownership")
             s.add_argument("--regen", action="store_true")
         if name == "remote":
             s.add_argument("action", choices=["deploy", "status"])
@@ -364,6 +365,10 @@ def main(argv=None):
         if not any(it.p(name).is_file() for name in ("state.json", "S1_candidate.json")):
             sys.exit(f"unknown item: {a.item}")
         with it.operator_lock():
+            if a.stage != it.state["stage"] and not a.force:
+                jobs = _reset_jobs(P, it)
+                if jobs:
+                    sys.exit("stage change would orphan outstanding jobs: " + ", ".join(jobs) + " (use --force to override)")
             it.state.setdefault("history", []).append(dict(stage=it.state["stage"], result="manual_reset", to=a.stage,
                                                           prev_status=it.state["status"], prev_reason=it.state.get("reason"),
                                                           ts=__import__("time").time()))
@@ -523,6 +528,24 @@ def _stage_ids_arg(value: str) -> list[str]:
         return stage_name_ids(value)
     except ValueError as e:
         return _arg_error(e)
+
+
+def _reset_jobs(P, it):
+    jobs = set()
+    for directory in ("calib", "review", "S4c", "S5G"):
+        records = (read_json(it.p(directory, "runs.json"), []) if directory in ("calib", "review")
+                   else [read_json(it.p(directory, "run.json"), {})])
+        for rec in records:
+            if rec and rec.get("outcome") is None and rec.get("state", "launched") in (
+                    "intent", "reserved", "launched", "remote_unknown"):
+                jobs.add(rec.get("job_name") or directory)
+    with P.ledger._db() as db:
+        for call, key in db.execute("SELECT id, reservation_key FROM calls WHERE item=? "
+                                    "AND status IN ('reserved','sent')", (it.item_id,)):
+            jobs.add(key or f"ledger call {call}")
+    if pending := it.state.get("pending_job_finish"):
+        jobs.add(f"pending settlement {pending}")
+    return sorted(jobs)
 
 
 def _reset_arg(value: str) -> str:
