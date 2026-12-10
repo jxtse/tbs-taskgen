@@ -28,6 +28,16 @@ def test_cache_rejects_link(tmp_path, monkeypatch):
     assert cache is None
 
 
+def test_released_spec_refresh(tmp_path):
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release/manifest.jsonl").write_text('{"item_id":"x","label":"hard"}\n')
+    spec = tmp_path / "items/x/_spec/spec.json"
+    write_json(spec, {"competencies": ["graphs"]})
+    before = diversity._cached_live_clusters(tmp_path, False)
+    write_json(spec, {"competencies": ["genetics"]})
+    assert diversity._cached_live_clusters(tmp_path, False) != before
+
+
 @pytest.mark.parametrize("entry", ["hardlink", "private_subdirectory"])
 def test_cache_tree_fully_inspected(tmp_path, monkeypatch, entry):
     import os

@@ -147,13 +147,14 @@ def _cached_inventory(path: Path):
 def _cached_live_clusters(run: Path, early: bool):
     """Return `(live_templates, root_to_members, id_to_root)` cached by `manifest.jsonl` stat signature."""
     manifest = run / "release/manifest.jsonl"
-    sig = _stat_sig(manifest)
+    ids = sorted(released_labels(run))
+    sig = (_stat_sig(manifest), tuple((iid, *(_stat_sig(run / "items" / iid / path)
+           for path in ("S1_candidate.json", "_spec/spec.json", "_spec/provenance.json"))) for iid in ids))
     key = (str(run), early)
     with _CACHE_LOCK:
         hit = _LIVE_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             return hit[1], hit[2], hit[3]
-    ids = sorted(released_labels(run))
     live = [item_template(run / "items" / i) for i in ids]
     groups = clusters(live, early=early)
     root_to_members = {g[0]: g for g in groups}
