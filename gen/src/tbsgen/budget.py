@@ -478,7 +478,7 @@ class Ledger:
 
     def finish(self, call_id: int, usage: dict | None = None, error_class: str | None = None,
                error: str | None = None, latency: float | None = None, resp_model: str | None = None,
-               keep_unknown_estimate: bool = False) -> float:
+               keep_unknown_estimate: bool = False, optional_repair: bool = False) -> float:
         usage = usage or {}
         db = self._db()
         try:
@@ -495,6 +495,9 @@ class Ledger:
                         usage.get("output_tokens", 0), usage.get("cache_read_input_tokens", 0),
                         usage.get("cache_creation_input_tokens", 0), error_class, (error or "")[:500], latency,
                         resp_model, call_id))
+            if optional_repair:
+                db.commit()
+                return usd
             row = db.execute("SELECT consecutive FROM breaker WHERE model=?", (model,)).fetchone()
             consec = (row[0] if row else 0) + 1 if error_class else 0
             b = self.cfg["budget"]

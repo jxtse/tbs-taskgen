@@ -1336,7 +1336,7 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
             fallback["fallback_job"] = _lint_fallback_job(P, it)
         response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
                                effort="low", require_price=True, retry_thinking=False,
-                               reservation_key=ledger_key, keep_unknown_estimate=True, **fallback)
+                               reservation_key=ledger_key, optional_repair=True, keep_unknown_estimate=True, **fallback)
     except (BudgetStop, ModelError) as exc:
         raise RepairUnavailable(str(exc)) from exc
     attempt["state"] = "response"

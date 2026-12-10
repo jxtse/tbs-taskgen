@@ -539,3 +539,28 @@ def test_lint_repair_preserves_reauthor_admission(tmp_path, monkeypatch, limitin
     else:
         rec = read_json(it.p("S5G/run.json"))
         assert rec["launch_attempted"] and rec["est_usd"] == 2
+
+
+def _repair_with_fallback(tmp_path, monkeypatch, reply, lint_error="unpinned"):
+    from test_codeagent import _agent_item
+
+    p, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S6I", authoring_max_jobs=2,
+                           dockerfile_lint_repair=True, authoring_max_usd=2)
+    it.state["attempts"] = {"S5G:job": 1}
+    it.save()
+    it.p("task/environment").mkdir(parents=True)
+    it.p("task/environment/Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
+    monkeypatch.setattr(taskimage, "build", lambda *a, **kw: taskimage.lint_failure([lint_error]))
+    client = FakeClient(p.ledger, p.cfg, [reply], name=codeagent.stage_model(p.cfg, "S5G"))
+    client.real = True
+    p._clients["repair"] = client
+    p.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
+    return p, it, client
+
+
+def test_repair_auth_preserves_reauthor_breaker(tmp_path, monkeypatch):
+    p, it, client = _repair_with_fallback(tmp_path, monkeypatch, {"stage": "S8", "error": "auth"})
+    p.step(it)
+    assert len(client.log) == 1
+    p.step(it)
+    assert it.load().state["reason"] == "S5G:agent_running"
