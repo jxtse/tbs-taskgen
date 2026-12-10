@@ -490,7 +490,8 @@ def _regate(P, it, reason, recalibrate, report_id=None):
     elif packaged and not st.get("rescore_pending"):
         # the shared verifier template changed: the kept calibration stands until S9 re-scores the saved
         # deliverables with the new grader (review.rescore_item), as the reference re-measurement does
-        st["rescore_pending"] = dict(reason="regate", files=["tests/_metrics.py", "tests/test.sh"],
+        st["rescore_pending"] = dict(reason="regate", source_sha=calib.pkg_sha(it.p("pkg")),
+                                    source_epoch=st.get("calib_epoch", 0), files=["tests/_metrics.py", "tests/test.sh"],
                                     inputs_sha=_timeout_independent_sha(it.p("pkg")), ts=time.time())
         if defer_archive:
             # PKG clears this only if the repaired task is otherwise the calibrated version.
@@ -913,10 +914,13 @@ def _rescore_pending(P, it):
         it.state.pop("rescore_pending", None)
         it.save()
         return None
-    decisive = [r for r in runs if r.get("outcome") in ("pass", "fail")]
+    cohort = runs
+    if calib.policy(P.cfg) == "ds4":
+        cohort = calib.current_runs(_identity_runs(runs, pend.get("source_sha"), pend.get("source_epoch")), P.cfg)
+    decisive = [r for r in cohort if r.get("outcome") in ("pass", "fail")]
     if decisive:
         try:
-            res = review.rescore_item(P.cfg, it.dir, runs)
+            res = review.rescore_item(P.cfg, it.dir, cohort)
         except Exception as e:                       # sandbox / docker down: not an attempt
             it.finish("waiting", f"rescore blocked: {str(e)[:200]}")
             return "stop"
@@ -1171,8 +1175,12 @@ DS4_REPACKAGE_TRIES = 2       # PKG trips on one package whose limits never matc
 
 
 def _package_runs(it, runs):
-    sha = calib.pkg_sha(it.p("pkg"))
-    epoch = it.state.get("calib_epoch", 0)
+    return _identity_runs(runs, calib.pkg_sha(it.p("pkg")), it.state.get("calib_epoch", 0))
+
+
+def _identity_runs(runs, sha, epoch):
+    if not sha or epoch is None:
+        return []
     return [r for r in runs if (r.get("pkg_sha"), r.get("epoch")) == (sha, epoch)
             or (r.get("rescored_pkg_sha"), r.get("rescored_epoch")) == (sha, epoch)]
 
@@ -2790,7 +2798,8 @@ def _finish_revision(P, it, pend: dict):
     elif not it.state.get("rescore_pending"):
         # scoring-only revision: the statement, data, thresholds and reference are untouched, so the calibration
         # stands until S9 re-scores the saved deliverables with the new grader (review.rescore_item)
-        it.state["rescore_pending"] = dict(reason="scoring-only revision", round=pend["round"], n=pend["n"],
+        it.state["rescore_pending"] = dict(reason="scoring-only revision", source_sha=calib.pkg_sha(it.p("pkg")),
+                                           source_epoch=it.state.get("calib_epoch", 0), round=pend["round"], n=pend["n"],
                                            files=pend.get("files") or sorted(patch), ts=time.time())
     it.state["thresholds_locked"] = True
     it.state["review_revisions"] = pend["n"]

@@ -313,3 +313,22 @@ def test_finished_retry_drains(tmp_path, second_reward, expected):
     if second_reward == 0:
         assert first["result_type"] == "ambiguous_retry"
 
+
+def test_rescore_binds_only_source_package(tmp_path, monkeypatch):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    it = P.store.item(iid)
+    runs = [_r("glm", "pass", pkg_sha=sha, epoch=epoch, job_name=str(i))
+            for i, (sha, epoch) in enumerate([("other", 0), ("source", 1), ("source", 0)])]
+    write_json(it.p("calib", "runs.json"), runs)
+    it.state["rescore_pending"] = dict(source_sha="source", source_epoch=0)
+    checked = []
+
+    def rescore(cfg, directory, cohort):
+        checked.extend(r["job_name"] for r in cohort)
+        return dict(keep=True, checked=len(cohort), missing=[], changed=[], details=[])
+
+    monkeypatch.setattr(stages_b.review, "rescore_item", rescore)
+    stages_b._rescore_pending(P, it)
+    assert checked == ["2"]
+    assert stages_b._package_runs(it, _runs(P, iid)) == [_runs(P, iid)[2]]
+
