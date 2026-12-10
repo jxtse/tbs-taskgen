@@ -1909,8 +1909,10 @@ def _release_reviewed(P, it, previous, scopes):
         return it.goto("S9R", f"S10 review gate: {why}")
     epoch = it.state.get("calib_epoch", 0)
     runs = read_json(it.p("calib", "runs.json"), [])
+    evidence = runs
     if calib.policy(P.cfg) == "ds4":
-        counts = calib.ds4_counts(_package_runs(it, runs), P.cfg)
+        evidence = calib.current_runs(_package_runs(it, runs), P.cfg)
+        counts = calib.ds4_counts(evidence, P.cfg)
         runs = counts["glm"] + counts["tea"]
     summ = [x for x in calib.run_summary(runs) if x["outcome"] is not None]
     rv, _ = current
@@ -1930,7 +1932,7 @@ def _release_reviewed(P, it, previous, scopes):
     extra = {}
     if label == "frontier":
         # a separate release channel: no model solved it (no passing trajectory); consumers keep it apart
-        extra = dict(frontier=calib.frontier_evidence(runs, P.cfg),
+        extra = dict(frontier=calib.frontier_evidence(evidence, P.cfg),
                      reference_check=nv.get("reference_check") or {})
     record = dict(item_id=it.item_id, pkg=str(it.p("pkg")), label=label,
                   channel="frontier" if label == "frontier" else "main", **extra,

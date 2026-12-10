@@ -340,3 +340,21 @@ def test_normal_result_with_quota_words(tmp_path):
         dict(type="result", subtype="success", result="Processed 429 rows within quota.")))
     assert calib.classify_trial(trial)["outcome"] == "fail"
 
+
+def test_frontier_manifest_counts_teacher_infra(tmp_path, monkeypatch):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    it = P.store.item(iid)
+    runs = [_r("glm", "fail") for _ in range(4)]
+    runs.extend(_r("teacher", outcome) for outcome in ("infra", "fail", "fail"))
+    for i, rec in enumerate(runs):
+        rec.update(pkg_sha=calib.pkg_sha(it.p("pkg")), epoch=0, job_name=f"job{i}")
+    runs.append(dict(runs[-1], pkg_sha="old", job_name="old"))
+    write_json(it.p("calib", "runs.json"), runs)
+    it.state.update(stage="S10", status="active", calib_label="frontier")
+    it.save()
+    monkeypatch.setattr(stages_b, "review_gate", lambda *_: None)
+    stages_b._release_reviewed(P, it, None, [])
+    record = stages_b._live_release(P, iid)
+    assert record["frontier"]["teacher_runs"] == 3
+    assert record["frontier"]["teacher_infra"] == 1
+    assert len(record["calib_runs"]) == 6
