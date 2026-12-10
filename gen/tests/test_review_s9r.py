@@ -3173,7 +3173,7 @@ def test_review_remaining_allowance(tmp_path, spent, estimate):
         held, = db.execute("SELECT est_usd FROM calls WHERE id=?", (rec["ledger_call"],)).fetchone()
     assert held == min(estimate, 10 - spent)
     agent, = read_json(Path(rec["config"]))["agents"]
-    assert float(agent["kwargs"]["max_budget_usd"]) == held
+    assert float(agent["kwargs"]["max_budget_usd"]) == pytest.approx(held - 0.01)
     assert read_json(Path(rec["config"]))["retry"]["max_retries"] == 0
     P.ledger.settle(rec["ledger_call"], None)
     assert P.ledger.settled_usd(rec["ledger_call"], iid, "S9R") == held
@@ -3210,3 +3210,24 @@ def test_unverified_review_agent_fails_closed():
 def test_review_cap_cannot_bypass_its_stage(budget):
     with pytest.raises(ValueError, match="item_review_usd_cap"):
         load_config(overrides={"budget": budget})
+
+
+def test_review_preflight_settled_once_and_tiny_hold_refused(tmp_path):
+    from tbsgen.budget import BudgetStop
+    P, iid, _ = _env(tmp_path)
+    P.cfg["budget"]["item_review_usd_cap"] = 1
+    P.cfg["review"]["preflight_usd"] = 0.04
+    call = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="first", send=True)
+    for _ in range(2):
+        P.ledger.settle(call, 0.94)
+        assert P.ledger.settled_usd(call, iid, "S9R") == pytest.approx(0.98)
+    with pytest.raises(BudgetStop, match="item_review_usd"):
+        P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="retry", send=True)
+
+
+def test_uncapped_review_ignores_preflight():
+    from tbsgen import calib
+    cfg = {"budget": {}, "review": {"preflight_usd": 99}}
+    conf = {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}}
+    calib.apply_review_budget(cfg, {"who": "review"}, None, None, conf)
+    assert conf == {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}}

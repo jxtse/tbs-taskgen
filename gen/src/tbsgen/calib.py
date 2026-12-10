@@ -1122,7 +1122,7 @@ def check_review_agent(cfg, rec, conf):
 def apply_review_budget(cfg, rec, ledger, call, conf):
     if rec["who"] == "review" and cfg["budget"].get("item_review_usd_cap") is not None:
         allowance = ledger.review_job_allowance(rec["item"], rec["ledger_stage"], call)
-        conf["agents"][0]["kwargs"]["max_budget_usd"] = str(allowance)
+        conf["agents"][0]["kwargs"]["max_budget_usd"] = str(allowance - float(cfg["review"].get("preflight_usd", 0.01)))
         conf["retry"]["max_retries"] = 0
         write_json(Path(rec["config"]), conf)
 

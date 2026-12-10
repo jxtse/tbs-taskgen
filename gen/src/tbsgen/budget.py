@@ -130,6 +130,8 @@ class Ledger:
         with self._db(init_deadline) as db:
             sqlite_wait(db, lambda: db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA), init_deadline, "run ledger")
             cols = {r[1] for r in db.execute("PRAGMA table_info(calls)")}
+            if "preflight_usd" not in cols:
+                db.execute("ALTER TABLE calls ADD COLUMN preflight_usd REAL")
             if "cost_kind" not in cols:     # added for S9 runs: reported / tokens / reservation (older ledgers: NULL)
                 db.execute("ALTER TABLE calls ADD COLUMN cost_kind TEXT")
             if "harden" not in cols:        # hardening round of the call (older ledgers: NULL = first version)
@@ -333,12 +335,17 @@ class Ledger:
                         db.execute("UPDATE calls SET status='sent' WHERE id=?", held)
                     db.commit()
                     return held[0]
+            preflight = None
             if real:
                 remaining = _review_remaining(db, b, item, stage)
                 if remaining is not None:
                     if remaining <= 0:
                         raise BudgetStop("item_review_usd", f"{item} review allowance exhausted")
                     est = min(est, remaining)
+                    if stage == "S9R" and job:
+                        preflight = float(self.cfg["review"].get("preflight_usd", 0.01))
+                        if est <= preflight:
+                            raise BudgetStop("item_review_usd", "remaining review hold cannot fund the agent")
             row = db.execute("SELECT open, reason FROM breaker WHERE model=?", (model,)).fetchone()
             if row and row[0]:
                 raise BudgetStop("breaker_open", f"{model}: {row[1]}")
@@ -422,15 +429,15 @@ class Ledger:
                 if n >= int(cap_i):
                     raise BudgetStop("item_calls", f"{item} {cap_i} calls")
             if reservation_key is not None and readmit:
-                db.execute("UPDATE calls SET status='sent', est_usd=?, usd=NULL, ended=NULL, cost_kind=NULL "
-                           "WHERE id=?", (est, held[0]))
+                db.execute("UPDATE calls SET status='sent', est_usd=?, preflight_usd=?, usd=NULL, ended=NULL, cost_kind=NULL "
+                           "WHERE id=?", (est, preflight, held[0]))
                 db.commit()
                 return held[0]
             cur = db.execute(
-                "INSERT INTO calls(day,started,model,real,stage,item,status,est_usd,prompt_sha,harden,variant,reservation_key) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO calls(day,started,model,real,stage,item,status,est_usd,prompt_sha,harden,variant,reservation_key,preflight_usd) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (day, time.time(), model, int(real), stage, item, "sent" if send else "reserved", est, prompt_sha, hk or None,
-                 vk or None, reservation_key))
+                 vk or None, reservation_key, preflight))
             db.execute("COMMIT")
             return cur.lastrowid
         except BudgetStop as exc:
@@ -493,10 +500,10 @@ class Ledger:
     def _settle(db, call_id, usd, status, note, kind, usage):
         kind = "reservation" if usd is None else (kind or "reported")
         u = usage or {}
-        db.execute("UPDATE calls SET ended=?, status=?, usd=COALESCE(?, est_usd), error=?, cost_kind=?, "
+        db.execute("UPDATE calls SET ended=?, status=?, usd=COALESCE(? + CASE WHEN ? THEN COALESCE(preflight_usd,0) ELSE 0 END, est_usd), error=?, cost_kind=?, "
                    "in_tok=COALESCE(?, in_tok), out_tok=COALESCE(?, out_tok), cache_read=COALESCE(?, cache_read), "
                    "cache_write=COALESCE(?, cache_write) WHERE id=?",
-                   (time.time(), status, usd, note[:500], kind, u.get("input_tokens"), u.get("output_tokens"),
+                   (time.time(), status, usd, kind not in ("not_launched", "not_started", "expired_unsent"), note[:500], kind, u.get("input_tokens"), u.get("output_tokens"),
                     u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"), call_id))
 
     # ------------------------------------------------------------------ breaker / reports

@@ -52,10 +52,7 @@ DEFAULTS: dict[str, Any] = {
         # rounds' cap, so an item whose item_harden_usd_cap is spent still gets its variant rounds
         "item_variant_usd_cap": 15.0,
         # Per-paper review admission allowance (None = unlimited). Clamp each reservation to remaining USD.
-        # Each supported reviewer receives its admitted estimate as a per-attempt CLI budget.
-        # Bounds review agent + Harbor trial spend. The external launcher's readiness ping is excluded.
-        # At default Opus prices, six 4-output-token tries cost at most $0.000600 in output per job,
-        # plus $0.000005 per billed input token across the tries (including message framing).
+        # The CLI receives the hold less review.preflight_usd for the launcher.
         "item_review_usd_cap": None,
         "item_review_usd_cap_stages": ["S9R"],
         "run_calls_per_model": {},
@@ -683,6 +680,7 @@ DEFAULTS: dict[str, Any] = {
     #     S4c = "deepseek"; S5G = "opus"; "S9:glm" = "deepseek"; "S9:teacher" = "opus"; S9R = "opus"
     "concurrency": None,
     "review": {
+        "preflight_usd": 0.01,  # reserved per capped launch and booked alongside reported agent spend
         # A Claude Code agent (fresh context, inside the task's own image, model endpoint only) audits every task
         # S9 would keep (calib.keep_labels; under ds4 hard / medium / frontier) and, as a diagnosis, the labels in
         # review_parked.  Verdicts pass /
@@ -804,6 +802,9 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     if cfg["budget"].get("item_review_usd_cap") is not None:
         from math import isfinite
         cap = float(cfg["budget"]["item_review_usd_cap"])
+        preflight = float(cfg["review"].get("preflight_usd", 0.01))
+        if not isfinite(preflight) or preflight < 0:
+            raise ValueError("review.preflight_usd must be finite and nonnegative")
         if not isfinite(cap) or cap < 0:
             raise ValueError("item_review_usd_cap must be a finite nonnegative number")
         if "S9R" not in (cfg["budget"].get("item_review_usd_cap_stages") or ["S9R"]):
