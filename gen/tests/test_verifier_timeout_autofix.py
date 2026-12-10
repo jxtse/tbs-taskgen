@@ -481,3 +481,26 @@ def test_reviewed_task_failing_only_official_checks_is_parked_not_dropped(tmp_pa
         ok=False, errors=list(errors), warnings=[], run_solution_timeouts={}, official_failures=failures))
     stages_b.pkg(pipeline, it)
     assert it.state["status"] == status and it.state["reason"].startswith(prefix), it.state["reason"]
+
+
+def test_official_failure_does_not_hide_a_changed_locked_truth(tmp_path, monkeypatch):
+    """Codex review on #94: with an official-format failure present the locked-baseline check still runs, so a
+    revision that also changed the locked hidden truth is reported and dropped, not parked as a format problem."""
+    from tbsgen import review as review_mod
+    pipeline, it, _ = _setup(tmp_path, "run_solution(60)", locked=True)
+    it.state["locked_tree_sha"] = stages_b._locked_tree_sha(it.p("pkg"))
+    it.state["revision_data_hash"] = review_mod.pkg_data_hash(it.p("pkg"))
+    it.save()
+    it.p("runs/s7-1/detA/tests/truth/sample").write_text("2")          # the revision changed the locked truth
+    official_err = "check-task-absolute-path: instruction.md uses relative paths (should be absolute under /app): a.csv"
+    real = package.validate_pkg
+
+    def with_official_failure(*a, **k):
+        v = real(*a, **k)
+        return dict(v, ok=False, errors=[*v.get("errors", []), official_err],
+                    official_failures=[*v.get("official_failures", []), official_err])
+
+    monkeypatch.setattr(package, "validate_pkg", with_official_failure)
+    stages_b.pkg(pipeline, it)
+    assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed"), it.state["reason"]
+    assert any("locked reference" in e for e in read_json(it.p("PKG_check.json"))["errors"])

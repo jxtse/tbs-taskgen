@@ -873,7 +873,11 @@ def pkg(P, it):
             v = dict(v, ok=False, errors=list(v.get("errors") or []) + [f"targeting_leak: {tl[:3]}"])
     if it.state.get("prereview_pending"):
         return prereview_flow.finish_package(it, out, v)
-    if it.state.get("thresholds_locked") and (v["ok"] or v.get("run_solution_timeouts", {}).get("errors")):
+    official_failures = set(v.get("official_failures") or ())
+    official_only_pre = not v["ok"] and bool(v.get("errors")) and set(map(str, v["errors"])) <= official_failures
+    if it.state.get("thresholds_locked") and (v["ok"] or v.get("run_solution_timeouts", {}).get("errors")
+                                              or official_only_pre):
+        # an official-format failure must not hide a locked-revision failure: check the locked baseline too
         why = _revision_pkg_problem(it, gate)
         if not why and locked_package and not it.state.get("locked_tree_sha"):
             why = "cannot verify the reviewed reference and hidden/truth trees"
@@ -884,7 +888,7 @@ def pkg(P, it):
     if not v["ok"]:
         raw = v.get("errors")
         errs = [str(x) for x in (raw if isinstance(raw, (list, tuple)) else []) if x]
-        official_only = bool(errs) and set(errs) <= set(v.get("official_failures") or ())
+        official_only = bool(errs) and set(errs) <= official_failures
         if it.state.get("thresholds_locked") and not timeout_only:
             # the package the review revision produced is broken: retry the revision (feedback) / drop.  A package
             # that fails only the official repository's static checks (e.g. a statement written before the official
