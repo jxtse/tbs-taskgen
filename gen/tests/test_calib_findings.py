@@ -36,3 +36,11 @@ def test_paid_quota_rollover(tmp_path):
     retry._maybe(p, it, now, p.cfg, book, False)
     assert retry._maybe(p, it, now + 600, p.cfg, book, False)["applied"]
     assert book["paid_count"] == 1
+
+
+def test_first_retry_is_available(tmp_path):
+    p = pipeline(tmp_path, retry=dict(classes={"model_error": dict(max_attempts=1, backoff=[10])}))
+    item(p, "S8", "parked", "model_error:S8:server")
+    assert retry.sweep(p, now=100, force=True)[0]["action"] == "scheduled"
+    assert retry.sweep(p, now=101, force=True) == []
+    assert retry.sweep(p, now=110, force=True)[0]["applied"]

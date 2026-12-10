@@ -385,7 +385,7 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
     # attempts that already ended with this very normalised reason again (a counter reset by a stage change
     # starts over): the same failure coming back max_attempts times is deterministic, not worth the rest of the budget
     same = int(counter.get("same") or 0) + 1 if counter.get("last_norm") == norm else 0
-    if n >= policy.max_attempts or same >= policy.max_attempts:
+    if n >= policy.max_attempts:
         return _park_exhausted(P, it, policy, reason, n, now, dry_run)
     next_at = float(counter.get("next_at") or 0)
     if not next_at:                     # first sight: record it and wait the first backoff
