@@ -24,6 +24,7 @@ Sources of the catalogue (counts are from the production run the rules were dist
 from __future__ import annotations
 
 import ast
+import stat
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -222,18 +223,43 @@ def _output_aliases(tree: ast.AST) -> dict:
     return aliases
 
 
+def plain_files(root: Path) -> list[Path]:
+    """Inventory without following links. Validate the entire tree before opening any file."""
+    files = []
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            pending.extend(path.iterdir())
+        elif path != root and stat.S_ISREG(mode):
+            files.append(path)
+        else:
+            raise ValueError(f"unexpected file type in generated tree: {path}")
+    return sorted(files)
+
+
+def authored_test_files(tests: Path):
+    excluded = {"hidden", "truth", "__pycache__"}
+    files = plain_files(tests) if tests.exists() else []
+    for path in files:
+        rel = path.relative_to(tests)
+        if not excluded.intersection(rel.parts) and str(rel) not in {"_metrics.py", "test.sh"}:
+            yield path
+
+
 def verifier_lint(tests_dir: Path) -> list[dict]:
     """Static findings in the grader sources (tests/*.py except the provided _metrics helper):
     recursive walks / copies / permission changes over the agent's output directory (S1/S2) and subprocesses
     started without their own session (S3).  Each finding: {lesson, file, line, call}."""
     found = []
-    for f in sorted(Path(tests_dir).glob("*.py")):
-        if f.name == "_metrics.py":
+    for f in authored_test_files(tests_dir):
+        if f.suffix != ".py":
             continue
         try:
             tree = ast.parse(f.read_text(errors="replace"))
         except SyntaxError as e:
-            found.append(dict(lesson="parse", file=f.name, line=e.lineno or 0, call="syntax error"))
+            found.append(dict(lesson="parse", file=f.relative_to(tests_dir).as_posix(), line=e.lineno or 0, call="syntax error"))
             continue
         aliases = _output_aliases(tree)
         session_dicts = _session_dicts(tree)
@@ -245,13 +271,13 @@ def verifier_lint(tests_dir: Path) -> list[dict]:
             owner = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else ""
             lesson = _UNSAFE_CALLS.get(name)
             if lesson and _names_output(n, aliases) and not _safe_walk(n, name):
-                found.append(dict(lesson=lesson, file=f.name, line=n.lineno, call=name))
+                found.append(dict(lesson=lesson, file=f.relative_to(tests_dir).as_posix(), line=n.lineno, call=name))
             if name in _SUBPROCESS and owner in ("subprocess", "sp"):
                 session = any(_session_keyword(k.arg, k.value) or
                               (k.arg is None and isinstance(k.value, ast.Name) and k.value.id in session_dicts)
                               for k in n.keywords)
                 if not session and not _system_tool(n):
-                    found.append(dict(lesson="S3", file=f.name, line=n.lineno, call=f"{owner}.{name}"))
+                    found.append(dict(lesson="S3", file=f.relative_to(tests_dir).as_posix(), line=n.lineno, call=f"{owner}.{name}"))
     return found
 
 

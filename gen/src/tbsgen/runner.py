@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import stat
 import shlex
 import shutil
 from pathlib import Path
 
 from . import sandbox, taskimage
+from .lessons import authored_test_files, plain_files
 from .state import read_json
 
 METRICS_HELPER = Path(__file__).with_name("templates_metrics.py")
@@ -37,22 +37,6 @@ TASK_VERIFIER_PRE = ("mkdir -p /app/output /app/data /tests && cp -a /src/tests/
 
 def verifier_pre(item_dir):
     return TASK_VERIFIER_PRE if taskimage.is_task(read_json(item_dir / "state.json", {})) else VERIFIER_PRE
-
-
-def plain_files(root: Path) -> list[Path]:
-    """Inventory without following links. Validate the entire tree before opening any file."""
-    files = []
-    pending = [root]
-    while pending:
-        path = pending.pop()
-        mode = path.lstat().st_mode
-        if stat.S_ISDIR(mode):
-            pending.extend(path.iterdir())
-        elif path != root and stat.S_ISREG(mode):
-            files.append(path)
-        else:
-            raise ValueError(f"unexpected file type in generated tree: {path}")
-    return sorted(files)
 
 
 def public_manifest(root: Path) -> list[str]:
@@ -300,15 +284,6 @@ def task_spec(task: Path) -> dict | None:
         return json.loads(p.read_text()) if p.exists() else None
     except (OSError, ValueError):
         return None
-
-
-def authored_test_files(tests: Path):
-    excluded = {"hidden", "truth", "__pycache__"}
-    files = plain_files(tests) if tests.exists() else []
-    for path in files:
-        rel = path.relative_to(tests)
-        if not excluded.intersection(rel.parts) and str(rel) not in {"_metrics.py", "test.sh"}:
-            yield path
 
 
 def copy_authored_tests(tests: Path, dst: Path):

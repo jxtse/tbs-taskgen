@@ -73,3 +73,10 @@ def test_remeasured_threshold_requests_verifier(tmp_path, monkeypatch):
     it = SimpleNamespace(p=tmp_path.joinpath, state={}, advance=lambda *a, **kw: None, save=lambda: None)
     stages_a.s6b(SimpleNamespace(cfg={}), it)
     assert it.state.get("regen_6c")
+
+
+def test_nested_authored_verifier_lint(tmp_path):
+    helper = tmp_path / "criteria/helper.py"
+    helper.parent.mkdir()
+    helper.write_text('subprocess.run(["python", entry])')
+    assert [(f["lesson"], f["file"]) for f in lessons.verifier_lint(tmp_path)] == [("S3", "criteria/helper.py")]
