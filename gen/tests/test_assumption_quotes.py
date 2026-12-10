@@ -119,3 +119,17 @@ def test_rejected_patch_archived_as_data(tmp_path, monkeypatch):
     assert target.read_text() == "original"
     assert json.loads((tmp_path / "repair/round-1/rejected.json").read_text()) == patch
 
+
+def test_environment_repair_invalidates_receipt(tmp_path, monkeypatch):
+    it, saved = _item(tmp_path, ["oracle"])
+    it.state.update(image_kind="task", image_digest="old")
+    env = it.p("task", "environment")
+    env.mkdir()
+    (env / "requirements.txt").write_text("old")
+    it.p("S6I_image.json").write_text('{"ok": true}')
+    monkeypatch.setattr(stages_b, "parse_files", lambda *a, **kw: {"environment/requirements.txt": "new"})
+    monkeypatch.setattr(stages_b, "save_raw", lambda *a: None)
+    client = SimpleNamespace(chat=lambda *a, **kw: SimpleNamespace(text="", stop_reason="end_turn"))
+    stages_b.s8(SimpleNamespace(cfg=load_config(None), client=lambda role: client), it)
+    assert saved["goto"][0] == "S6I"
+    assert not it.state.get("image_digest") and not it.p("S6I_image.json").exists()

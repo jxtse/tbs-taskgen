@@ -180,7 +180,15 @@ def s8(P, it):
     it.save()
     if not rv["ok"] or not patch:
         return it.goto("S8", "repair_rejected:" + ";".join(rv["reasons"] or ["empty patch"]))
+    environment_changed = any(Path(rel).parts[0] == "environment" for rel in patch)
+    if environment_changed:
+        it.p("S6I_image.json").unlink(missing_ok=True)
+        for field in ("image_digest", "image_tag", "image_manifest", "inventory", "inventory_hash", "image_resume_stage"):
+            it.state.pop(field, None)
+        it.save()
     repair.apply(task, patch)
+    if environment_changed:
+        return it.goto("S6I", f"environment repaired round {rounds + 1}")
     back = "S6A_run" if not str(it.state.get("repair_from", "")).startswith("gates:") else "S7"
     it.goto(back, f"repaired round {rounds + 1}")
 
