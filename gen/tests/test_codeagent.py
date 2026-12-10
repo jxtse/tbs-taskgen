@@ -335,11 +335,12 @@ def test_s4c_unbacked_runnable_verdict_after_agent_error_retries(tmp_path, monke
 
 def test_s4c_complete_negative_verdict_after_agent_error_is_kept(tmp_path, monkeypatch):
     P, it, _ = _agent_item(tmp_path, monkeypatch, {
-        "runnability.json": json.dumps({"runnable": False, "reason": "needs_gpu"}), "HOWTO.md": "x"}, stage="S4c")
+        "runnability.json": json.dumps({"runnable": False, "reason": "needs_gpu"}), "HOWTO.md": "x", "setup.sh": "diagnostic"}, stage="S4c")
     P.step(it.load())
     _agent_failure(it, "S4c", "AgentTimeoutError")
     P.step(it.load())
     st = it.load().state
+    assert it.p("S4c/setup.sh").read_text() == "diagnostic"
     assert st["status"] == "dropped" and st["reason"] == "code_needs_gpu"
 
 
@@ -359,7 +360,7 @@ def test_s4c_runnable_then_s5g(tmp_path, monkeypatch):
     P.run(max_steps=2, until="S4c")
     st = P.store.item(it.item_id).state
     assert st["stage"] == "S5G", st
-    assert not it.p("S4c", "setup.sh").exists()
+    assert it.p("S4c", "setup.sh").read_text() == "old install"
     assert read_json(it.p("S4c_runnability.json"))["cost_usd"] == 3.5
     with P.ledger._db() as db:
         rows = db.execute("SELECT stage, usd, status FROM calls WHERE item=?", (it.item_id,)).fetchall()

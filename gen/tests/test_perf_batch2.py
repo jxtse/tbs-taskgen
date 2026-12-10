@@ -142,6 +142,12 @@ def test_s4c_setup_sh_staged_and_stop_hook_dockerfile_lint(tmp_path):
 
     work = it.p("S5G", "work")
     codeagent.stage_inputs(cfg, it, work, with_contract=True)
+    assert not (work / "setup.sh").exists()
+    import hashlib
+    write_json(it.p("S4c/run.json"), {"trial": "accepted"})
+    write_json(it.p("S4c/accepted_setup.json"), {"trial": "accepted",
+               "sha256": hashlib.sha256(it.p("S4c/setup.sh").read_bytes()).hexdigest()})
+    codeagent.stage_inputs(cfg, it, work, with_contract=True)
     assert (work / "setup.sh").is_file()
     assert "numpy==1.26.4" in (work / "setup.sh").read_text()
     linter = work / "contract" / "lint_image.py"

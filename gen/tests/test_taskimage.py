@@ -1024,7 +1024,7 @@ def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enable
     task = Path(rec["task"])
     work = task / "environment/work"
     active = bool(stage == "S5G" and images and enabled)
-    assert (work / "setup.sh").exists() == active
+    assert not (work / "setup.sh").exists()  # legacy aggregate has no acceptance receipt
     assert (work / "contract/lint_image.py").exists() == active
     hook = work / "contract/stop_check.py"
     assert ("lint_image.py" in (hook.read_text() if hook.exists() else "")) == active

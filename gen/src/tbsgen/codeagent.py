@@ -1082,8 +1082,13 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         from .lessons import self_check_script
         (work / "contract" / "self_check.py").write_text(self_check_script())
         if lint:
-            if it.p("S4c/setup.sh").is_file():
-                shutil.copy(it.p("S4c/setup.sh"), work / "setup.sh")
+            receipt = read_json(it.p("S4c/accepted_setup.json"), {}) or {}
+            trial = (read_json(it.p("S4c/run.json"), {}) or {}).get("trial")
+            setup = it.p("S4c/setup.sh")
+            if trial and receipt.get("trial") == trial and setup.is_file():
+                body = setup.read_bytes()
+                if hashlib.sha256(body).hexdigest() == receipt.get("sha256"):
+                    (work / "setup.sh").write_bytes(body)
             from .taskimage import dockerfile_lint_script
             (work / "contract" / "lint_image.py").write_text(dockerfile_lint_script())
     return dict(work=str(work))
