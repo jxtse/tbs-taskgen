@@ -1109,15 +1109,22 @@ def bind_reservation(rec, ledger):
     rec["reservation_key"] = key
 
 
-def apply_review_budget(cfg, rec, ledger, call, conf):
+def check_review_agent(cfg, rec, conf):
     if rec["who"] != "review" or cfg["budget"].get("item_review_usd_cap") is None:
         return
-    agent, = conf["agents"]
-    if agent.get("name") == "claude-code":
+    from .config import review_agent_supports_budget
+    from .models import ModelError
+    agents = conf.get("agents") or []
+    if len(agents) != 1 or not review_agent_supports_budget(agents[0].get("import_path"), agents[0].get("name")):
+        raise ModelError("config", "prepared review agent cannot enforce --max-budget-usd")
+
+
+def apply_review_budget(cfg, rec, ledger, call, conf):
+    if rec["who"] == "review" and cfg["budget"].get("item_review_usd_cap") is not None:
         allowance = ledger.review_job_allowance(rec["item"], rec["ledger_stage"], call)
-        if allowance is not None:
-            agent["kwargs"]["max_budget_usd"] = str(allowance)
-            write_json(Path(rec["config"]), conf)
+        conf["agents"][0]["kwargs"]["max_budget_usd"] = str(allowance)
+        conf["retry"]["max_retries"] = 0
+        write_json(Path(rec["config"]), conf)
 
 
 def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
@@ -1159,6 +1166,7 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
         rec["blocked"] = f"job config {rec['config']} unreadable ({type(e).__name__}); run prepare again"
         save(rec)
         return rec
+    check_review_agent(cfg, rec, conf)
     item_dir = Path(rec["config"]).parent.parent
     if rec["who"] == "review":
         from .review import bind_launch_snapshot

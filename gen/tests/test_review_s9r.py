@@ -3155,10 +3155,11 @@ def test_crash_parking_releases_only_unstarted_jobs(tmp_path, monkeypatch, stage
     assert P.item_cost(iid)["calls"] == 1
 
 
-@pytest.mark.parametrize("spent,estimate", [(7, 3), (0, 20)])
+@pytest.mark.parametrize("spent,estimate", [(7, 3), (0, 20), (0, 3)])
 def test_review_remaining_allowance(tmp_path, spent, estimate):
     from tbsgen import stages_b
-    P, iid, _ = _env(tmp_path, est_usd_per_run=estimate)
+    route = "s9t_agent:ClaudeCodeS9Teacher" if estimate == 3 else None
+    P, iid, _ = _env(tmp_path, est_usd_per_run=estimate, teacher_agent=route)
     P.cfg["budget"]["item_review_usd_cap"] = 10
     if spent:
         P.ledger.settle(P.ledger.reserve("opus", "S9R", iid, True, est_usd=spent), spent)
@@ -3170,6 +3171,42 @@ def test_review_remaining_allowance(tmp_path, spent, estimate):
     assert rec["submitted"]
     with P.ledger._db() as db:
         held, = db.execute("SELECT est_usd FROM calls WHERE id=?", (rec["ledger_call"],)).fetchone()
-    assert held == 10 - spent
+    assert held == min(estimate, 10 - spent)
     agent, = read_json(Path(rec["config"]))["agents"]
-    assert float(agent["kwargs"]["max_budget_usd"]) == 10 - spent
+    assert float(agent["kwargs"]["max_budget_usd"]) == held
+    assert read_json(Path(rec["config"]))["retry"]["max_retries"] == 0
+    P.ledger.settle(rec["ledger_call"], None)
+    assert P.ledger.settled_usd(rec["ledger_call"], iid, "S9R") == held
+
+
+@pytest.mark.parametrize("spent", [7, 10])
+def test_unsent_review_cap_rollout(tmp_path, spent):
+    from tbsgen.budget import BudgetStop
+    P, iid, _ = _env(tmp_path)
+    hold = P.ledger.reserve("opus", "S9R", iid, True, est_usd=8, reservation_key="pending")
+    P.ledger.settle(P.ledger.reserve("opus", "S9R", iid, True, est_usd=spent), spent)
+    P.cfg["budget"]["item_review_usd_cap"] = 10
+    def send():
+        return P.ledger.reserve("opus", "S9R", iid, True, est_usd=8, reservation_key="pending", send=True)
+    if spent == 10:
+        with pytest.raises(BudgetStop) as exc:
+            send()
+        assert exc.value.cancelled_unstarted
+    else:
+        assert send() == hold
+    with P.ledger._db() as db:
+        assert db.execute("SELECT status, COALESCE(usd,est_usd) FROM calls WHERE id=?", (hold,)).fetchone() == (
+            ("cancelled", 0) if spent == 10 else ("sent", 3))
+
+
+def test_unverified_review_agent_fails_closed():
+    with pytest.raises(ValueError, match="max-budget-usd"):
+        load_config(overrides={"budget": {"item_review_usd_cap": 30}, "calib": {"teacher_agent": "other:Agent"}})
+
+
+
+@pytest.mark.parametrize("budget", [{"item_review_usd_cap": float("nan")},
+                                    {"item_review_usd_cap": 30, "item_review_usd_cap_stages": ["S8"]}])
+def test_review_cap_cannot_bypass_its_stage(budget):
+    with pytest.raises(ValueError, match="item_review_usd_cap"):
+        load_config(overrides={"budget": budget})

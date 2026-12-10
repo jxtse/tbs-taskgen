@@ -254,7 +254,8 @@ class Ledger:
 
     def review_job_allowance(self, item, stage, call):
         with contextlib.closing(self._db()) as db:
-            return _review_remaining(db, self.cfg["budget"], item, stage, call)
+            return db.execute("SELECT est_usd FROM calls WHERE id=? AND item=? AND stage=?",
+                              (call, item, stage)).fetchone()[0]
 
     def window_usage(self, db=None, day=None):
         if db is None:
@@ -314,7 +315,14 @@ class Ledger:
                                (time.time(), reservation_key, day, job))
                 held = db.execute("SELECT id FROM calls WHERE reservation_key=? AND "
                                   "(status='reserved' OR (? AND status='sent'))", (reservation_key, job)).fetchone()
-                if held:
+                readmit = (held and send and job and not adopt_started and real
+                           and _review_remaining(db, b, item, stage) is not None)
+                if readmit:
+                    # Admission is atomic with send. Remove the previous unsent hold from every cap
+                    # while evaluating the replacement, and commit cancellation if admission fails.
+                    db.execute("UPDATE calls SET status='cancelled', usd=0, ended=?, cost_kind='expired_unsent' "
+                               "WHERE id=?", (time.time(), held[0]))
+                elif held:
                     if send:
                         db.execute("UPDATE calls SET status='sent' WHERE id=?", held)
                     db.commit()
@@ -407,6 +415,11 @@ class Ledger:
                                (item,)).fetchone()[0]
                 if n >= int(cap_i):
                     raise BudgetStop("item_calls", f"{item} {cap_i} calls")
+            if reservation_key is not None and readmit:
+                db.execute("UPDATE calls SET status='sent', est_usd=?, usd=NULL, ended=NULL, cost_kind=NULL "
+                           "WHERE id=?", (est, held[0]))
+                db.commit()
+                return held[0]
             cur = db.execute(
                 "INSERT INTO calls(day,started,model,real,stage,item,status,est_usd,prompt_sha,harden,variant,reservation_key) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",

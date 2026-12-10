@@ -50,8 +50,7 @@ DEFAULTS: dict[str, Any] = {
         # rounds' cap, so an item whose item_harden_usd_cap is spent still gets its variant rounds
         "item_variant_usd_cap": 15.0,
         # Per-paper review admission allowance (None = unlimited). Clamp each reservation to remaining USD.
-        # Built-in Claude Code also receives that remaining runtime budget. Custom agents without a known
-        # budget interface can exceed the cap by the last review run's actual overshoot.
+        # Each supported reviewer receives its admitted estimate as a per-attempt CLI budget.
         "item_review_usd_cap": None,
         "item_review_usd_cap_stages": ["S9R"],
         "run_calls_per_model": {},
@@ -765,6 +764,12 @@ def _merge(a: dict, b: dict) -> dict:
     return out
 
 
+def review_agent_supports_budget(import_path, harness):
+    if import_path:
+        return import_path == "s9t_agent:ClaudeCodeS9Teacher"
+    return harness == "claude-code"
+
+
 def load_config(path: str | Path | None = None, overrides: dict | None = None) -> dict:
     cfg = copy.deepcopy(DEFAULTS)
     settings = {}
@@ -791,6 +796,20 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     if "hosts" in cfg["fulltext"]["remote"]:
         raise ValueError("fetch.remote.hosts is unsupported: configure a single remote host with remote.host")
     calib = cfg["calib"]
+    if cfg["budget"].get("item_review_usd_cap") is not None:
+        from math import isfinite
+        cap = float(cfg["budget"]["item_review_usd_cap"])
+        if not isfinite(cap) or cap < 0:
+            raise ValueError("item_review_usd_cap must be a finite nonnegative number")
+        if "S9R" not in (cfg["budget"].get("item_review_usd_cap_stages") or ["S9R"]):
+            raise ValueError("item_review_usd_cap_stages must include S9R when the review cap is set")
+        agent = cfg["review"].get("agent") or calib.get("teacher_agent")
+        if not review_agent_supports_budget(agent, calib["harness"]):
+            raise ValueError("item_review_usd_cap requires a review agent that supports --max-budget-usd")
+        estimate = cfg["review"].get("est_usd_per_run")
+        estimate = float(calib["est_usd_per_run"] if estimate is None else estimate)
+        if not isfinite(estimate) or estimate <= 0:
+            raise ValueError("item_review_usd_cap requires a positive review estimate")
     for key in ("ds4_student_runs", "ds4_teacher_runs", "ds4_medium_min"):
         if type(calib[key]) is not int or calib[key] < 1:
             raise ValueError(f"calib.{key} must be a positive integer")

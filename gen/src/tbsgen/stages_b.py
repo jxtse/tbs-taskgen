@@ -1624,6 +1624,7 @@ def manual_launch(P, it, job, attempt):
         if not isinstance(conf, dict):
             raise ValueError("prepared job config is missing or unreadable")
         if review_job:
+            calib.check_review_agent(cfg, rec, conf)
             stale = review.bind_launch_snapshot(it.dir, rec, conf)
         else:
             stale = calib.bind_launch_task(cfg, it.dir, rec, conf)
