@@ -80,7 +80,7 @@ def test_lint_accepts_safe_forms(tmp_path):
             for root, dirs, files in os.walk(OUT, followlinks=False):
                 dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(root, x))]
             subprocess.run(["true"], start_new_session=True, timeout=5)
-            subprocess.Popen(["true"], **kw)
+            subprocess.Popen(["true"], start_new_session=True, **kw)
             os.chmod("/tmp/work", 0o755)
     """)
     assert lessons.verifier_lint(d) == []
@@ -112,3 +112,51 @@ def test_gate_is_blocking():
     assert "verifier_safety" in gates.REVIEW_GATES
     pol = gates.gate_policy({"gates": {"blocking": ["oracle"]}}, {"verifier_safety": False})
     assert pol["blocking"] == ["verifier_safety"] and not pol["ok"]
+
+
+def test_legacy_authoring_prompt_has_the_lessons_too():
+    """taskimage.enabled = false selects LEGACY_AUTHOR: it carries the same catalogue and self-check step."""
+    text = prompts_code.LEGACY_AUTHOR.format(item="i", minutes=60, forms=["PROG"], hours_lo=2, hours_hi=6)
+    for x in lessons.LESSONS:
+        assert f"[{x.id}]" in text
+    assert "self_check.py" in text
+
+
+def test_lint_does_not_trust_dynamic_subprocess_kwargs(tmp_path):
+    d = _tests(tmp_path, """
+        import subprocess
+        def run(cmd, **kwargs):
+            return subprocess.run(cmd, **kwargs)                 # may omit start_new_session
+        def safe(cmd, **kwargs):
+            return subprocess.run(cmd, start_new_session=True, **kwargs)
+        """)
+    hits = [h for h in lessons.verifier_lint(d) if h["lesson"] == "S3"]
+    assert [h["line"] for h in hits] == [4]
+
+
+def test_lint_reads_a_kwargs_dict_built_in_the_file(tmp_path):
+    d = _tests(tmp_path, """
+        import subprocess
+        def a(cmd):
+            kwargs = {"text": True, "start_new_session": True}
+            return subprocess.Popen(cmd, **kwargs)
+        def b(cmd):
+            kw = dict(text=True, start_new_session=True)
+            return subprocess.run(cmd, **kw)
+        def c(cmd):
+            opts = {"text": True, "start_new_session": False}
+            return subprocess.run(cmd, **opts)
+        """)
+    assert [h["line"] for h in lessons.verifier_lint(d) if h["lesson"] == "S3"] == [11]
+
+
+def test_lint_exempts_fixed_system_tools_but_not_interpreters(tmp_path):
+    d = _tests(tmp_path, """
+        import subprocess, sys
+        def f(work, cli):
+            subprocess.run(["chmod", "-R", "a+rwX", work], check=False)
+            subprocess.run(["timeout", "5", sys.executable, cli])
+            subprocess.run([sys.executable, cli])
+            subprocess.run(["bash", "-c", "x"])
+        """)
+    assert [h["line"] for h in lessons.verifier_lint(d) if h["lesson"] == "S3"] == [5, 6, 7]

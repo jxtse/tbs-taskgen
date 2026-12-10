@@ -215,6 +215,7 @@ def verifier_lint(tests_dir: Path) -> list[dict]:
             found.append(dict(lesson="parse", file=f.name, line=e.lineno or 0, call="syntax error"))
             continue
         aliases = _output_aliases(tree)
+        session_dicts = _session_dicts(tree)
         for n in ast.walk(tree):
             if not isinstance(n, ast.Call):
                 continue
@@ -226,10 +227,43 @@ def verifier_lint(tests_dir: Path) -> list[dict]:
                 found.append(dict(lesson=lesson, file=f.name, line=n.lineno, call=name))
             if name in _SUBPROCESS and owner in ("subprocess", "sp"):
                 kws = {k.arg for k in n.keywords}
-                # **kwargs cannot be judged statically; an explicit session / preexec is the safe form
-                if None not in kws and "start_new_session" not in kws and "preexec_fn" not in kws:
+                # only an explicit keyword shows the child gets its own session; **kwargs counts only when it is a
+                # dict this file builds with start_new_session=True (or preexec_fn) in it
+                kws |= {"start_new_session" for k in n.keywords
+                        if k.arg is None and isinstance(k.value, ast.Name) and k.value.id in session_dicts}
+                if "start_new_session" not in kws and "preexec_fn" not in kws and not _system_tool(n):
                     found.append(dict(lesson="S3", file=f.name, line=n.lineno, call=f"{owner}.{name}"))
     return found
+
+
+_RUNS_CODE = re.compile(r"(^|/)(python[\d.]*|bash|sh|dash|zsh|env|timeout|nohup|setsid|sudo|su|runuser|nice|"
+                        r"xargs|find|make|perl|ruby|node|Rscript|julia)$")
+
+
+def _system_tool(call: ast.Call) -> bool:
+    """argv is a literal list naming a fixed system tool (chmod, cp, tar ...) that cannot run the agent's program;
+    interpreters, shells and launchers (env, timeout, xargs ...) do not count."""
+    if not call.args or not isinstance(call.args[0], (ast.List, ast.Tuple)) or not call.args[0].elts:
+        return False
+    head = call.args[0].elts[0]
+    return isinstance(head, ast.Constant) and isinstance(head.value, str) and not _RUNS_CODE.search(head.value)
+
+
+def _session_dicts(tree: ast.AST) -> set[str]:
+    """Names assigned a dict literal / dict(...) call that sets start_new_session=True or preexec_fn."""
+    def sets_session(v) -> bool:
+        if isinstance(v, ast.Dict):
+            return any(isinstance(k, ast.Constant) and (k.value == "preexec_fn" or k.value == "start_new_session"
+                       and isinstance(x, ast.Constant) and x.value is True) for k, x in zip(v.keys, v.values))
+        if isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "dict":
+            return any(k.arg == "preexec_fn" or k.arg == "start_new_session" and isinstance(k.value, ast.Constant)
+                       and k.value.value is True for k in v.keywords)
+        return False
+    names = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and sets_session(n.value):
+            names |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+    return names
 
 
 def _safe_walk(call: ast.Call, name: str) -> bool:

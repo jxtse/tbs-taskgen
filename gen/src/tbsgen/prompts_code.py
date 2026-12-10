@@ -2,7 +2,8 @@
 
 from .prompts import ASSUMPTION_RULES, GRADING_RULES
 
-LEGACY_CODE_PROMPT_VERSION = "cg-v6-2026-11-25"
+# cg-v6.1: the cg-v6 legacy (no task image) contract plus the lessons catalogue; still < cg-v7 (no image prompt)
+LEGACY_CODE_PROMPT_VERSION = "cg-v6.1-lessons-v1"
 CODE_PROMPT_VERSION = "cg-v10-lessons-v1"
 
 S4C_RUNNABILITY = """# Runnability check of a paper's published code ({item})
@@ -165,7 +166,9 @@ last edit of spec.json (and after any Dockerfile change), fix every reported err
 `OK`.  Write image.packages as bare import names (`numpy`, not `numpy==2.1.3`); versions belong in the Dockerfile.
 """
 # what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
-S5G_AUTHOR += __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
+_LESSONS = __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
+S5G_AUTHOR += _LESSONS
+LEGACY_AUTHOR += _LESSONS          # the authoring job without task images (taskimage.enabled = false) gets them too
 
 # appended to S5G_AUTHOR when difficulty.profile_path is set (difficulty.py)
 S5G_DIFFICULTY = """
