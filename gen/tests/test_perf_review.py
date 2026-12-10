@@ -28,6 +28,20 @@ def test_cache_rejects_link(tmp_path, monkeypatch):
     assert cache is None
 
 
+@pytest.mark.parametrize("rc", [124, 137, 255, -9])
+def test_uncertain_exit_cleanup(monkeypatch, rc):
+    calls = []
+
+    def sh(cmd, timeout):
+        calls.append(cmd[-1])
+        return {"rc": rc}
+
+    monkeypatch.setattr(sandbox, "sh", sh)
+    cfg = load_config(None, {"sandbox": {"backend": "ssh", "host": "local", "local_mounts": True}})
+    assert sandbox.run(cfg, [], "true", 1, "test")["rc"] == rc
+    assert "docker rm -f" in calls[-1]
+
+
 def test_status_skips_corrupt_marker(tmp_path, monkeypatch):
     p = Pipeline(load_config(None, {"run": {"root": str(tmp_path)}}))
     iid, = p.ingest([{"doi": "10.1/status"}])

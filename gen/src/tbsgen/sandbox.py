@@ -104,7 +104,7 @@ def run_remote(cfg: dict, mounts: list[tuple], cmd: str, timeout: int, name: str
         line = (" ".join(shlex.quote(a) for a in dargs) + f" --user {user} " +
                 " ".join(shlex.quote(a) for a in margs) + f" {shlex.quote(image or sb['image'])} bash -lc {shlex.quote(run_cmd)}")
         r = sh(_ssh(host) + [f"{env}timeout -k 30 {int(timeout) + 30} {line}"], timeout + 120)
-        if r["rc"] == -9:
+        if r["rc"] != 0:
             sh(_ssh(host) + [f"{env}docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true"], 60)
         r["sec"] = round(time.time() - t0, 2)
         r["remote"] = host
