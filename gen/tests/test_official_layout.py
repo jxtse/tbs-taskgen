@@ -727,3 +727,48 @@ def test_public_archive_preserves_authored_tar(tmp_path):
     [bundle] = [line.split()[1] for line in recipe if line.startswith("ADD ") and line.endswith(" /app/data/")]
     with tarfile.open(out / "tests" / bundle) as archive:
         assert archive.extractfile("series.csv").read() == (src / "environment/data/series.csv").read_bytes()
+
+
+# ------------------------------------------------------------------ layout-independent content identity
+def _pipeline_with_packed_hidden(tmp_path):
+    src = build_package(tmp_path / "src")
+    # a hidden .txt forces tests/hidden into hidden.tar, a hidden .py gets a canary line, solution/ gets canaries
+    (src / "tests/hidden/s1/notes.txt").write_text("regime one\n")
+    (src / "tests/hidden/s1/helper.py").write_text("SCALE = 2.0\n")
+    (src / "tests/truth/check.py").write_text("ANSWER = 0.5\n")
+    return src
+
+
+def test_locked_tree_and_data_hash_survive_the_official_conversion(tmp_path):
+    """A task packaged in the pipeline layout before the switch keeps its locked baseline: converting the same
+    content to the official layout (canary lines in solution/ and hidden/truth .py files, hidden/truth packed as
+    .tar) must give the same locked-tree hash and data hash, or PKG drops the item as 'the revision changed the
+    locked reference solution or package data'."""
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert official.packed_subs(out), "fixture must exercise a packed subtree"
+    assert official.canary(official.DEFAULTS) in (out / "solution/solve.py").read_text()
+    assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
+    assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
+
+
+def test_official_content_identity_still_detects_a_changed_truth_or_solution(tmp_path):
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    base_tree, base_data = stages_b._locked_tree_sha(out), review.pkg_data_hash(out)
+    changed = tmp_path / "changed"
+    shutil.copytree(src, changed)
+    (changed / "tests/truth/params.csv").write_text("series_id,amp,rate\nS000,2.0,0.6\n")
+    out2 = tmp_path / "tasks2" / "spike-decay-fit"
+    official.convert(changed, out2, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert stages_b._locked_tree_sha(out2) != base_tree and review.pkg_data_hash(out2) != base_data
+    solved = tmp_path / "solved"
+    shutil.copytree(src, solved)
+    (solved / "solution/solve.py").write_text((src / "solution/solve.py").read_text() + "\n# tweak\n")
+    out3 = tmp_path / "tasks3" / "spike-decay-fit"
+    official.convert(solved, out3, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert stages_b._locked_tree_sha(out3) != base_tree

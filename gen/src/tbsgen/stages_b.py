@@ -688,29 +688,20 @@ def _timeout_independent_sha(pkg):
 
 
 def _locked_tree_sha(pkg):
-    """The entire reference and private input/answer trees, including filenames and empty directories.  A
-    hidden/truth subtree the official layout ships as a .tar contributes the archive, which is a pure function of
-    the same files."""
+    """The entire reference and private input/answer trees, including filenames and empty directories.  The hash is
+    layout-independent: a hidden/truth subtree the official layout ships as a .tar is read member by member and the
+    canary line the conversion adds to code files is removed (official.logical_entries), so a task packaged in the
+    pipeline layout before the official switch keeps its locked baseline."""
     digest = hashlib.sha256()
     notes = set(runner.format_notes(pkg))
     for rel in ("solution", "tests/hidden", "tests/truth", "environment/data"):
-        root = pkg / rel
-        if root.is_dir():
-            for path in (root, *sorted(root.rglob("*"))):
-                name = path.relative_to(pkg).as_posix()
-                if name in notes:
-                    continue
-                digest.update(name.encode() + b"\0")
-                if path.is_file():
-                    with path.open("rb") as source:
-                        digest.update(hashlib.file_digest(source, "sha256").digest())
-                digest.update(b"\0")
-        else:
-            for path in official.sub_sources(pkg, Path(rel).name):
-                digest.update(path.relative_to(pkg).as_posix().encode() + b"\0")
-                with path.open("rb") as source:
-                    digest.update(hashlib.file_digest(source, "sha256").digest())
-                digest.update(b"\0")
+        for name, data in official.logical_entries(pkg, rel):
+            if name in notes:
+                continue
+            digest.update(name.encode() + b"\0")
+            if data is not None:
+                digest.update(hashlib.sha256(data).digest())
+            digest.update(b"\0")
     return digest.hexdigest()
 
 
