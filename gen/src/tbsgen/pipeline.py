@@ -261,7 +261,10 @@ class Pipeline:
 
     def _migrate_probe_report(self, it):
         try:
-            return "ok" if B.migrate_probe_report(self, it) else None
+            result = B.migrate_probe_report(self, it)
+            if result == "skipped":
+                return "skipped"
+            return "ok" if result else None
         except Exception as exc:
             with B.item_lock(it):
                 it.load()

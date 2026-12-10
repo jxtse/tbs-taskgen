@@ -270,26 +270,50 @@ def migrate_probe_report(P, it):
         if stage in ("S9", "S9R"):
             records = _job_runs(P.cfg, it, stage)
             save = _save_review if stage == "S9R" else _save_run
+            held = False
+            changed = False
+            ready = []
             for rec in records:
                 if stage == "S9R" and _received_drop(it, rec):
                     _route_review(P, it, rec, rec["n"])
                     return True
                 if rec.get("outcome") is None:
                     if calib.remote_job(rec, P.ledger):
-                        _reconcile_remote(P, it, rec, save)
+                        previous = (rec.get("state"), it.state["status"])
+                        action = _reconcile_remote(P, it, rec, save)
+                        changed |= previous != (rec.get("state"), it.state["status"])
+                        if action == "awaiting_ingest":
+                            ready.append(rec)
                     elif not (rec.get("state") == "launched" or rec.get("launch_attempted") or calib.job_started(rec)):
                         _cancel_probe_job(P, it, rec, save)
                     elif rec.get("state") == "intent" and calib.job_started(rec):
                         # Account for an existing submission without admitting another launch.
                         cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
                         calib.adopt_started(cfg, rec, P.ledger, lambda r: save(it, r))
-                    else:
+                    elif rec.get("state") != "launched":
                         rec["state"] = "launched"
                         save(it, rec)
                     if rec.get("state") == "remote_unknown":
-                        return True
-                    if rec.get("outcome") is None:
-                        it.state["probe_migration_job_stage"] = stage
+                        held = True
+            if held:
+                for rec in records:
+                    if rec.get("outcome") is None and not calib.remote_job(rec, P.ledger):
+                        jd = Path(rec["job_dir"])
+                        if (read_json(jd / "result.json", {}) or {}).get("finished_at"):
+                            ready.append(rec)
+                        elif calib.launcher_failed(rec, P.cfg["calib"]) or calib.launcher_died(rec, P.cfg["calib"]):
+                            if (jd / "config.json").exists() or (jd / "result.json").exists() or any(jd.glob("*/result.json")):
+                                _settle_dead_job(P, it, rec, save=save)
+                            else:
+                                _cancel_probe_job(P, it, rec, save)
+                            changed = True
+                if ready:
+                    rec = ready[0]
+                    _ingest_run(P, it, rec, stage, Path(rec["job_dir"]))
+                    return True
+                return True if changed else "skipped"
+            if any(rec.get("outcome") is None for rec in records):
+                it.state["probe_migration_job_stage"] = stage
         _regate(P, it, "probe_policy_migration", False, report_id)
         return True
 

@@ -412,3 +412,21 @@ def test_regate_drains_entire_student_wave(tmp_path):
     assert (it.state["stage"], it.state["status"]) == ("S6A_run", "active")
     assert not stages_b.running_jobs(P)
 
+
+
+@pytest.mark.parametrize("status", ["waiting", "paused"])
+def test_stale_gate_drains_sibling_before_remote_hold(tmp_path, status):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    runs[0].update(state="remote_unknown", remote_route=True)
+    write_json(it.p("calib/runs.json"), runs)
+    it.state["status"] = status
+    _stale_gate(it)
+    _finish(jobs, runs[1]["job_name"], reward=1, cost=2)
+    assert P.step(it) == "ok"
+    assert _runs(P, iid)[1]["cost_usd"] == 2
+    assert P.step(it.load()) == "skipped"
+    assert stages_b.job_stage(it) == "S9"
+
