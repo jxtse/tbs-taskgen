@@ -872,7 +872,7 @@ def agent_files(recipe: str, requirements: str | None, st: dict,
     return cooked, req
 
 
-def verifier_files(agent: str, req: str | None, st: dict, app_data: bool, packed: list[str]) -> tuple[str, str]:
+def verifier_files(agent: str, req: str | None, st: dict, app_data: str | None, packed: list[str]) -> tuple[str, str]:
     """(tests/Dockerfile, tests/requirements-verifier.txt).  Same base and stack as the agent image, the canonical
     test runner on top, the tests baked in, and any packed subtree extracted in place."""
     body = [stmt for op, stmt in _instructions(agent)
@@ -896,7 +896,7 @@ def verifier_files(agent: str, req: str | None, st: dict, app_data: bool, packed
              "    && rm /tmp/requirements-verifier.txt && id nobody"]
     if app_data:
         lines += ["# graders that compare against the public inputs read this pristine copy of the agent's /app/data",
-                  "ADD app_data.tar /app/data/"]
+                  f"ADD {app_data} /app/data/"]
     lines += ["RUN mkdir -p /app /app/output /logs/verifier", "COPY . /tests/"]
     lines += [f"ADD {sub}.tar /tests/{sub}/" for sub in packed]
     lines += ["WORKDIR /tests"]
@@ -1004,14 +1004,18 @@ def _pack_fixtures(tests: Path) -> str | None:
     return bundle
 
 
-def _app_data_tar(pkg: Path) -> bool:
+def _app_data_tar(pkg: Path) -> str | None:
     src = data_path(pkg)
     if not src.is_dir():
-        return False
-    with tarfile.open(tests_path(pkg) / "app_data.tar", "w", format=tarfile.PAX_FORMAT) as tf:
+        return None
+    stem = "app_data"
+    while (tests_path(pkg) / f"{stem}.tar").exists():
+        stem += "_"
+    name = f"{stem}.tar"
+    with tarfile.open(tests_path(pkg) / name, "w", format=tarfile.PAX_FORMAT) as tf:
         for p in sorted(src.rglob("*")):
             tf.add(p, arcname=p.relative_to(src).as_posix(), recursive=False, filter=_normalized)
-    return True
+    return name
 
 
 def _reward_note(pkg: Path) -> None:
@@ -1119,13 +1123,14 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
     # tests: packed answer/input subtrees first, then the separate verifier image over what remains
     notes["packed"] = [sub for sub in PACKED_SUBS if _pack(tests_path(dst), sub)]
     fixtures = _pack_fixtures(tests_path(dst))
-    notes["app_data"] = _app_data_tar(dst)
     if req is not None:
         shutil.copyfile(dst / "environment/requirements.txt", dst / "tests/requirements.txt")
     for name in needed:                  # the verifier image repeats the agent's build steps in tests/
         (dst / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(dst / "environment" / name, dst / "tests" / name)
-    v_df, v_req = verifier_files(agent, req, st, notes["app_data"], notes["packed"])
+    app_data = _app_data_tar(dst)
+    notes["app_data"] = bool(app_data)
+    v_df, v_req = verifier_files(agent, req, st, app_data, notes["packed"])
     if fixtures:
         v_df += f"ADD {fixtures} /tests/\n"
     (dst / "tests/Dockerfile").write_text(v_df)

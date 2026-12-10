@@ -714,3 +714,16 @@ def test_first_prepare_rejects_changed_inputs(authored_official_item, tmp_path, 
     cfg = dict(calib=dict(prepared_tasks_dir=str(root), prepare_command="cp -r {pkg} {out} && " + mutation))
     assert not calib.ensure_prepared(cfg, authored_official_item)["ok"]
 
+
+
+def test_public_archive_preserves_authored_tar(tmp_path):
+    import tarfile
+    src = build_package(tmp_path / "src")
+    (src / "tests/app_data.tar").write_bytes(b"authored fixture")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    assert (out / "tests/app_data.tar").read_bytes() == b"authored fixture"
+    recipe = (out / "tests/Dockerfile").read_text().splitlines()
+    [bundle] = [line.split()[1] for line in recipe if line.startswith("ADD ") and line.endswith(" /app/data/")]
+    with tarfile.open(out / "tests" / bundle) as archive:
+        assert archive.extractfile("series.csv").read() == (src / "environment/data/series.csv").read_bytes()
