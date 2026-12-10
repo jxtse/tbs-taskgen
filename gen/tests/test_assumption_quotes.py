@@ -108,3 +108,14 @@ def test_s6c_prompt_names_the_exact_quotes(tmp_path, monkeypatch):
     stages_b.s6c(SimpleNamespace(cfg=load_config(None)), it)
     assert "take the predicted nucleus that contains the largest number of its particles" in seen["user"]
     assert fin["finish"][1] == "s6c_missing_files"
+
+
+def test_rejected_patch_archived_as_data(tmp_path, monkeypatch):
+    target = tmp_path / "sentinel"
+    target.write_text("original")
+    patch = {str(target): "replacement"}
+    monkeypatch.setattr(stages_b, "parse_files", lambda *a, **kw: patch)
+    _run_s8(tmp_path, monkeypatch, ["oracle"])
+    assert target.read_text() == "original"
+    assert json.loads((tmp_path / "repair/round-1/rejected.json").read_text()) == patch
+

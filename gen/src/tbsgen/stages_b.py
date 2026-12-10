@@ -166,10 +166,16 @@ def s8(P, it):
     rv = repair.review(task, patch, spec["depgraph"])
     d = it.p("repair", f"round-{rounds + 1}")
     d.mkdir(parents=True, exist_ok=True)
+    if rv["ok"]:
+        archive = d / "patch"
+        if any((archive / rel).resolve() != archive.absolute() / rel for rel in patch):
+            rv["ok"] = False
+            rv["reasons"].append("unsafe patch archive destination")
     write_json(d / "review.json", rv)
-    for rel, body in patch.items():
-        (d / "patch" / rel).parent.mkdir(parents=True, exist_ok=True)
-        (d / "patch" / rel).write_text(body)
+    if rv["ok"]:
+        repair.apply(archive, patch)
+    else:
+        write_json(d / "rejected.json", patch)
     it.state["repair_rounds"] = rounds + 1
     it.save()
     if not rv["ok"] or not patch:
