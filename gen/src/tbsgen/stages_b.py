@@ -1348,10 +1348,13 @@ def _teacher_policy_changed(cfg):
 def _surplus_teachers(P, it, runs):
     if not _teacher_policy_changed(P.cfg):
         return []
-    current = calib.current_runs(_package_runs(it, runs), P.cfg)
-    unsent = [r for r in current if r.get("who") == "teacher" and _unstarted(r)
+    candidates = [r for r in runs if r.get("who") == "teacher" and _unstarted(r)
               and not calib.remote_job(r, P.ledger) and not
               (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
+    if not candidates:
+        return []
+    current = calib.current_runs(_package_runs(it, runs), P.cfg)
+    unsent = [r for r in current if r in candidates]
     if unsent:
         action, who, count = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
         needed = count if (action, who) == ("run", "teacher") else 0

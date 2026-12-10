@@ -631,3 +631,18 @@ def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch):
     actions = watch_tick(P)["actions"]
     assert [(a["item"], a["action"]) for a in actions] == [(iid, "ingest_error"), ("zz-later", "reconciled")]
     assert P.ledger.reserved_call(iid)
+
+
+def test_frozen_student_poll_skips_hash(tmp_path, monkeypatch):
+    from tbsgen import stages_b
+    P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
+    P.cfg["calib"]["ds4_teacher_early_stop"] = True
+    it = P.store.item(iid)
+    it.finish("waiting", "submit disabled")
+    write_json(it.p("calib/runs.json"), [dict(who="glm", state="intent", job_name="student",
+                                               job_dir=str(jobs / "student"))])
+    hashes = []
+    monkeypatch.setattr(calib, "pkg_sha", lambda path: hashes.append(path))
+    stages_b.reschedulable(P.cfg, it, P)
+    stages_b.poll_calibration(P, it)
+    assert hashes == []
