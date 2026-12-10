@@ -247,7 +247,7 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
     """One multi-file call; if required files are missing (typically stop_reason=max_tokens), at most
     `continue_calls` continuation calls that show the files already received and ask only for the missing ones."""
     client = P.client(role)
-    r = client.chat(SYSTEM, user, stage=stage, item=it.item_id, max_tokens=max_tokens, cache_user=True)
+    r = client.chat(SYSTEM, user, stage=stage, item=it.item_id, max_tokens=max_tokens)
     save_raw(it, stage, r)
     files = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     log = [dict(stop=r.stop_reason, out_tok=r.usage.get("output_tokens"), got=sorted(files))]
@@ -266,7 +266,9 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
                      "repeat them):\n" + shown + "\n=== END ===\n\nNow write ONLY these missing files, consistent with the "
                      f"files above: {sorted(missing())}.  Keep code compact.  Format: === FILE: <path> === blocks, then "
                      "=== END ===")
-        r = client.chat(SYSTEM, cont_tail, stage=stage, item=it.item_id, max_tokens=max_tokens, cached_prefix=user)
+        cache = stage == "S6C" and P.cfg["gen"].get("prompt_cache", False)
+        r = client.chat(SYSTEM, cont_tail if cache else user + cont_tail, stage=stage, item=it.item_id,
+                        max_tokens=max_tokens, **({"cached_prefix": user} if cache else {}))
         save_raw(it, stage, r)
         more = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
         files.update({k: v for k, v in more.items() if k not in files})

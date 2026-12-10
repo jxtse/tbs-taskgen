@@ -457,6 +457,7 @@ DEFAULTS: dict[str, Any] = {
         # e2e-prod-20261109 the gross case was 9e11x (p22 relerr) and the mild ones 1.2-9.8x (S8's domain).
         "ref_gross_ratio": 10.0,
         "ref_rewrite_max": 1,
+        "prompt_cache": False,
         "continue_calls": 1,                # missing files after a truncated multi-file answer -> 1 continuation
     },
     "thresholds": {
