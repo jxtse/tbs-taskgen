@@ -452,9 +452,7 @@ def _prepare_receipt(path: Path) -> dict:
 
 
 def _prepared_inputs(root: Path) -> dict:
-    """Contents the hook must preserve, including the effective verifier timeout.
-
-    Official preparation may substitute the verifier base image. Preserve the rest of its recipe."""
+    """Contents the hook must preserve, including the effective verifier timeout."""
     import hashlib
     with (root / "task.toml").open("rb") as stream:
         verifier = tomllib.load(stream).get("verifier", {})
@@ -473,7 +471,6 @@ def _prepared_inputs(root: Path) -> dict:
             or sorted(digests) != sorted(provenance.get("public_manifest", digests))):
         raise ValueError("public data differs from the source manifest")
     contents["public_digests"] = digests
-    rewritten = set(official.template_rewrites(root))
     for name in ("instruction.md", "tests", "solution"):
         base = root / name
         for path in (base, *base.rglob("*")):
@@ -483,15 +480,51 @@ def _prepared_inputs(root: Path) -> dict:
             if path.is_dir():
                 contents[rel] = None
             elif path.is_file():
-                if rel.as_posix() in rewritten:
-                    contents[rel] = re.sub(rb"(?m)^(FROM[ \t]+)[a-zA-Z0-9][a-zA-Z0-9._/@:-]*(?=[ \t]*$)",
-                                           rb"\1<base>", path.read_bytes(), count=1)
-                    continue
                 with path.open("rb") as stream:
                     contents[rel] = hashlib.file_digest(stream, "sha256").digest()
             elif path.exists():
                 raise OSError(f"cannot verify a non-regular file in the copied task: {rel}")
     return contents
+
+
+def _inputs_match(pkg: Path, out: Path, binding: dict) -> bool:
+    source, copied = _prepared_inputs(pkg), _prepared_inputs(out)
+    if not official.is_official(pkg):
+        return source == copied
+    if not official.is_official(out):
+        return False
+    with (out / "task.toml").open("rb") as stream:
+        env = tomllib.load(stream)["verifier"].get("environment", {})
+    if not isinstance(env, dict) or not isinstance(binding, dict):
+        return False
+    if not binding:
+        with (pkg / "task.toml").open("rb") as stream:
+            original = tomllib.load(stream)["verifier"].get("environment", {})
+        return source == copied and original == env
+
+    recipe = Path("tests/Dockerfile")
+    stub = (out / recipe).read_bytes().decode()
+    image = binding.get("registered_image")
+    if (not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/@:-]*", image)
+            or env.get("docker_image") != image
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[a-f0-9]{64}", str(binding.get("built_image")))
+            or not isinstance(binding.get("template_id"), str) or not binding["template_id"]
+            or binding.get("context_sha256") != context_sha256(pkg / "tests", official_build=True)
+            or binding.get("stub_sha256") != copied[recipe].hex()):
+        return False
+    comments = []
+    for line in (pkg / recipe).read_text().splitlines():
+        if not line.startswith("#"):
+            break
+        comments.append(line + "\n")
+    prefix = "".join(comments) + f"FROM {image}\n"
+    resources = f"# Sandbox template: {env.get('cpus')} CPU, {env.get('memory_mb')} MB"
+    if (type(env.get("cpus")) not in (int, float) or type(env.get("memory_mb")) is not int
+            or not re.fullmatch(re.escape(prefix) + r"(?:WORKDIR [^\s\r\n][^\r\n]*\n)?"
+                                + re.escape(resources) + r"(?:, revision [1-9][0-9]*)?\n", stub)):
+        return False
+    del source[recipe], copied[recipe]
+    return source == copied
 
 
 def _prepared_matches(receipt: dict, out: Path, pkg: Path, recp: Path) -> bool:
@@ -502,7 +535,7 @@ def _prepared_matches(receipt: dict, out: Path, pkg: Path, recp: Path) -> bool:
         digest = pkg_sha(out)
         if "prepared_sha" in receipt and receipt["prepared_sha"] != digest:
             return False
-        if _prepared_inputs(pkg) != _prepared_inputs(out):
+        if not _inputs_match(pkg, out, receipt.get("verifier_template", {})):
             return False
     except (OSError, ValueError):
         return False
@@ -540,7 +573,8 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
     if prev.get("pkg_sha") == sha and prev.get("out") == str(out) and not force:
         if (not image or _push_matches(item_dir, prev)) and _prepared_matches(prev, out, pkg, recp):
             return dict(prev, reused=True)
-        if not prev.get("ok"):
+        if not prev.get("ok") and not (official.is_official(pkg) and prev.get("rc") == 0
+                                       and "verifier_receipt_version" not in prev):
             return dict(prev, reused=True)          # same pkg failed before: needs `tbsgen calib prepare`
     vals = dict(item_id=item_dir.name, pkg=str(pkg.resolve()), out=str(out), who=who)
     line = cmd.format(**{k: shlex.quote(v) for k, v in vals.items()})
@@ -568,7 +602,8 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
     if ok:
         try:
             prepared_sha = pkg_sha(out)
-            if _prepared_inputs(pkg) != _prepared_inputs(out):
+            binding = _prepare_receipt(out / "verifier-template.json") if official.is_official(pkg) else {}
+            if not _inputs_match(pkg, out, binding):
                 ok, err = False, ("prepared verifier.timeout_sec, instruction.md, tests/ or solution/ "
                                   "differs from the source package")
         except (OSError, ValueError) as exc:
@@ -578,8 +613,12 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
         err = f"exit {rc}" + ("" if (out / "task.toml").exists() else f"; no {out}/task.toml") + f": {tail}"
     res = dict(ok=ok, pkg_sha=sha, out=str(out), rc=rc, error=err, sec=round(time.time() - t0, 1), ts=time.time(),
                log=str(log))
+    if official.is_official(pkg):
+        res["verifier_receipt_version"] = 1
     if ok:
         res["prepared_sha"] = prepared_sha
+        if binding:
+            res["verifier_template"] = binding
     if ok and image:
         res["published_digest"] = env.get("TBSGEN_IMAGE_DIGEST")
         if not _push_matches(item_dir, res):
