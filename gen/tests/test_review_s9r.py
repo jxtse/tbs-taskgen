@@ -3295,3 +3295,17 @@ def test_capped_review_runs_one_attempt():
     assert conf["n_attempts"] == 1 and conf["n_concurrent_trials"] == 1
     assert conf["retry"]["max_retries"] == 0
     assert float(conf["agents"][0]["kwargs"]["max_budget_usd"]) == pytest.approx(4.99)
+
+
+@pytest.mark.parametrize("extra", [{"datasets": [{"path": "/tmp/ds"}]}, {"tasks": [{"path": "a"}, {"path": "b"}]}])
+def test_capped_review_rejects_multi_task_configs(extra):
+    """A capped review must resolve to one Harbor trial: datasets or several tasks would multiply the agent budget."""
+    from tbsgen import calib
+    from tbsgen.models import ModelError
+    cfg = {"budget": {"item_review_usd_cap": 30}}
+    conf = {"agents": [{"name": "claude-code", "kwargs": {}}], "tasks": [{"path": "a"}], **extra}
+    with pytest.raises(ModelError, match="exactly one task"):
+        calib.check_review_agent(cfg, {"who": "review"}, conf)
+    single = {"agents": [{"name": "claude-code", "kwargs": {}}], "tasks": [{"path": "a"}]}
+    calib.check_review_agent(cfg, {"who": "review"}, single)                 # one explicit task is accepted
+    calib.check_review_agent({"budget": {}}, {"who": "review"}, dict(single, **extra))   # uncapped: unchanged

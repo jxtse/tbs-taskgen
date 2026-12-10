@@ -1123,6 +1123,9 @@ def check_review_agent(cfg, rec, conf):
     agents = conf.get("agents") or []
     if len(agents) != 1 or not review_agent_supports_budget(agents[0].get("import_path"), agents[0].get("name")):
         raise ModelError("config", "prepared review agent cannot enforce --max-budget-usd")
+    # the agent budget is per Harbor trial: a capped review must resolve to exactly one task (no datasets)
+    if conf.get("datasets") or len(conf.get("tasks") or []) != 1:
+        raise ModelError("config", "capped review must run exactly one task (no datasets)")
 
 
 def apply_review_budget(cfg, rec, ledger, call, conf):
