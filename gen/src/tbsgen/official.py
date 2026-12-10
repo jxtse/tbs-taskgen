@@ -358,20 +358,28 @@ def without_canary(data: bytes, st: dict | None = None) -> bytes:
     return data
 
 
+def _canaried(pkg: Path) -> set[str]:
+    """Relative names of the files the conversion gives a canary line (convert(): canary_scope + canary_safe, after
+    hidden/truth packing).  Only these may lose that line in a content identity; anything else keeps its bytes,
+    including a data file that happens to contain the canary text."""
+    pkg = Path(pkg)
+    return {p.relative_to(pkg).as_posix() for p in canary_scope(pkg) if canary_safe(p, p.relative_to(pkg).as_posix())}
+
+
 def logical_entries(pkg: Path, rel: str):
     """(relative name, bytes or None for a directory) of a package subtree as the pipeline layout holds it, in
     sorted Path order starting with the subtree itself: a subtree the official layout ships as `<name>.tar` is read
     from the archive, and the canary line the conversion inserts is removed.  The same content therefore yields the
     same entries in either layout.  Yields nothing for a missing subtree."""
     pkg = Path(pkg)
-    strip = is_official(pkg)
+    canaried = _canaried(pkg) if is_official(pkg) else set()
     root = pkg / rel
     if root.is_dir():
         for path in (root, *sorted(root.rglob("*"))):
             name = path.relative_to(pkg).as_posix()
             if path.is_file():
                 data = path.read_bytes()
-                yield name, without_canary(data) if strip else data
+                yield name, without_canary(data) if name in canaried else data
             else:
                 yield name, None
         return
@@ -390,8 +398,7 @@ def logical_entries(pkg: Path, rel: str):
         for path in sorted(members):
             m = members[path]
             if m.isfile():
-                data = tf.extractfile(m).read()
-                yield path.as_posix(), without_canary(data) if strip else data
+                yield path.as_posix(), tf.extractfile(m).read()   # packed before the canary pass: untouched
             else:
                 yield path.as_posix(), None
 
@@ -403,9 +410,8 @@ def content_entries(pkg: Path) -> list[tuple[str, bytes]]:
     pkg = Path(pkg)
     out = []
     for path in data_sources(pkg):
-        if not path.name.startswith("README"):
-            data = path.read_bytes()
-            out.append((path.relative_to(pkg).as_posix(), without_canary(data) if is_official(pkg) else data))
+        if not path.name.startswith("README"):   # environment/data is outside the canary scope: bytes as shipped
+            out.append((path.relative_to(pkg).as_posix(), path.read_bytes()))
     for sub in PACKED_SUBS:
         out.extend((name, data) for name, data in logical_entries(pkg, f"tests/{sub}") if data is not None)
     return out

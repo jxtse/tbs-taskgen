@@ -787,3 +787,26 @@ def test_packed_dotfiles_keep_their_name_in_the_content_identity(tmp_path):
     assert "tests/hidden/.answer.txt" in names and "tests/hidden/answer.txt" in names
     assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
     assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
+
+
+def test_canary_text_in_untouched_data_is_part_of_the_content_identity(tmp_path):
+    """Only the canary line the conversion inserts is ignored (Codex review on #93): a public data file or a packed
+    hidden file that already carries the canary text keeps it in the hash, so adding or removing that line is a
+    change of content."""
+    from tbsgen import review, stages_b
+    line = f"# {official.canary(official.DEFAULTS)}\n"
+    src = _pipeline_with_packed_hidden(tmp_path)
+    (src / "environment/data/notes.cfg").write_text(line + "k = 1\n")
+    (src / "tests/hidden/s1/notes.txt").write_text(line + "regime one\n")
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
+    assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
+    bare = tmp_path / "bare"
+    shutil.copytree(src, bare)
+    (bare / "environment/data/notes.cfg").write_text("k = 1\n")
+    (bare / "tests/hidden/s1/notes.txt").write_text("regime one\n")
+    out2 = tmp_path / "tasks2" / "spike-decay-fit"
+    official.convert(bare, out2, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert review.pkg_data_hash(out2) != review.pkg_data_hash(out)
+    assert stages_b._locked_tree_sha(out2) != stages_b._locked_tree_sha(out)
