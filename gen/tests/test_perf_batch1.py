@@ -302,9 +302,9 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch, 
             fc.real = True
         else:
             fc.script = [{"stage": "S5G", "error": "network"}]
-        assert P.step(it.load()) == "paused"
-        assert P.step(it.load()) == "skipped"
-        assert it.state["reason"] == ("model:config" if interruption == "price" else "model_error:S5G:network")
+        P.step(it.load())
+        assert it.state["status"] == ("paused" if interruption == "price" else "dropped")
+        assert it.state["reason"] == ("model:config" if interruption == "price" else "spec_invalid")
         assert it.state["attempts"]["S5G:job"] == 1
         return
     if interruption != "none":
@@ -329,11 +329,11 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch, 
         it.p("_spec/spec.json").write_text("newer edit")
     P.step(it.load())
     if interruption in ("sent", "partial"):
-        assert it.state["status"] == "paused" and it.state["attempts"]["S5G:job"] == 1
+        assert it.state["reason"] == "spec_invalid" and it.state["attempts"]["S5G:job"] == 1
         if interruption == "partial":
             assert it.p("_spec/spec.json").read_text() == "newer edit" and len(fc.log) == 1
         else:
-            assert it.state["reason"].startswith("repair_uncertain:") and not fc.log
+            assert not fc.log
         return
     st = it.load().state
     assert st["stage"] == "S6I" and st["status"] == "active", st
@@ -341,6 +341,14 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch, 
     assert read_json(next(it.dir.glob("S5G_spec_repair-*.json")))["state"] == "installed"
     assert read_json(it.p("S5G_spec_repair.json"))["ok"] is True
     assert any(e["kind"] == "s5g_spec_repaired" for e in P.store.events())
+    if interruption == "none":
+        # The installed spec and its authored Dockerfile belong to the same job.
+        P.cfg["code"]["dockerfile_lint_repair"] = True
+        P._clients["repair"] = fc
+        monkeypatch.setattr(stages_a.taskimage, "build", lambda *a, **kw: stages_a.taskimage.lint_failure(["lint"]))
+        P.step(it)
+        assert it.load().state["image_retry_used"] and len(fc.log) == 1
+
 
 
 # ------------------------------------------------------------------ 8. S8 / S6C Prompt caching

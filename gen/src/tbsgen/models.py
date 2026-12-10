@@ -104,7 +104,8 @@ class _Base:
     def chat(self, system: str, user: str, *, stage: str, item: str = "", max_tokens: int | None = None,
              effort: str | None = None, retry_thinking: bool = True, require_price: bool = False,
              on_reserved: Callable[[int], None] | None = None, cached_prefix: str = "",
-             cache_user: bool = False, reservation_key: str | None = None) -> ModelResult:
+             cache_user: bool = False, keep_unknown_estimate: bool = False,
+             reservation_key: str | None = None) -> ModelResult:
         """effort: per-call override of the teacher's reasoning effort (None: models.<alias>.effort_by_stage
         for this stage, else models.<alias>.effort).
         cached_prefix: optional static user-message prefix marked with an ephemeral prompt-cache breakpoint;
@@ -127,7 +128,7 @@ class _Base:
         except ModelError as e:
             # a call that reached the model is billed even when it failed (empty answer after thinking)
             e.usd = self.ledger.finish(cid, e.usage or None, error_class=e.cls, error=_redact(str(e)),
-                                       latency=time.time() - t0)
+                                       latency=time.time() - t0, keep_unknown_estimate=keep_unknown_estimate)
             low = self._fallback_effort(stage, effort) if retry_thinking and e.thinking_exhausted and stage != "S9P" else None
             if low is None:
                 raise
@@ -139,15 +140,16 @@ class _Base:
             raise
         except Exception as e:  # noqa: BLE001
             self.ledger.finish(cid, error_class="other", error=_redact(f"{type(e).__name__}: {e}"),
-                               latency=time.time() - t0)
+                               latency=time.time() - t0, keep_unknown_estimate=keep_unknown_estimate)
             raise ModelError("other", f"{type(e).__name__}: {e}") from e
         if resp_model and self.real and not (resp_model.startswith(self.name) or resp_model == "dev-" + self.name):
             err = ModelError("model_mismatch", resp_model)
             err.usd = self.ledger.finish(cid, usage, err.cls, f"asked {self.name} got {resp_model}", time.time() - t0,
-                                         resp_model)
+                                         resp_model, keep_unknown_estimate=keep_unknown_estimate)
             self.ledger.open_breaker(self.name, f"responding model {resp_model}")
             raise err
-        usd = self.ledger.finish(cid, usage, latency=time.time() - t0, resp_model=resp_model)
+        usd = self.ledger.finish(cid, usage, latency=time.time() - t0, resp_model=resp_model,
+                                 keep_unknown_estimate=keep_unknown_estimate)
         return ModelResult(text, resp_model or self.name, usage, usd, stop, round(time.time() - t0, 2), cid)
 
     def _teacher_cfg(self) -> dict:

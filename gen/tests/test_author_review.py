@@ -41,7 +41,7 @@ def test_repair_preserves_contract(tmp_path, error):
                         ledger=Ledger(tmp_path / "ledger.sqlite", load_config()))
     args = (p, item, spec, ["no deliverable node"], tmp_path, {}, version, True, True)
     if error:
-        with pytest.raises(stages_a.RepairPaused if isinstance(error, ModelError) else type(error)):
+        with pytest.raises(type(error)):
             stages_a._repair_authored_spec(*args)
     else:
         assert stages_a._repair_authored_spec(*args) is None
@@ -162,28 +162,9 @@ def test_spec_repair_scope_and_restart(tmp_path, edit, monkeypatch):
         receipt = json.loads(item.p("S5G_spec_repair.json").read_text())
         assert receipt["identity"]["original_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
         source.write_text(json.dumps(spec))
-        with pytest.raises(stages_a.RepairPaused, match="job allowance"):
+        with pytest.raises(stages_a.RepairUnavailable, match="job repair consumed"):
             stages_a._repair_authored_spec(*args)
         assert len(calls) == 1
-
-
-def test_two_transient_spec_errors_retryable(tmp_path, monkeypatch):
-    from tbsgen import pipeline, retry
-    cfg = load_config(overrides={"run": {"root": str(tmp_path)}, "code": {"spec_repair": True}})
-    p = pipeline.Pipeline(cfg)
-    it = p.store.item("example")
-    it.goto("S5G", "repair")
-    def fail(*args):
-        raise ModelError("server", "503")
-    monkeypatch.setitem(pipeline.HANDLERS, "S5G", fail)
-    for _ in range(2):
-        assert p.step(it.load()) == "error"
-    assert retry.classify_item(it.load(), cfg) == "model_error"
-    start = 1_700_000_000
-    retry.sweep(p, now=start, force=True)
-    retry.sweep(p, now=start + 601, force=True)
-    assert it.load().state["status"] == "active"
-    assert "err:S5G" not in it.state["attempts"]
 
 
 @pytest.mark.parametrize("stage", ["S5G", "S6I"])

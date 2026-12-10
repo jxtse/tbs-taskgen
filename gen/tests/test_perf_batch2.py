@@ -333,7 +333,8 @@ def _lint_item(tmp_path, monkeypatch, reply=""):
 
 @pytest.mark.parametrize("refusal", ["budget", "item_budget", "no_price", "no_dockerfile", "missing_flag"])
 def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
-    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch, patch)
     if refusal == "budget":
         pipeline.cfg["budget"]["daily_calls_per_model"][client.name] = 0
     elif refusal == "item_budget":
@@ -386,18 +387,21 @@ def test_lint_repair_replays_partial_install(tmp_path, monkeypatch):
     assert len(client.log) == 1 and item.load().state["stage"] == "S6I"
 
 
-@pytest.mark.parametrize("cls", ["network", "server", "config"])
-def test_lint_provider_failure_retains_retry(tmp_path, monkeypatch, cls):
+def test_lost_response_keeps_estimate_and_falls_back(tmp_path, monkeypatch):
     pipeline, item, client = _lint_item(tmp_path, monkeypatch)
-    client.script = [{"stage": "S8", "error": cls}]
-    assert pipeline.step(item) == "paused"
-    assert pipeline.step(item) == "skipped"
-    attempt = read_json(next(item.dir.glob("S6I_lint_repair-*.json")))
-    assert (attempt["state"], attempt["error_class"]) == ("failed_confirmed", cls)
-    assert item.state["reason"] == ("model:config" if cls == "config" else f"model_error:S6I:{cls}")
-    assert not item.load().state.get("image_retry_used")
-    assert not item.state.get("dockerfile_lint_repaired")
-    assert item.state["stage"] == "S6I" and item.state["status"] == "paused"
+    client.real = True
+    pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
+    client.script = [{"stage": "S8", "error": "network"}]
+    pipeline.cfg["code"]["authoring_max_jobs"] = 2
+    pipeline.step(item)
+    with pipeline.ledger._db() as db:
+        [(estimate, charge)] = db.execute("SELECT est_usd, usd FROM calls").fetchall()
+    assert charge == estimate and estimate > 0
+    assert item.load().state["image_retry_used"] and item.state["stage"] == "S5G"
+    item.state.pop("image_retry_used")
+    item.goto("S6I", "resume same job")
+    pipeline.step(item)
+    assert len(client.log) == 1
 
 
 def test_charged_failure_has_no_paid_retry(tmp_path, monkeypatch):
@@ -427,18 +431,6 @@ def test_changed_manifest_cannot_buy_second_repair(tmp_path, monkeypatch):
     assert item.load().state["image_retry_used"]
 
 
-def test_charged_repair_error_does_not_repurchase(tmp_path, monkeypatch):
-    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
-    client.real = True
-    pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
-    client.script = [{"stage": "S8", "error": "stream", "usage": {"input_tokens": 300}}]
-    assert pipeline.step(item) == "paused"
-    item.goto("S6I", "reactivate after cooldown")
-    assert pipeline.step(item) == "paused"
-    assert item.state["reason"].startswith("repair_charged:")
-    assert len(client.log) == 1
-
-
 @pytest.mark.parametrize("received", [True, False])
 def test_lint_repair_crash_at_response(tmp_path, monkeypatch, received):
     patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
@@ -461,9 +453,9 @@ def test_lint_repair_crash_at_response(tmp_path, monkeypatch, received):
             stages_a.s6i(pipeline, item)
     pipeline.step(item)
     assert len(calls) == 1
-    assert item.load().state["status"] == ("active" if received else "paused")
+    assert item.load().state["status"] == ("active" if received else "dropped")
     if not received:
-        assert item.state["reason"].startswith("repair_uncertain:")
+        assert item.state["image_retry_used"]
     if received:
         assert read_json(item.p("S6I_lint_repair.json"))["ok"]
 
@@ -471,6 +463,8 @@ def test_lint_repair_crash_at_response(tmp_path, monkeypatch, received):
 def test_lint_repair_restart_at_reservation(tmp_path, monkeypatch, boundary):
     patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
     pipeline, item, client = _lint_item(tmp_path, monkeypatch, patch)
+    client.real = True
+    pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
     reserve = pipeline.ledger.reserve
     def stop(*args, **kwargs):
         if boundary == "ledger_sent":
@@ -485,18 +479,11 @@ def test_lint_repair_restart_at_reservation(tmp_path, monkeypatch, boundary):
         assert item.load().state.get("dockerfile_lint_repaired")
         assert len(client.log) == 1
     else:
-        assert item.load().state["reason"].startswith("repair_uncertain:")
-        from tbsgen import retry
-        now = 1_700_000_000
-        retry.sweep(pipeline, now=now, force=True)
-        assert item.load().state["status"] == "paused"
-        retry.sweep(pipeline, now=now + 601, force=True)
-        assert item.load().state["status"] == "active"
-        pipeline.step(item)
-        retry.sweep(pipeline, now=now + 1202, force=True)
-        assert item.load().state["status"] == "paused"
+        assert item.load().state["image_retry_used"] and item.state["status"] == "dropped"
         assert not client.log
-    assert not item.state.get("image_retry_used")
+        with pipeline.ledger._db() as db:
+            [(estimate, charge, status)] = db.execute("SELECT est_usd, usd, status FROM calls").fetchall()
+        assert charge == estimate and estimate > 0 and status == "error"
 
 
 @pytest.mark.parametrize("partial,edited", [(True, "Dockerfile"), (True, "requirements.txt"),

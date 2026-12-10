@@ -1247,16 +1247,12 @@ def _durable_repair_record(path, record):
         os.close(fd)
 
 
-class SpecRepairDeferred(Exception):
-    """A fresh paid spec repair must wait for the next worker pass."""
+class RepairDeferred(Exception):
+    """A fresh paid repair must wait for the next worker pass."""
 
 
-class RepairPaused(Exception):
-    """A repair needs reconciliation before the item can advance."""
-
-
-class RepairInputsChanged(RepairPaused):
-    """A confirmed repair no longer applies to these inputs."""
+class RepairUnavailable(Exception):
+    """This job has consumed its repair or its saved response no longer applies."""
 
 
 def _discard_repair(path):
@@ -1273,60 +1269,41 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
     path = it.p(f"{name}-{key}.json")
     ledger_key = json.dumps([it.item_id, name, key])
     attempt = read_json(path, {}) or {}
+    if not isinstance(attempt, dict):
+        raise RepairUnavailable("invalid repair journal")
     state = attempt.get("state")
     if state is None and "response" in attempt:  # durable response from the previous journal format
         state = "response"
     if attempt and (attempt.get("identity") != identity or attempt.get("attempt_key", key) != key):
-        raise RepairPaused("repair_inputs_changed:journal identity")
+        raise RepairUnavailable("repair_inputs_changed:journal identity")
     if state in ("response", "installed"):
-        return ModelResult(**attempt["response"])
-    # Older replies and ambiguous sends still occupy this job's one repair slot.
-    for other in it.dir.glob(f"{name}-*.json"):
-        if other == path:
-            continue
-        prior = read_json(other)
-        previous = prior["identity"]
-        if (previous.get("job"), previous.get("trial")) != (identity.get("job"), identity.get("trial")):
-            continue
-        old_key = json.dumps([it.item_id, name, _repair_key(previous)])
-        old_row = P.ledger.repair_call(old_key, it.item_id, stage, prior.get("call_id"))
-        if ("response" in prior or prior.get("state") != "reserved"
-                or old_row and old_row[1] in ("ok", "sent", "error")):
-            _discard_repair(other)
-            raise RepairInputsChanged("repair_inputs_changed:job allowance used")
-    row = P.ledger.repair_call(ledger_key, it.item_id, stage, attempt.get("call_id"))
-    def failed(cls):
-        attempt.update(identity=identity, attempt_key=key, state="failed_confirmed", error_class=cls)
-        _durable_repair_record(path, attempt)
-        reason = f"model:{cls}" if cls in ("auth", "quota", "config", "model_mismatch") else (
-            f"model_error:{it.state['stage']}:{cls}")
-        raise RepairPaused(reason)
-
-    if row and row[1] == "error" and row[2]:
-        if attempt.get("failed_call") != row[0]:
-            # The client settled the error before the journal recorded its outcome.
-            attempt.update(call_id=row[0], failed_call=row[0])
-            failed(row[2])
-        if row[3]:
-            raise RepairPaused(f"repair_charged:{key}")
-    elif (row and row[1] in ("ok", "sent", "error")) or (
-            not row and attempt and attempt.get("state") in (None, "sent")):
-        attempt.update(identity=identity, attempt_key=key, state="sent", call_id=row[0] if row else None)
-        _durable_repair_record(path, attempt)
-        raise RepairPaused(f"repair_uncertain:{key}")
-    if stage == "S5G" and getattr(P, "stopped_models", None):
+        try:
+            return ModelResult(**attempt["response"])
+        except (KeyError, TypeError) as exc:
+            raise RepairUnavailable("invalid saved response") from exc
+    # Both stages share one send per job/trial. A reserved journal alone is
+    # only intent: the process may have stopped before ledger admission.
+    for journal, ledger_stage in (("S5G_spec_repair", "S5G"), ("S6I_lint_repair", "S8")):
+        for other in it.dir.glob(f"{journal}-*.json"):
+            prior = read_json(other)
+            if not isinstance(prior, dict) or not isinstance(prior.get("identity"), dict):
+                raise RepairUnavailable("unreadable repair journal")
+            previous = prior["identity"]
+            if (previous.get("job"), previous.get("trial")) != (identity.get("job"), identity.get("trial")):
+                continue
+            old_key = json.dumps([it.item_id, journal, _repair_key(previous)])
+            if (P.ledger.repair_was_sent(old_key, it.item_id, ledger_stage, prior.get("call_id"))
+                    or prior.get("state") != "reserved"):
+                raise RepairUnavailable("job repair consumed")
+    if getattr(P, "stopped_models", None):
         alias = resolve_role(P.cfg, role)
         client = P._clients.get(role) or P._clients.get(alias)
         if alias in P.stopped_models or getattr(client, "name", alias) in P.stopped_models:
-            raise SpecRepairDeferred
+            raise RepairDeferred
     if stage == "S5G":
         attempt["before"] = {rel: _file_hash(it.p(rel)) for rel in ("_spec/spec.json", "_spec/depgraph.json")}
-    attempt.update(identity=identity, attempt_key=key, state="reserved", call_id=None)
+    attempt.update(identity=identity, attempt_key=key, state="reserved")
     _durable_repair_record(path, attempt)
-
-    def reserved(cid):
-        attempt.update(call_id=cid, state="sent")
-        _durable_repair_record(path, attempt)
 
     try:
         try:
@@ -1336,15 +1313,16 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         if client is None:
             raise ModelError("config", f"missing {role} repair client")
         response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
-                               effort="low", require_price=True, retry_thinking=False, on_reserved=reserved,
-                               reservation_key=ledger_key)
+                               effort="low", require_price=True, retry_thinking=False,
+                               reservation_key=ledger_key, keep_unknown_estimate=True)
     except BudgetStop as exc:
         # Admission refused this repair before the client sent a request.
         exc.cancelled_unstarted = True
         raise
     except ModelError as exc:
-        attempt["failed_call"] = attempt.get("call_id")
-        failed(exc.cls)
+        if not P.ledger.repair_was_sent(ledger_key, it.item_id, stage):
+            raise
+        raise RepairUnavailable("sent repair failed") from exc
     attempt["state"] = "response"
     attempt["response"] = {k: getattr(response, k) for k in ("text", "model", "usage", "usd", "stop_reason")}
     _durable_repair_record(path, attempt)
@@ -1401,7 +1379,7 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
         attempt = read_json(path, {})
         for rel, change in attempt.get("files", {}).items():
             if _file_hash(it.p(rel)) not in (change["before"], change["after"]):
-                raise RepairPaused("repair_inputs_changed:spec installation")
+                raise RepairUnavailable("repair_inputs_changed:spec installation")
         return saved["spec"], []
     ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
     df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
@@ -1446,7 +1424,7 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
     _durable_repair_record(path, attempt)
     for rel, change in changes.items():
         if _file_hash(it.p(rel)) not in (change["before"], change["after"]):
-            raise RepairPaused("repair_inputs_changed:spec installation")
+            raise RepairUnavailable("repair_inputs_changed:spec installation")
     _durable_repair_record(receipt, spec_receipt)
     P.store.event("s5g_spec_repaired", item=it.item_id, orig_errors=errs[:5], usd=r.usd)
     return cand, []
@@ -1569,7 +1547,10 @@ def _s5g(P, it):
     errs = validate_spec(spec, P.cfg)
     repaired = None
     if errs and codegate.ccfg(P.cfg).get("spec_repair", False):
-        repaired = _repair_authored_spec(P, it, spec, errs, out, rec, version, images, authored)
+        try:
+            repaired = _repair_authored_spec(P, it, spec, errs, out, rec, version, images, authored)
+        except RepairUnavailable:
+            pass
         if repaired is not None:
             spec, errs = repaired
     write_json(it.p("_spec", "spec_errors.json"), errs)
@@ -1802,14 +1783,14 @@ def _install_lint_candidate(P, it, path, attempt):
                 current["inputs"][rel] = change["before"]
     if _repair_key(current) != attempt["attempt_key"]:
         _discard_repair(path)
-        raise RepairInputsChanged("repair_inputs_changed:partial install")
+        raise RepairUnavailable("repair_inputs_changed:partial install")
     for rel, change in attempt["files"].items():
         actual = _file_hash(it.p(rel))
         if actual == change["after"]:
             continue
         if actual != change["before"]:
             _discard_repair(path)
-            raise RepairInputsChanged("repair_inputs_changed:partial install")
+            raise RepairUnavailable("repair_inputs_changed:partial install")
         if rel == "_spec/spec.json":
             write_json(it.p(rel), json.loads(change["body"]))
         else:
@@ -1852,21 +1833,24 @@ def s6i(P, it):
         it.load()
         if it.state.get("stage") != "S6I" or (it.state["status"] != "active" and not image_retry_due(it)):
             return
-        stale = None
+        stale = False
         if codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False):
             legacy = it.p("S6I_lint_candidate.json")
             if legacy.exists():
                 legacy.rename(legacy.with_suffix(".discarded"))
-                stale = RepairInputsChanged("repair_inputs_changed:unverified legacy candidate")
+                stale = True
             for path in it.dir.glob("S6I_lint_repair-*.json"):
                 if path.name.endswith(".discarded.json"):
                     continue
                 attempt = read_json(path)
+                if not isinstance(attempt, dict):
+                    stale = True
+                    continue
                 if attempt.get("state") == "response" and "files" in attempt:
                     try:
                         _install_lint_candidate(P, it, path, attempt)
-                    except RepairInputsChanged as exc:
-                        stale = exc
+                    except RepairUnavailable:
+                        stale = True
                         continue
                     return it.goto("S6I", "dockerfile lint repair recovered")
         result = taskimage.build(P.cfg, it.dir, state=it.state)
@@ -1879,11 +1863,8 @@ def s6i(P, it):
                 try:
                     if _repair_dockerfile_lint(P, it, result):
                         return it.goto("S6I", "dockerfile lint repaired")
-                except RepairInputsChanged as exc:
-                    stale = exc
-                else:
-                    it.state["dockerfile_lint_repaired"] = True
-                    it.save()
+                except RepairUnavailable:
+                    pass
             return _image_failure(P, it, result)
         _record_image_result(it, result)
         taskimage.record_base(taskimage.catalog_path(P.cfg), result["base"], it.item_id, result)

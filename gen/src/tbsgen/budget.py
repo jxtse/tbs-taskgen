@@ -159,11 +159,16 @@ class Ledger:
         with contextlib.closing(self._db()) as db:
             return settled_call_usd(db, call_id, item, stage)
 
-    def repair_call(self, key, item, stage, saved_id=None):
+    def repair_was_sent(self, key, item, stage, saved_id=None):
+        """Called under the item lock. Close a send interrupted before client settlement."""
         with contextlib.closing(self._db()) as db:
-            return db.execute("SELECT id, status, error_class, usd FROM calls WHERE item=? AND stage=? "
-                              "AND (reservation_key=? OR id=?) ORDER BY id DESC LIMIT 1",
-                              (item, stage, key, saved_id)).fetchone()
+            row = db.execute("SELECT id, status FROM calls WHERE item=? AND stage=? "
+                             "AND (reservation_key=? OR id=?) ORDER BY id DESC LIMIT 1",
+                             (item, stage, key, saved_id)).fetchone()
+            if row and row[1] == "sent":
+                db.execute("UPDATE calls SET status='error', ended=?, usd=est_usd, cost_kind='reservation', "
+                           "error='interrupted after send' WHERE id=? AND status='sent'", (time.time(), row[0]))
+            return bool(row and row[1] in ("sent", "error", "ok"))
 
     def confirmed_unsent(self, call_id, item, stage):
         with contextlib.closing(self._db()) as db:
@@ -460,16 +465,21 @@ class Ledger:
             db.close()
 
     def finish(self, call_id: int, usage: dict | None = None, error_class: str | None = None,
-               error: str | None = None, latency: float | None = None, resp_model: str | None = None) -> float:
+               error: str | None = None, latency: float | None = None, resp_model: str | None = None,
+               keep_unknown_estimate: bool = False) -> float:
         usage = usage or {}
         db = self._db()
         try:
             db.execute("BEGIN IMMEDIATE")
-            model, real = db.execute("SELECT model, real FROM calls WHERE id=?", (call_id,)).fetchone()
+            model, real, estimate = db.execute("SELECT model, real, est_usd FROM calls WHERE id=?", (call_id,)).fetchone()
             usd = price_usd(self.cfg["models"].get("prices", {}), model, usage) if real else 0.0
-            db.execute("UPDATE calls SET ended=?,status=?,usd=?,cost_kind=NULL,in_tok=?,out_tok=?,cache_read=?,cache_write=?,"
+            estimated = real and not usage and keep_unknown_estimate
+            if estimated:
+                usd = estimate
+            db.execute("UPDATE calls SET ended=?,status=?,usd=?,cost_kind=?,in_tok=?,out_tok=?,cache_read=?,cache_write=?,"
                        "error_class=?,error=?,latency=?,resp_model=? WHERE id=?",
-                       (time.time(), "error" if error_class else "ok", usd, usage.get("input_tokens", 0),
+                       (time.time(), "error" if error_class else "ok", usd, "reservation" if estimated else None,
+                        usage.get("input_tokens", 0),
                         usage.get("output_tokens", 0), usage.get("cache_read_input_tokens", 0),
                         usage.get("cache_creation_input_tokens", 0), error_class, (error or "")[:500], latency,
                         resp_model, call_id))
