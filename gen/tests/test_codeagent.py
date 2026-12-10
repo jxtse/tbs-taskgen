@@ -752,3 +752,29 @@ def test_zenodo_pick_follows_a_superseded_record(monkeypatch):
         200, {"id": 10615686, "files": [{"key": "scCASE_zenodo.zip", "size": 1_000_000}]}))
     spec = codeagent._zenodo_pick(dict(kind="archive", url="first", zenodo="8382876"), 500, {})
     assert spec["url"] == "https://zenodo.org/records/10615686/files/scCASE_zenodo.zip?download=1"
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_staging_admission_interleaving(tmp_path, monkeypatch, split):
+    import fcntl
+    from tbsgen import stages_a
+    P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G", max_concurrent_agent_jobs=1)
+    P.cfg["run"]["split_locks"] = split
+    original = codeagent.stage_inputs
+    checked = []
+    def stage(*args):
+        with (P.store.root / ".agent-slots.lock").open("a") as contender:
+            if split:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                competing = P.store.item("competitor")
+                assert "slots full" in stages_a._agent_admission(P, competing, "S5G")
+                assert read_json(it.p("S5G/run.json"))["ledger_call"]
+            else:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checked.append(True)
+        return original(*args)
+    monkeypatch.setattr(codeagent, "stage_inputs", stage)
+    P.step(it)
+    assert checked == [True]
+    assert read_json(it.p("S5G/run.json"))["state"] == "launched"

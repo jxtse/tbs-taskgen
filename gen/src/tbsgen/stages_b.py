@@ -1168,7 +1168,7 @@ def slot_lock(P, who: str | None = None):
             and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
         yield
         return
-    if pool_mode and who:
+    if pool_mode and who and P.cfg["run"].get("split_locks", False):
         route = "S9R" if who == "review" else f"S9:{who}"
         with pools.hold(P, (route,)):
             yield

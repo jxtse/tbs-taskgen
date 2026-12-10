@@ -113,7 +113,7 @@ def test_pipeline_short_circuits_queued_s5g_and_polls_live_jobs_first(tmp_path, 
 # ------------------------------------------------------------------ 3. Per-pool slot_lock isolation
 def test_slot_lock_glm_does_not_block_on_opus_pool_lock(tmp_path):
     cfg = load_config(None, {
-        "run": {"root": str(tmp_path / "run")},
+        "run": {"root": str(tmp_path / "run"), "split_locks": True},
         "concurrency": {
             "pools": {"opus": {"cap": 4, "reserve": {}}, "deepseek": {"cap": 0}},
             "routes": {"S5G": "opus", "S9:glm": "deepseek", "S9:teacher": "opus", "S9R": "opus"},

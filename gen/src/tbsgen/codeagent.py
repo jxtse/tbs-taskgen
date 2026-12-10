@@ -800,7 +800,7 @@ def reconcile_remote_agent(cfg, it, kind, rec, ledger):
 
 
 def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, extra: dict | None = None,
-                 on_launch_intent=None, started=None) -> dict:
+                 on_launch_intent=None, started=None, reserve_only=False) -> dict:
     """intent -> reserved -> launched, persisted in <item>/<kind>/run.json (one job per stage attempt).  extra:
     fields stored with the intent (e.g. budget, harden_round) so a resumed job keeps them."""
     from . import calib
@@ -855,6 +855,8 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
         rec["model"] = model
         rec["state"] = "reserved"
         write_json(recp, rec)
+    if reserve_only:
+        return rec
     if rec["state"] == "reserved":
         # one log / exit file per job: an earlier job's launcher (it may exit after its result.json appeared) can
         # never write the exit status this job is judged by

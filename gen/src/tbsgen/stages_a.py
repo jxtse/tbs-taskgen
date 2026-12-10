@@ -646,6 +646,12 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
     """Shared S4c / S5G driver: build + launch the job once, then (later steps) poll it.  Returns the finished
     run record, or None while it runs (the item is left `waiting`)."""
     from . import codeagent
+    def stage_task(seconds, images):
+        work = it.p(kind, "work")
+        codeagent.stage_inputs(P.cfg, it, work, with_contract)
+        codeagent.build_agent_task(P.cfg, kind, it.item_id, work, it.p(kind, "task"), instruction, need,
+                                   seconds, image_outputs=images)
+
     recp = it.p(kind, "run.json")
     rec = read_json(recp, None)
     if rec is not None and rec.get("state") == "finished" and it.state.get(f"{kind}_rerun"):
@@ -753,18 +759,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
             # as that allowance in the ledger too (the same bound spent.json uses), never as a smaller estimate
             est_usd = float(max_usd)
         it.state.pop("infra_backoff_until", None)
-        with _agent_slot_lock(P), pools.hold(P, [kind]):
-            why = _agent_admission(P, it, kind)
-        if why:
-            it.finish(_admission_status(why), why, paused_stage=kind)
-            return None
-        # Stage inputs and build the Harbor task tree outside the global slot/pool locks (still inside item_lock),
-        # then re-check admission atomically with job numbering, reservation and launch.
-        work = it.p(kind, "work")
-        codeagent.stage_inputs(P.cfg, it, work, with_contract)
-        images = kind == "S5G" and taskimage.author_images(P.cfg, it.state)
-        task = codeagent.build_agent_task(P.cfg, kind, it.item_id, work, it.p(kind, "task"), instruction, need,
-                                          timeout_s, image_outputs=images)
+        split = P.cfg["run"].get("split_locks", False)
         with _agent_slot_lock(P), pools.hold(P, [kind]):
             # admission check, job number, intent, reservation and launch under one run-level lock: two processes
             # stepping different papers cannot both take the last slot / daily admission.  With [concurrency] the
@@ -775,6 +770,10 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                 it.finish(_admission_status(why), why, paused_stage=kind)
                 return None
             n = it.bump(f"{kind}:job")
+            images = kind == "S5G" and taskimage.author_images(P.cfg, it.state)
+            task = it.p(kind, "task")
+            if not split:
+                stage_task(timeout_s, images)
             jobs = Path(codeagent._c(P.cfg).get("agent_jobs_dir") or it.p(kind, "jobs"))
             conf = codeagent.agent_job_config(P.cfg, task, f"tbsgen-{it.item_id}-{kind.lower()}{n}", jobs, max_usd,
                                               kind=kind)
@@ -786,9 +785,16 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                     extra["image_outputs"] = True
             if rnd is not None:
                 extra["harden_round"] = rnd["round"]
-            rec = _launch_admitted_agent(P, it, kind, conf, est_usd, checked_day, extra=extra)
-            rec.update(extra)
-            write_json(recp, rec)
+            if split:
+                extra["staging_pending"] = True
+                rec = codeagent.launch_agent(P.cfg, it, kind, conf, P.ledger, est_usd, extra=extra, reserve_only=True)
+                _agent_admit(P, it, kind)
+            else:
+                rec = _launch_admitted_agent(P, it, kind, conf, est_usd, checked_day, extra=extra)
+                rec.update(extra)
+                write_json(recp, rec)
+        if split:
+            return _agent_stage(P, it, kind, instruction, need, timeout_s, max_usd, est_usd, with_contract, rnd)
         if rec.get("state") == "remote_unknown":
             it.finish("parked", f"remote_unknown: {rec['job_name']}")
             return None
@@ -800,6 +806,10 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
         it.finish("waiting", reason, job=rec["job_name"])
         return None
     if rec.get("state") in ("intent", "reserved", "cancelled_unstarted"):
+        if rec.get("staging_pending"):
+            stage_task(rec["budget"]["timeout_s"], bool(rec.get("image_outputs")))
+            del rec["staging_pending"]
+            write_json(recp, rec)
         with _agent_slot_lock(P), pools.hold(P, [kind]):
             _settle_orphans(P, recp, rec, "diversity: reservation released before launch")
             started = codeagent.launch_evidence(P.cfg, rec)
