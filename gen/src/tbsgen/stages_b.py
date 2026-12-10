@@ -1794,6 +1794,18 @@ def review_gate(P, it, scopes=None, current=None) -> str | None:
     return None
 
 
+def _needs_ds4_rescore(P, it):
+    runs = _job_runs(P.cfg, it, "S9")
+    return calib.ds4_plan(runs, P.cfg) != ("label", it.state.get("calib_label"), 0)
+
+
+def _return_to_calibration(P, it):
+    withdraw(P, it.item_id, "current ds4 evidence required")
+    it.state.pop("calib_label", None)
+    it.state.pop("calib_counts", None)
+    return it.goto("S9", "current ds4 evidence required")
+
+
 def s10(P, it):
     from . import diversity
     from .stages_a import _agent_slot_lock
@@ -1807,6 +1819,9 @@ def s10(P, it):
         scopes = _probe_scopes(it)
         previous = _live_release(P, it.item_id)
         label = it.state.get("calib_label")
+        if calib.policy(P.cfg) == "ds4" and (label in calib.DS4_LEGACY or label in calib.keep_labels(P.cfg)):
+            if _needs_ds4_rescore(P, it):
+                return _return_to_calibration(P, it)
         if calib.policy(P.cfg) == "ds4" and label not in calib.keep_labels(P.cfg):
             withdraw(P, it.item_id, f"S10 ineligible ds4 label: {label}")
             return _finish_unkept_label(P, it, label)
@@ -2509,6 +2524,9 @@ def _route_review(P, it, rec: dict, rnd: int):
     write_json(it.p("review", "verdict.json"), dict(v, _normalized=norm, round=rnd, model=rec.get("model"),
                                                     calib_epoch=int(rec.get("calib_epoch") or 0),
                                                     pkg_sha=rec.get("pkg_sha"), job=rec.get("job_name")))
+    if (verdict == "pass" and calib.policy(P.cfg) == "ds4" and it.state.get("calib_label") in calib.DS4_LEGACY
+            and _needs_ds4_rescore(P, it)):
+        return _return_to_calibration(P, it)
     if calib.migrate_label(P.cfg, it.state) != it.state.get("calib_label"):
         it.save()
         P.store.event("calib_label_migrated", item=it.item_id, label=it.state.get("calib_label"))

@@ -117,3 +117,30 @@ def test_s10_refuses_easy(tmp_path):
     stages_b.s10(P, it)
     assert stages_b._live_release(P, iid) is None
     assert it.load().state["status"] == "dropped"
+
+
+def test_legacy_medium_requires_rescore(tmp_path):
+    from test_review_s9r import V, _env, _finish as finish_review, _to_label
+
+    P, iid, jobs = _env(tmp_path)
+    _to_label(P, iid, jobs, seq=(1.0, 0.0))
+    it = P.store.item(iid)
+    assert it.state["calib_label"] == "unstable"
+    [rec] = read_json(it.p("review", "runs.json"))
+    finish_review(jobs, rec["job_name"], verdict=V("pass"))
+    stages_b.ingest(P, it, rec["job_dir"])
+    P.cfg["calib"]["policy"] = "ds4"
+    stages_b.s9r(P, it)
+    assert it.load().state["stage"] == "S9"
+    assert stages_b._live_release(P, iid) is None
+
+
+def test_previously_migrated_medium_requires_rescore(tmp_path):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    it = P.store.item(iid)
+    it.state.update(stage="S10", status="active", calib_label="unstable")
+    calib.migrate_label(P.cfg, it.state)
+    it.save()
+    stages_b.s10(P, it)
+    assert it.load().state["stage"] == "S9"
+    assert stages_b._live_release(P, iid) is None
