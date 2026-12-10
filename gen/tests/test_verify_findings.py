@@ -50,3 +50,10 @@ def test_packaged_verifier_requires_uid_change(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 1234)
     with pytest.raises(PermissionError):
         templates_metrics._sandbox_prepare(tmp_path, tmp_path)
+
+
+def test_nested_public_manifest_order(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a/x.csv").touch()
+    (tmp_path / "a.csv").touch()
+    assert runner.public_manifest(tmp_path) == ["a.csv", "a/x.csv"]

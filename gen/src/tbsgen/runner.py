@@ -56,7 +56,7 @@ def plain_files(root: Path) -> list[Path]:
 
 
 def public_manifest(root: Path) -> list[str]:
-    return [str(p.relative_to(root)) for p in plain_files(root)]
+    return sorted(p.relative_to(root).as_posix() for p in plain_files(root))
 
 
 def tree_hash(d: Path) -> str:
