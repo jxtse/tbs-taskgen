@@ -923,6 +923,11 @@ def _rescore_pending(P, it):
         P.store.event("review_rescore", item=it.item_id, reason=pend.get("reason"), keep=res["keep"],
                       checked=res["checked"], missing=res["missing"], changed=res["changed"])
         it.state.pop("rescore_pending", None)
+        if res["keep"] and calib.policy(P.cfg) == "ds4":
+            sha = calib.pkg_sha(it.p("pkg"))
+            for run in decisive:
+                run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
+            write_json(it.p("calib", "runs.json"), runs)
         if not res["keep"]:
             _archive_calibration(it)
             it.state.pop("calib_label", None)
@@ -1162,13 +1167,21 @@ def _s9(P, it):
 DS4_REPACKAGE_TRIES = 2       # PKG trips on one package whose limits never match: park instead of looping
 
 
+def _package_runs(it, runs):
+    sha = calib.pkg_sha(it.p("pkg"))
+    epoch = it.state.get("calib_epoch", 0)
+    return [r for r in runs if (r.get("pkg_sha"), r.get("epoch")) == (sha, epoch)
+            or (r.get("rescored_pkg_sha"), r.get("rescored_epoch")) == (sha, epoch)]
+
+
 def _ds4_repackage(P, it, runs) -> bool:
     """Before any launch: False when pkg/ carries the configured limits; True when the item was moved (back to PKG,
     or parked when the package limits cannot be read / the repackage kept failing).  Unstarted and mismatched runs
     are cancelled instead of being launched on the old package (money spent on the wrong task)."""
     have, want = calib.task_limits(it.p("pkg")), calib.wanted_limits(P.cfg)
+    eligible = calib.current_runs(_package_runs(it, runs), P.cfg)
     for rec in runs:
-        if rec.get("outcome") is None and not calib.current_runs([rec], P.cfg) and _unstarted(rec):
+        if rec.get("outcome") is None and rec not in eligible and _unstarted(rec):
             _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
     if have is not None and have == want:
         return False
@@ -1201,7 +1214,7 @@ def _ds4_repackage(P, it, runs) -> bool:
 def _s9_ds4(P, it, runs, pending):
     """calib.policy = "ds4": launch every student run the rule needs (up to ds4_student_runs at once, each its own
     Harbor job; each run waits for a free slot like any S9 job), then the teacher runs, then label."""
-    act, what, k = calib.ds4_plan(runs, P.cfg)
+    act, what, k = calib.ds4_plan(_package_runs(it, runs), P.cfg)
     if it.state.get("harden_pending"):
         # ds4 has no hardening / variant loop: a stale pending start from another policy is cleared, not stepped
         it.state.pop("harden_pending", None)
@@ -1266,6 +1279,7 @@ def _s9_label(P, it, what):
     if calib.policy(P.cfg) == "ds4":
         runs = read_json(it.p("calib", "runs.json"), []) or []
         try:
+            runs = _package_runs(it, runs)
             cnt = calib.ds4_counts(runs, P.cfg)
             it.state["calib_counts"] = calib.ds4_summary(cnt, P.cfg, what)
         except calib._Park:
@@ -1438,7 +1452,7 @@ def manual_launch(P, it, job, attempt):
                 or rec.get("launch_attempted") or calib.job_started(rec) or calib.remote_job(rec, P.ledger)
                 or it.state.get("calib_epoch", 0) != rec.get("calib_epoch" if review_job else "epoch", 0)):
             raise ValueError("job is not the current open attempt")
-        if not review_job and calib.policy(P.cfg) == "ds4" and not calib.current_runs([rec], P.cfg):
+        if not review_job and calib.policy(P.cfg) == "ds4" and not calib.current_runs(_package_runs(it, [rec]), P.cfg):
             _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
             raise ValueError("job is not a current ds4 attempt")
         if review_job and (not P.cfg["review"]["enabled"] or rec["n"] != (it.state.get("review_round") or 1)):
@@ -1816,7 +1830,7 @@ def review_gate(P, it, scopes=None, current=None) -> str | None:
 
 def _needs_ds4_rescore(P, it):
     runs = _job_runs(P.cfg, it, "S9")
-    return calib.ds4_plan(runs, P.cfg) != ("label", it.state.get("calib_label"), 0)
+    return calib.ds4_plan(_package_runs(it, runs), P.cfg) != ("label", it.state.get("calib_label"), 0)
 
 
 def _return_to_calibration(P, it):
@@ -1885,7 +1899,7 @@ def _release_reviewed(P, it, previous, scopes):
     epoch = it.state.get("calib_epoch", 0)
     runs = read_json(it.p("calib", "runs.json"), [])
     if calib.policy(P.cfg) == "ds4":
-        counts = calib.ds4_counts(runs, P.cfg)
+        counts = calib.ds4_counts(_package_runs(it, runs), P.cfg)
         runs = counts["glm"] + counts["tea"]
     summ = [x for x in calib.run_summary(runs) if x["outcome"] is not None]
     rv, _ = current
@@ -2010,7 +2024,7 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
     # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches)
     if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
-        act, who, k = calib.ds4_plan(runs, cfg)
+        act, who, k = calib.ds4_plan(_package_runs(it, runs), cfg)
         if act == "run" and k > 0:
             # only the route the plan launches next: a full Opus pool must not hold back a DeepSeek student
             return _slots_full(P, who=who) is None

@@ -708,6 +708,8 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
                outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
+    if rec["policy"] == "ds4":
+        rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     if cfg.get("config_path"):
         rec["config_path"] = cfg["config_path"]
     if _unprepared(cfg, who, rec["task"]):

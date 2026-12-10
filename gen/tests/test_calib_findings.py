@@ -225,3 +225,25 @@ def test_release_uses_planner_cohort(tmp_path):
     manifest = stages_b._live_release(P, iid)
     assert manifest["calib_counts"]["ds_n"] == 4
     assert [r["job_name"] for r in manifest["calib_runs"]] == [r["job_name"] for r in runs[1:]]
+
+
+@pytest.fixture(params=["hash", "epoch"])
+def mutation(request):
+    return request.param
+
+
+def test_same_limits_require_package_identity(tmp_path, mutation):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    for rec in _runs(P, iid):
+        _finish(jobs, rec["job_name"], reward=1)
+        stages_b.ingest(P, it, rec["job_dir"])
+    if mutation == "hash":
+        it.p("pkg", "instruction.md").write_text("Replacement task")
+    else:
+        it.state["calib_epoch"] = 1
+        it.save()
+    stages_b.s9(P, it)
+    assert it.load().state["status"] == "waiting"
+    assert len(_runs(P, iid)) == 8
