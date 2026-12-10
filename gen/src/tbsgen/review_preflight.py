@@ -11,7 +11,15 @@ def main(database, call, allowance, launcher, *args):
         if updated.rowcount != 1:
             raise RuntimeError("review launch requires an unused sent reservation")
     db.close()
-    os.execvp(launcher, [launcher, *args])
+    try:
+        os.execvp(launcher, [launcher, *args])
+    except OSError:
+        # exec returned to this process, so the launcher could not have pinged.
+        with sqlite3.connect(database, timeout=60) as db:
+            db.execute("UPDATE calls SET preflight_usd=NULL, "
+                       "usd=CASE WHEN cost_kind='reservation' THEN usd ELSE usd-preflight_usd END "
+                       "WHERE id=? AND stage='S9R' AND preflight_usd=?", (int(call), float(allowance)))
+        raise
 
 
 if __name__ == "__main__":

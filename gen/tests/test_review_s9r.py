@@ -3251,3 +3251,15 @@ def test_uncapped_review_ignores_preflight():
     conf = {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}}
     calib.apply_review_budget(cfg, {"who": "review"}, None, None, conf)
     assert conf == {"agents": [{"kwargs": {}}], "retry": {"max_retries": 2}}
+
+
+
+def test_missing_review_executable_releases_preflight(tmp_path):
+    from tbsgen import review_preflight
+    P, iid, _ = _env(tmp_path)
+    P.cfg["budget"]["item_review_usd_cap"] = 1
+    call = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="missing", send=True)
+    with pytest.raises(FileNotFoundError):
+        review_preflight.main(P.ledger.path, call, 0.01, str(tmp_path / "missing-launcher"))
+    P.ledger.cancel_unstarted_job(iid, "S9R", "missing", call, "cancelled_unstarted")
+    assert P.ledger.settled_usd(call, iid, "S9R") == 0
