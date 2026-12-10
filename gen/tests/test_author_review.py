@@ -108,3 +108,65 @@ def test_default_staged_task_matches_base(tmp_path):
                                 ["spec.json"], 30, image_outputs=True)
         return {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
     assert stage(codeagent, tmp_path / "actual") == stage(base, tmp_path / "base")
+
+
+@pytest.mark.parametrize("edit", ["node", "edge", "replay", "price"])
+def test_spec_repair_scope_and_restart(tmp_path, edit):
+    store = Store(tmp_path)
+    item = store.item("example")
+    good = _image_spec()
+    version = prompts_code.CODE_PROMPT_VERSION
+    stages_a.prepare_authored_spec(good, version, True, True)
+    spec = copy.deepcopy(good)
+    spec["depgraph"]["nodes"] = [n for n in spec["depgraph"]["nodes"] if n.get("kind") != "deliverable"]
+    if edit == "node":
+        next(n for n in good["depgraph"]["nodes"] if n["kind"] != "deliverable")["description"] = "different task"
+    elif edit == "edge":
+        spec["depgraph"]["edges"].append(["missing", "missing"])
+        good["depgraph"]["edges"].pop(0)
+    calls = []
+    def chat(*args, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(text=json.dumps(good), stop_reason="end_turn", usage={}, usd=1, model="test")
+    p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store)
+    args = (p, item, spec, stages_a.validate_spec(spec, p.cfg), tmp_path, {"job_name": "j"}, version, True, True)
+    source = tmp_path / "_spec/spec.json"
+    source.parent.mkdir()
+    source.write_bytes(json.dumps(spec, indent=1).replace("\n", "\r\n").encode())
+    result = stages_a._repair_authored_spec(*args)
+    if edit in ("node", "edge"):
+        assert result is None
+    elif edit == "price":
+        assert calls[0]["require_price"]
+    else:
+        assert result and stages_a._repair_authored_spec(*args) == result
+        assert len(calls) == 1
+        receipt = json.loads(item.p("S5G_spec_repair.json").read_text())
+        assert receipt["identity"]["original_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        source.write_text(json.dumps(spec))
+        assert stages_a._repair_authored_spec(*args) == result and len(calls) == 2
+
+
+def test_two_transient_spec_errors_retryable(tmp_path, monkeypatch):
+    from tbsgen import pipeline, retry
+    cfg = load_config(overrides={"run": {"root": str(tmp_path)}, "code": {"spec_repair": True}})
+    p = pipeline.Pipeline(cfg)
+    it = p.store.item("example")
+    it.goto("S5G", "repair")
+    def fail(*args):
+        raise ModelError("server", "503")
+    monkeypatch.setitem(pipeline.HANDLERS, "S5G", fail)
+    for _ in range(2):
+        assert p.step(it.load()) == "error"
+    assert retry.classify_item(it.load(), cfg) == "model_error"
+    start = 1_700_000_000
+    retry.sweep(p, now=start, force=True)
+    retry.sweep(p, now=start + 601, force=True)
+    assert it.load().state["status"] == "active"
+    assert "err:S5G" not in it.state["attempts"]
+
+
+@pytest.mark.parametrize("stage", ["S5G", "S6I"])
+def test_disabled_repair_preserves_retry_policy(stage):
+    from tbsgen import retry
+    assert retry.policy_for(stage, "parked", f"model_error:{stage}:server", load_config()) is None

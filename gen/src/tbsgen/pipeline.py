@@ -310,6 +310,8 @@ class Pipeline:
         st = it.state["stage"]
         replay_repair = st == "S8" and it.state.get("environment_repair_pending")
         role = None if replay_repair else MODEL_STAGES.get(st)
+        if st == "S5G" and self.cfg["code"].get("spec_repair", False):
+            role = "spec"
         alias = resolve_role(self.cfg, role) if role else None
         advisory = bool(it.state.get("prereview_pending")) and st in {"S7", "S8", "PKG"}
         stopped = False

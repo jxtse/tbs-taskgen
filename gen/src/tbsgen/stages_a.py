@@ -1140,6 +1140,86 @@ def _launch_failed(it, kind):
     return None
 
 
+def _minimal_graph_repair(before, after, errors):
+    """Preserve existing ordered entries and allow only changes needed by a reported defect."""
+    nodes = before.get("nodes")
+    fixed = after.get("nodes") or []
+    ids = [n["id"] for n in fixed]
+    if isinstance(nodes, list):
+        seen = set()
+        if len(fixed) < len(nodes):
+            return False
+        original_ids = {n["id"] for n in nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
+        additions = []
+        pos = 0
+        for old in nodes:
+            while (pos < len(fixed) and isinstance(old, dict) and isinstance(old.get("id"), str)
+                   and old["id"] not in seen and fixed[pos]["id"] not in original_ids):
+                additions.append(pos)
+                pos += 1
+            if pos == len(fixed):
+                return False
+            new = fixed[pos]
+            pos += 1
+            if not isinstance(old, dict):
+                continue
+            old_id = old.get("id")
+            if isinstance(old_id, str) and old_id not in seen:
+                if old != new:
+                    return False
+                seen.add(old_id)
+            elif {k: v for k, v in old.items() if k != "id"} != {k: v for k, v in new.items() if k != "id"}:
+                return False
+        required = [("kind", "deliverable", "no deliverable node"),
+                    ("provision", "hidden_truth", "no hidden_truth node"),
+                    ("kind", "shift", "PROG needs a shift node")]
+        for i in additions + list(range(pos, len(fixed))):
+            others = fixed[:i] + fixed[i+1:]
+            if not any(error in errors and fixed[i].get(k) == v and not any(n.get(k) == v for n in others)
+                       for k, v, error in required):
+                return False
+    elif nodes != fixed:
+        referenced = {x for edge in (before.get("edges") or []) if isinstance(edge, list)
+                      for x in edge if isinstance(x, str)}
+        referenced.update(x for k in ("mid_drop", "naive_drop") for x in (before.get(k) or [])
+                          if isinstance(x, str))
+        for n in fixed:
+            if n["id"] not in referenced and not any(
+                n.get(k) == value and sum(o.get(k) == value for o in fixed) == 1
+                for k, value in (("kind", "deliverable"), ("provision", "hidden_truth"), ("kind", "shift"))
+            ):
+                return False
+    edges = before.get("edges")
+    if not isinstance(edges, list) and edges != after.get("edges") and after.get("edges"):
+        return False
+    if isinstance(edges, list) and edges != after.get("edges"):
+        # A malformed edge can be removed or corrected in place. Preserve each valid endpoint.
+        corrected = iter(after.get("edges") or [])
+        edge = next(corrected, None)
+        for old in edges:
+            valid = isinstance(old, list) and len(old) == 2 and all(x in ids for x in old)
+            if valid and old != edge:
+                return False
+            if valid or (edge and isinstance(old, list) and len(old) == 2 and
+                         all(x not in ids or x == y for x, y in zip(old, edge))):
+                edge = next(corrected, None)
+        if edge is not None:
+            return False
+    mid = before.get("mid_drop")
+    if isinstance(mid, list) and mid != after.get("mid_drop"):
+        eligible = {n["id"] for n in fixed if n.get("kind") == "compute" or n.get("provision") == "derive"}
+        usable = [x for x in mid if isinstance(x, str) and x in eligible]
+        if usable and after["mid_drop"][0] not in usable:
+            return False
+    old = before.get("naive_drop")
+    if isinstance(old, list) and old != after.get("naive_drop"):
+        keep = [x for x in old if x in ids]
+        new = after["naive_drop"]
+        if not all(x in new for x in keep) or len(new) > max(2, len(set(keep + after["mid_drop"]))):
+            return False
+    return True
+
+
 def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: dict,
                           version: str, images: bool, authored: bool):
     """Single low-effort fallback call to fix schema-only spec.json errors after a finished S5G job, instead of
@@ -1167,8 +1247,25 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
         graph = {k: v for k, v in obj["depgraph"].items() if k not in paths}
         return json.dumps(dict(obj, depgraph=graph), sort_keys=True)
 
-    client = P.client("spec")
     root = Path(rec["trial"]) if rec.get("trial") else out
+    source = out / "_spec/spec.json"
+    if source.is_file():
+        if not codeagent._inside(root, source) or source.stat().st_size > 2_000_000:
+            return None
+        fingerprint = hashlib.sha256(source.read_bytes())
+    else:
+        fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
+    identity = dict(job=rec.get("job_name"), trial=str(root), original_sha256=fingerprint.hexdigest(),
+                    contract_version=version, images=images, authored=authored)
+    receipt = it.p("S5G_spec_repair.json")
+    saved = read_json(receipt, {}) or {}
+    def acceptable(cand):
+        return (isinstance(cand, dict) and isinstance(cand.get("depgraph"), dict)
+                and unaffected(cand) == unaffected(spec) and not validate_spec(cand, P.cfg)
+                and _minimal_graph_repair(spec["depgraph"], cand["depgraph"], errs))
+    if saved.get("identity") == identity and acceptable(saved.get("spec")):
+        return saved["spec"], []
+    client = P.client("spec")
     ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
     df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
     prompt = (
@@ -1186,7 +1283,7 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
           "Python import names, notes a string.\n"
           "Return ONLY ONE corrected JSON object."
     )
-    r = client.chat(SYSTEM, prompt, stage="S5G", item=it.item_id, max_tokens=8000, effort="low")
+    r = client.chat(SYSTEM, prompt, stage="S5G", item=it.item_id, max_tokens=8000, effort="low", require_price=True)
     save_raw(it, "S5G_spec_repair", r)
     try:
         cand = extract_json(r.text)
@@ -1200,10 +1297,10 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
         return None
     prepare_authored_spec(cand, version, images, authored)
     new_errs = validate_spec(cand, P.cfg)
-    write_json(it.p("S5G_spec_repair.json"), dict(ok=not new_errs, orig_errors=errs, remaining_errors=new_errs,
-                                                  usd=r.usd, model=r.model))
-    if new_errs:
+    if new_errs or not acceptable(cand):
+        write_json(receipt, dict(ok=False, orig_errors=errs, remaining_errors=new_errs, usd=r.usd, model=r.model))
         return None
+    write_json(receipt, dict(ok=True, identity=identity, spec=cand, orig_errors=errs, usd=r.usd, model=r.model))
     P.store.event("s5g_spec_repaired", item=it.item_id, orig_errors=errs[:5], usd=r.usd)
     return cand, []
 
