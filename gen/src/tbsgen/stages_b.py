@@ -130,6 +130,8 @@ def s8(P, it):
         return prereview_flow.revise(P, it, _request_revision_patch)
     if str(it.state.get("repair_from", "")).startswith("review:") or it.state.get("review_revision_pending"):
         return _s8_review(P, it)
+    if it.state.get("environment_repair_pending"):
+        return _apply_environment_repair(it)
     reason = str(it.state.get("repair_from", ""))
     gate_log = latest_gate_report(it.p("gates"))
     if it.state.get("repair_from") == "gates:exploit_valid":
@@ -177,20 +179,32 @@ def s8(P, it):
     else:
         write_json(d / "rejected.json", patch)
     it.state["repair_rounds"] = rounds + 1
+    if rv["ok"] and any(Path(rel).parts[0] == "environment" for rel in patch):
+        it.state["environment_repair_pending"] = sorted(patch)
+        it.save()
+        return _apply_environment_repair(it)
     it.save()
     if not rv["ok"] or not patch:
         return it.goto("S8", "repair_rejected:" + ";".join(rv["reasons"] or ["empty patch"]))
-    environment_changed = any(Path(rel).parts[0] == "environment" for rel in patch)
-    if environment_changed:
-        it.p("S6I_image.json").unlink(missing_ok=True)
-        for field in ("image_digest", "image_tag", "image_manifest", "inventory", "inventory_hash", "image_resume_stage"):
-            it.state.pop(field, None)
-        it.save()
     repair.apply(task, patch)
-    if environment_changed:
-        return it.goto("S6I", f"environment repaired round {rounds + 1}")
     back = "S6A_run" if not str(it.state.get("repair_from", "")).startswith("gates:") else "S7"
     it.goto(back, f"repaired round {rounds + 1}")
+
+
+def _apply_environment_repair(it):
+    rnd = it.state["repair_rounds"]
+    archive = it.p("repair", f"round-{rnd}", "patch")
+    patch = {rel: (archive / rel).read_bytes().decode() for rel in it.state["environment_repair_pending"]}
+    it.p("S6I_image.json").unlink(missing_ok=True)
+    for field in ("image_digest", "image_tag", "image_manifest", "inventory", "inventory_hash", "image_resume_stage"):
+        it.state.pop(field, None)
+    repair.apply(it.p("task"), patch)
+    it.state.pop("environment_repair_pending")
+    try:
+        return it.goto("S6I", f"environment repaired round {rnd}")
+    except OSError:
+        it.load()
+        raise
 
 
 _POST_PROBE_STAGES = ("S8", "PKG", "S9", "S9R", "S10")

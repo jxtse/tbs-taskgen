@@ -133,3 +133,34 @@ def test_environment_repair_invalidates_receipt(tmp_path, monkeypatch):
     stages_b.s8(SimpleNamespace(cfg=load_config(None), client=lambda role: client), it)
     assert saved["goto"][0] == "S6I"
     assert not it.state.get("image_digest") and not it.p("S6I_image.json").exists()
+
+
+def test_resume_accepted_environment_patch(tmp_path, monkeypatch):
+    import pytest
+    it, saved = _item(tmp_path, ["oracle"])
+    env = it.p("task/environment")
+    env.mkdir()
+    req = env / "requirements.txt"
+    req.write_text("old")
+    it.p("S6I_image.json").write_text("{}")
+    calls = []
+    def chat(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(text="", stop_reason="end_turn")
+    cfg = load_config(None)
+    cfg["gates"]["max_repair_rounds"] = 1
+    p = SimpleNamespace(cfg=cfg, client=lambda role: SimpleNamespace(chat=chat))
+    monkeypatch.setattr(stages_b, "parse_files", lambda *a, **kw: {"environment/requirements.txt": "new"})
+    monkeypatch.setattr(stages_b, "save_raw", lambda *a: None)
+    apply = stages_b.repair.apply
+    def interrupted(dest, patch):
+        if dest == it.p("task"):
+            raise InterruptedError()
+        return apply(dest, patch)
+    monkeypatch.setattr(stages_b.repair, "apply", interrupted)
+    with pytest.raises(InterruptedError):
+        stages_b.s8(p, it)
+    monkeypatch.setattr(stages_b.repair, "apply", apply)
+    stages_b.s8(p, it)
+    assert saved.get("goto", (None,))[0] == "S6I"
+    assert calls == [1] and req.read_text() == "new" and not it.p("S6I_image.json").exists()

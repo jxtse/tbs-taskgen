@@ -291,7 +291,8 @@ class Pipeline:
         if migrated:
             return migrated
         st = it.state["stage"]
-        role = MODEL_STAGES.get(st)
+        replay_repair = st == "S8" and it.state.get("environment_repair_pending")
+        role = None if replay_repair else MODEL_STAGES.get(st)
         alias = resolve_role(self.cfg, role) if role else None
         advisory = bool(it.state.get("prereview_pending")) and st in {"S7", "S8", "PKG"}
         stopped = False
@@ -309,7 +310,7 @@ class Pipeline:
                 prereview_flow.reject(it, "S8 repair model unavailable")
             elif B.harden_needs_step(it, self.cfg):
                 B.harden_step(self, it)         # finish an interrupted hardening start / revert first
-            elif not self._restore_task_image(it, st):
+            elif replay_repair or not self._restore_task_image(it, st):
                 if advisory:
                     try:
                         HANDLERS[st](self, it)
