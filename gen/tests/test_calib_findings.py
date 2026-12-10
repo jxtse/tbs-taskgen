@@ -332,3 +332,11 @@ def test_rescore_binds_only_source_package(tmp_path, monkeypatch):
     assert checked == ["2"]
     assert stages_b._package_runs(it, _runs(P, iid)) == [_runs(P, iid)[2]]
 
+
+def test_normal_result_with_quota_words(tmp_path):
+    trial = _trial(tmp_path, reward=0)
+    (trial / "agent").mkdir(exist_ok=True)
+    (trial / "agent/claude-code.txt").write_text(json.dumps(
+        dict(type="result", subtype="success", result="Processed 429 rows within quota.")))
+    assert calib.classify_trial(trial)["outcome"] == "fail"
+

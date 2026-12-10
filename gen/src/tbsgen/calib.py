@@ -1608,7 +1608,10 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
                 continue
             if not isinstance(o, dict) or o.get("type") != "result":
                 continue
-            return o.get("api_error_status"), (o.get("result") or "")[:200]
+            message = (o.get("result") or "")[:200]
+            marked = (o.get("is_error") or str(o.get("subtype", "")).startswith("error")
+                      or re.match(r"^\s*(?:API\s*Error\b|rate[ _-]?limit exceeded\b)", message, re.I))
+            return o.get("api_error_status"), message if marked else None
     return None, None
 
 
