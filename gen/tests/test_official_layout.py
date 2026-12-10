@@ -457,3 +457,70 @@ def test_real_upstream_static_checks_pass(tmp_path):
     assert len(rows) == 26, rows
     failed = [(name, out_) for name, _, rc, out_ in rows if rc != "0"]
     assert not failed, failed
+
+
+# --- Codex review of #85 -----------------------------------------------------------------------------------------
+
+_ALIAS = "FROM python:3.11.11-slim-bookworm@sha256:" + "a" * 64 + "\nCOPY data /app/data\n"
+
+
+def test_agent_recipe_keeps_apt_conda_and_download_steps_of_the_source_recipe():
+    src = ("FROM python:3.11-slim\n# tools\nRUN apt-get update \\\n && apt-get install -y samtools=1.16.1-1 \\\n"
+           " && rm -rf /var/lib/apt/lists/*\nCOPY env.lock /tmp/env.lock\n"
+           "RUN curl -fsSL -o /tmp/mm.tbz https://x/mm.tbz && echo 'abc  /tmp/mm.tbz' | sha256sum -c - \\\n"
+           " && /tmp/mm create -p /opt/env --file /tmp/env.lock\nENV PATH=/opt/env/bin:$PATH\nUSER root\n")
+    out, _ = official.agent_files(_ALIAS, None, official.settings(None), src)
+    assert "apt-get install -y samtools \\" in out              # kept, apt pin dropped (official check)
+    assert "micromamba" not in out and "/tmp/mm create" in out and "sha256sum -c" in out
+    assert "COPY env.lock /tmp/env.lock" in out and "ENV PATH=/opt/env/bin:$PATH" in out
+    assert out.index("apt-get") < out.index("env.lock") < out.index("/tmp/mm create")
+    assert "USER root" not in out and out.rstrip().endswith("RUN mkdir -p /app/output")
+    assert official.copied_files(out) == ["env.lock"]
+
+
+def test_convert_ships_recipe_assets_to_both_build_contexts_or_refuses(tmp_path):
+    src = build_package(tmp_path / "src")
+    recipe = "FROM python:3.11-slim\nCOPY env.lock /tmp/env.lock\nRUN /bin/true --file /tmp/env.lock\n"
+    (src / "environment/Dockerfile").write_text(_ALIAS)
+    official.convert(src, tmp_path / "out", task_recipe=recipe, assets={"env.lock": b"@EXPLICIT\n"})
+    for side in ("environment", "tests"):
+        assert (tmp_path / "out" / side / "env.lock").read_bytes() == b"@EXPLICIT\n"
+    assert "COPY env.lock /tmp/env.lock" in (tmp_path / "out/tests/Dockerfile").read_text()
+    with pytest.raises(ValueError, match="env.lock"):
+        official.convert(src, tmp_path / "out2", task_recipe=recipe)
+
+
+def test_settings_reject_overrides_the_official_checks_pin():
+    for key in official.CANONICAL:
+        with pytest.raises(ValueError, match="cannot override"):
+            official.settings({"package": {"official": {key: "x"}}})
+    assert official.settings({"package": {"official": {"canary_guid": official.DEFAULTS["canary_guid"]}}})
+    assert official.settings({"package": {"official": {"author_name": "Someone"}}})["author_name"] == "Someone"
+
+
+def test_packed_archives_do_not_depend_on_file_times_or_owner(tmp_path):
+    import os
+    outs = []
+    for k, stamp in enumerate((1_000_000_000, 1_700_000_000)):
+        src = build_package(tmp_path / f"s{k}")
+        for p in (src / "tests").rglob("*"):
+            os.utime(p, (stamp, stamp))
+        official.convert(src, tmp_path / f"o{k}")
+        outs.append({p.name: p.read_bytes() for p in (tmp_path / f"o{k}" / "tests").glob("*.tar")})
+    assert outs[0] and outs[0] == outs[1]
+
+
+def test_review_image_of_an_official_package_has_the_verifier_runner(tmp_path):
+    """S9R reruns tests/test.sh inside the review image (tbs-repro): with the official layout pytest + CTRF live in
+    the separate verifier image only, so the review recipe must install that tooling."""
+    from tbsgen import review
+    item = tmp_path / "items" / "item"
+    official.convert(build_package(tmp_path / "src"), item / "pkg", spec=dict(SPEC), thresholds=THRESHOLDS,
+                     item_id="item")
+    state = dict(item_id="item", stage="S9R", status="active", history=[])
+    (item / "state.json").write_text(json.dumps(state))
+    task = review.build_task(dict(review={}), item, state, 1)
+    recipe = (task / "environment/Dockerfile").read_text()
+    assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
+    vreq = (item / "pkg/tests/requirements-verifier.txt").read_text()
+    assert "pytest==" in vreq and "pytest-json-ctrf==" in vreq

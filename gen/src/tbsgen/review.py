@@ -449,6 +449,12 @@ def build_task(cfg: dict, item_dir: Path, state: dict, rnd: int, out: Path | Non
     helper.chmod(0o755)
     df = (out / "environment" / "Dockerfile")
     unpack = official.unpack_steps(pkg, "review/pkg/tests")
+    if (pkg / "tests" / "requirements-verifier.txt").is_file():
+        # an official package moves pytest + the CTRF plugin to its separate verifier image; the reviewer re-runs
+        # tests/test.sh inside this one (tbs-repro), so it needs the same runner
+        unpack += ("COPY review/pkg/tests/requirements-verifier.txt /tmp/requirements-verifier.txt\n"
+                   "RUN python -m pip install --no-cache-dir --no-deps -r /tmp/requirements-verifier.txt "
+                   "&& rm /tmp/requirements-verifier.txt\n")
     if prov:
         (out / "environment/empty").mkdir()
         recipe += ("COPY tbs-repro /usr/local/bin/tbs-repro\nCOPY review /review\n"

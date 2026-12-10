@@ -160,13 +160,15 @@ def _source_image(item_dir: Path, spec: dict) -> dict:
     state = read_json(item_dir / "state.json", {})
     env = Path(item_dir) / "task" / "environment"
     recipe = env / "Dockerfile"
-    empty = dict(base=None, requirements=None, task_recipe=None)
+    empty = dict(base=None, requirements=None, task_recipe=None, assets=None)
     if not (taskimage.is_task(state) or taskimage.is_task(spec)) or not recipe.is_file():
         return empty
     req = env / "requirements.txt"
+    assets = {p.relative_to(env).as_posix(): p.read_bytes() for p in sorted(env.rglob("*"))
+              if p.is_file() and p.name not in ("Dockerfile", "requirements.txt") and "data" not in p.relative_to(env).parts}
     return dict(base=read_json(item_dir / "S6I_image.json", {}).get("base"),
                 requirements=req.read_text() if req.is_file() else None,
-                task_recipe=recipe.read_text())
+                task_recipe=recipe.read_text(), assets=assets)
 
 
 def _assemble(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict, out: Path) -> Path:
