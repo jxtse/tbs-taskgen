@@ -215,13 +215,15 @@ class Store:
     def item(self, item_id: str) -> Item:
         return Item(self.root, item_id).load()
 
-    def items(self) -> list[Item]:
+    def items(self, *, invalid: list[Item] | None = None) -> list[Item]:
         items = []
         for directory in sorted((self.root / "items").iterdir()):
             if (directory / "state.json").exists() or (directory / "S1_candidate.json").exists():
                 try:
                     items.append(self.item(directory.name))
                 except ValueError as exc:
+                    if invalid is not None:
+                        invalid.append(Item(self.root, directory.name))
                     logging.getLogger(__name__).warning("Skipping item %s: %s", directory.name, exc)
         return items
 

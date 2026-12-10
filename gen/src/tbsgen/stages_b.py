@@ -1083,10 +1083,11 @@ def _occupied_slots(P):
     runs, S9R -> review runs; the stage's watcher is what settles them) without an outcome that are launched,
     reserved (about to launch / recovering), or whose job already exists."""
     out = []
-    for it in P.store.items():
-        st = job_stage(it)
-        if st not in ("S9", "S9R") or not _holds_slots(it):
-            continue
+    invalid = []
+    owners = [(it, job_stage(it)) for it in P.store.items(invalid=invalid)
+              if job_stage(it) in ("S9", "S9R") and _holds_slots(it)]
+    owners.extend((it, stage) for it in invalid for stage in ("S9", "S9R"))
+    for it, st in owners:
         for r in _job_runs(P.cfg, it, st):
             if r.get("outcome") is None and (r.get("state") in ("launched", "reserved") or calib.job_started(r)
                                              or calib.remote_job(r, P.ledger)):
