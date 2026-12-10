@@ -1,3 +1,4 @@
+from pathlib import Path
 import copy
 import hashlib
 import json
@@ -93,7 +94,8 @@ def test_default_staged_task_matches_base(tmp_path):
     # Execute the pinned base task writer on identical inputs, then compare every staged file.
     base = types.ModuleType("tbsgen.base_codeagent")
     base.__package__ = "tbsgen"
-    source = subprocess.check_output(["git", "show", "2bc9be9:gen/src/tbsgen/codeagent.py"])
+    # pinned copy of the base writer (CI checks out a shallow clone, so `git show 2bc9be9:...` is unavailable)
+    source = (Path(__file__).parent / "fixtures" / "base_2bc9be9_codeagent.py.txt").read_bytes()
     exec(compile(source, "base_codeagent.py", "exec"), base.__dict__)
     item = Store(tmp_path / "run").item("example")
     item.save()
