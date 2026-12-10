@@ -36,14 +36,23 @@ from __future__ import annotations
 import contextlib
 import copy
 import fcntl
+import os
 import re
 import threading
+import time
 from pathlib import Path
 
-from .state import read_json
+from .state import mark_pool_active, read_json
 
 #: slot states of an S4c / S5G run record (stages_a._agent_admission)
 SLOT_STATES = ("reserved", "launched", "remote_unknown")
+
+#: active-slot directory index under <run>/.pool-active/ (bootstrapped once for runs > INDEX_MIN_ITEMS)
+INDEX_DIR = ".pool-active"
+INDEX_READY = ".ready"
+INDEX_MIN_ITEMS = 64
+RECONCILE_INTERVAL_S = 300.0
+PRUNE_GRACE_S = 10.0
 
 ROLE_OF = {"S4c": "runnability", "S5G": "authoring", "S9:glm": "glm", "S9:teacher": "teacher", "S9R": "review"}
 ALIASES = {"runnability": "S4c", "s4c": "S4c", "authoring": "S5G", "s5g": "S5G",
@@ -211,24 +220,110 @@ def _items(P):
     """The item directories of the run (the job records are what counts, state.json need not exist yet)."""
     root = Path(P.store.root) / "items"
     try:
-        return sorted(d for d in root.iterdir() if d.is_dir())
+        return sorted(Path(e.path) for e in os.scandir(root) if e.is_dir())
     except FileNotFoundError:
         return []
+
+
+def _index_dir(P) -> Path:
+    return Path(P.store.root) / INDEX_DIR
+
+
+def _index_ready_fresh(idx: Path) -> bool:
+    ready = idx / INDEX_READY
+    try:
+        st = ready.stat()
+    except FileNotFoundError:
+        return False
+    return (time.time() - st.st_mtime) < RECONCILE_INTERVAL_S
+
+
+def _bootstrap_index(P, dirs: list[Path], calib_occupied_items: set[str], agent_active_items: set[str]) -> None:
+    """Populate `<run>/.pool-active/` after a full scan so subsequent checks stay O(active)."""
+    idx = _index_dir(P)
+    try:
+        idx.mkdir(parents=True, exist_ok=True)
+        for iid in (calib_occupied_items | agent_active_items):
+            mark_pool_active(Path(P.store.root), iid)
+        ready = idx / INDEX_READY
+        tmp = idx / f".ready.tmp{os.getpid()}"
+        tmp.write_text(f"{len(dirs)}\n")
+        os.replace(tmp, ready)
+    except OSError:
+        pass
+
+
+def active_item_ids(P) -> list[str] | None:
+    """Active item ids from `<run>/.pool-active/` when the index is ready and fresh, else None (full scan)."""
+    idx = _index_dir(P)
+    if not _index_ready_fresh(idx):
+        return None
+    try:
+        return sorted(e.name for e in os.scandir(idx) if not e.name.startswith(".") and e.is_file())
+    except FileNotFoundError:
+        return None
+
+
+def _prune_inactive(P, candidate_ids: list[str], active_ids: set[str]) -> None:
+    """Lazily remove stale markers older than PRUNE_GRACE_S that no longer hold any slot."""
+    idx = _index_dir(P)
+    cutoff = time.time() - PRUNE_GRACE_S
+    for iid in candidate_ids:
+        if iid in active_ids:
+            continue
+        marker = idx / iid
+        try:
+            if marker.stat().st_mtime < cutoff:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def running(P) -> list[dict]:
     """Every job holding a slot right now: {'key', 'job', 'item'} (item is None for S9 / S9R records)."""
     out: list[dict] = []
-    for d in _items(P):
+    indexed = active_item_ids(P)
+    root_items = Path(P.store.root) / "items"
+    from .stages_b import _occupied_slots            # lazy: stages_b imports stages_a which imports this module
+    if indexed is not None:
+        agent_active: set[str] = set()
+        for iid in indexed:
+            d = root_items / iid
+            for kind in ("S4c", "S5G"):
+                r = read_json(d / kind / "run.json", None) or {}
+                if r.get("state") in SLOT_STATES:
+                    agent_active.add(iid)
+                    out.append(dict(key=kind, job=r.get("job_name"), item=iid))
+        calib_active: set[str] = set()
+        for job, who in _occupied_slots(P, item_ids=indexed, active_items=calib_active):
+            key = "S9R" if who == "review" else f"S9:{who}"
+            out.append(dict(key=key, job=job, item=None))
+        _prune_inactive(P, indexed, agent_active | calib_active)
+        return out
+    dirs = _items(P)
+    agent_active = set()
+    for d in dirs:
         for kind in ("S4c", "S5G"):
             r = read_json(d / kind / "run.json", None) or {}
             if r.get("state") in SLOT_STATES:
+                agent_active.add(d.name)
                 out.append(dict(key=kind, job=r.get("job_name"), item=d.name))
-    from .stages_b import _occupied_slots            # lazy: stages_b imports stages_a which imports this module
-    for job, who in _occupied_slots(P):
+    calib_active = set()
+    for job, who in _occupied_slots(P, active_items=calib_active):
         key = "S9R" if who == "review" else f"S9:{who}"
         out.append(dict(key=key, job=job, item=None))
+    if len(dirs) > INDEX_MIN_ITEMS:
+        _bootstrap_index(P, dirs, calib_active, agent_active)
     return out
+
+
+def pool_of(cfg: dict, kind_or_role: str | None) -> tuple[str, str] | None:
+    """Return `(pool_name, role)` for a route key when `[concurrency]` is enabled, else None."""
+    c = config(cfg)
+    if c is None:
+        return None
+    k = key_of(kind_or_role)
+    return _route(c, k) if k else None
 
 
 def _counts(P, c: dict) -> dict[str, dict[str, int]]:
@@ -243,9 +338,9 @@ def _counts(P, c: dict) -> dict[str, dict[str, int]]:
     return out
 
 
-def _queued(P) -> dict[str, int]:
+def _queued(P, items=None) -> dict[str, int]:
     out: dict[str, int] = {}
-    for it in P.store.items():
+    for it in (P.store.items() if items is None else items):
         if it.state.get("status") != "waiting":
             continue
         m = _QUEUED.search(str(it.state.get("reason") or ""))
@@ -254,13 +349,13 @@ def _queued(P) -> dict[str, int]:
     return out
 
 
-def usage(P) -> dict:
+def usage(P, *, items=None) -> dict:
     """Per-pool used / cap, used by role, reserves and the number of items queued on the pool."""
     c = config(P.cfg)
     if c is None:
         return {}
     counts = _counts(P, c)
-    queued = _queued(P)
+    queued = _queued(P, items=items)
     out = {}
     for name, pool in (c.get("pools") or {}).items():
         by = counts.get(name) or {}

@@ -403,6 +403,9 @@ DEFAULTS: dict[str, Any] = {
         "no_model_retry_limit": 6,
         "infra_repeat_park": 2,
         "infra_repeat_park_transient": 3,
+        # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
+        # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
+        "spec_repair": True,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup
@@ -494,6 +497,10 @@ DEFAULTS: dict[str, Any] = {
         "tdm_verbatim_max_chars": 200,
         "tdm_verbatim_channels": ["elsevier", "wiley"],
         "tdm_verbatim_unknown": False,      # True: a full text of unknown channel is checked too
+        # S7/S6A_run throughput: run independent arms/probes concurrently inside one item (1 = sequential default;
+        # raise e.g. to 4 on multi-core production hosts) and skip advisory robustness probes on blocking failures.
+        "parallel_workers": 1,
+        "skip_advisory_on_blocking_fail": True,
     },
     "diversity": {"max_area_share": 0.25, "max_per_template": 2, "min_released": 20, "enforce": False,
                   # official-task quota before S5G authoring (diversity.o70_quota); off unless an inventory is set
@@ -511,6 +518,9 @@ DEFAULTS: dict[str, Any] = {
                                             # authors' code runs on the build host only)
         "host": None, "remote_dir": None,   # ssh backend: host and per-call work directory there
         "docker_config": None,              # ssh backend: DOCKER_CONFIG on the host (None = default)
+        # True when sandbox.host is the same filesystem as the orchestrator (e.g. loopback tbs-local): bind-mount
+        # host paths directly into Docker without per-call rsync roundtrips or a second cleanup container.
+        "local_mounts": False,
         "image": "tbsgen-base:py311-sci-v2",
         "cpus": 2, "memory": "4g", "pids": 512,
     },

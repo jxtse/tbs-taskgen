@@ -420,7 +420,7 @@ class Pipeline:
         return out
 
     def run(self, max_steps: int = 10000, only: list[str] | None = None, until: str | None = None,
-            stages: set[str] | None = None, stopping=None, poll_calib=False) -> dict:
+            stages: set[str] | None = None, stopping=None, poll_calib=False, *, summary: bool = True) -> dict:
         """until: last stage to run (e.g. "S4"); items that reach a later stage are left active there, untouched."""
         if until is not None and until not in registry.ORDER:
             raise ValueError(f"unknown stage {until!r}")
@@ -483,6 +483,38 @@ class Pipeline:
             return it.item_id not in rewoken and (B.paused_jobs(self, it) or B.reschedulable(self.cfg, it, self) or
                     (poll_calib and B.job_stage(it) in ("S9", "S9R") and (it.state["status"] == "waiting" or B._remote_parked(it))))
 
+        def _is_queued_waiting(it) -> bool:
+            """True when an item is waiting purely for a concurrency slot (not polling a running job)."""
+            if it.state.get("status") != "waiting":
+                return False
+            reason = str(it.state.get("reason") or "")
+            return "queued: pool " in reason or "queued: agent slots full" in reason
+
+        def _is_live_job_poll(it) -> bool:
+            """True when stepping `it` polls an already-running Harbor job (poll these first to free slots)."""
+            st = it.state.get("stage")
+            status = it.state.get("status")
+            reason = str(it.state.get("reason") or "")
+            if st in AGENT_STAGES and status == "waiting":
+                return not _is_queued_waiting(it)
+            if st in ("S9", "S9R") and status == "waiting":
+                return "queued:" not in reason
+            return False
+
+        def _full_route_key(stage: str, status: str, reason: str | None) -> str | None:
+            """When a step ended waiting on a full pool/slot cap for an agent stage, return the route key to
+            short-circuit remaining queued items of the same stage in this pass."""
+            if status != "waiting" or stage not in AGENT_STAGES:
+                return None
+            r = str(reason or "")
+            if "queued: pool " in r or "queued: agent slots full" in r:
+                return stage
+            return None
+
+        # Short-circuit queued S4c/S5G launches once their pool/cap is observed full in this pass (cleared if a
+        # running job finishes or live_caps changes the cap).  Already-running jobs are always polled first.
+        full_routes: set[str] = set()
+
         while progress and steps < max_steps:
             progress = False
             # filter first, then order: skipped items must not take a round-robin slot (review)
@@ -492,13 +524,19 @@ class Pipeline:
                 cursor = getattr(self, "_loop_cursor", None)
                 offset = next((i + 1 for i, it in enumerate(ordered) if it.item_id == cursor), 0)
                 ordered = ordered[offset:] + ordered[:offset]
+            # Poll live running jobs before queued/new launches so finished jobs free pool slots immediately.
+            ordered = [i for i in ordered if _is_live_job_poll(i)] + [i for i in ordered if not _is_live_job_poll(i)]
             for it in ordered:
                 if stopping and stopping():
                     break
                 if not runnable(it):            # its status may have changed since the snapshot
                     continue
-                if self.live_caps is not None:
-                    self.live_caps.apply()      # a stat per step: a long pass still takes a new cap within seconds
+                if self.live_caps is not None and self.live_caps.apply() is not None:
+                    full_routes.clear()         # a stat per step: a raised cap admits waiting items immediately
+                # Skip remaining queued items for an agent stage whose pool is already full this pass.
+                if _is_queued_waiting(it) and it.state.get("stage") in full_routes:
+                    polled.add(it.item_id)
+                    continue
                 if B.harden_needs_step(it, self.cfg):
                     polled.add(it.item_id)
                 elif it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
@@ -506,11 +544,17 @@ class Pipeline:
                 elif (it.state["status"] in ("waiting", "paused") or B._remote_parked(it)) and not B.legacy_report_id(it):
                     rewoken.add(it.item_id)
                 before = (it.state["stage"], it.state["status"], it.state.get("reason"))
+                was_live_poll = _is_live_job_poll(it)
                 r = self.step(it)
                 if r == "skipped":
                     skipped.add(it.item_id)
                     continue
                 after = (it.state["stage"], it.state["status"], it.state.get("reason"))
+                if was_live_poll and before != after:
+                    full_routes.clear()         # a running job transitioned and may have freed a pool slot
+                fk = _full_route_key(after[0], after[1], after[2])
+                if fk is not None and not _is_live_job_poll(it):
+                    full_routes.add(fk)
                 made_progress |= before != after or it.state["status"] == "active"
                 steps += 1
                 progress |= r in ("ok", "error", "crash")
@@ -520,7 +564,7 @@ class Pipeline:
                     break
         if screen_worker and steps and self.cfg["screen"].get("blocklist"):
             blocklist.reevaluate(self.store, self.cfg, self.store.event)
-        out = self.status()
+        out = self.status() if summary else dict(progress=made_progress, steps=steps)
         out["progress"] = made_progress
         if until:
             out["until"] = until
@@ -597,17 +641,20 @@ class Pipeline:
         items = self.store.items()
         by_stage = Counter((i.state["stage"], i.state["status"]) for i in items)
         ordered_stage = sorted(by_stage.items(), key=lambda kv: (registry.order_key(kv[0][0]), kv[0][1]))
+        active_ids = pools.active_item_ids(self)
+        ru_items = [self.store.item(iid) for iid in active_ids if (self.store.root / "items" / iid).is_dir()] \
+            if active_ids is not None else items
         out = dict(n=len(items), by_status=dict(Counter(i.state["status"] for i in items)),
                    by_stage={f"{registry.display(stage)}/{status}": n for (stage, status), n in ordered_stage},
                    reasons=dict(Counter(i.state.get("reason") for i in items if i.state.get("reason"))),
                    remote_unknown=sum(r.get("state") == "remote_unknown" and r.get("outcome") is None
-                                      for i in items for directory in ("calib", "review")
+                                      for i in ru_items for directory in ("calib", "review")
                                       for r in read_json(i.p(directory, "runs.json"), []))
                                   + sum(read_json(i.p(stage, "run.json"), {}).get("state") == "remote_unknown"
-                                        for i in items for stage in AGENT_STAGES),
+                                        for i in ru_items for stage in AGENT_STAGES),
                    ledger_today=self.ledger.summary(today()), window_caps=self.ledger.window_usage(),
                    retry=retry.summary(self))
         # [concurrency]: per-pool used / cap, used by role and the items queued on it (only when configured)
         if pools.enabled(self.cfg):
-            out["pools"] = pools.usage(self)
+            out["pools"] = pools.usage(self, items=items)
         return out

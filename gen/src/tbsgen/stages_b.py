@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import time
@@ -157,12 +158,17 @@ def s8(P, it):
     if not gate_log or not reason.startswith("gates:"):
         gate_log = read_json(it.p("S6_failure.json"))
     slim = json.dumps(_slim(gate_log), default=str)[:20000]
-    user = S8_REPAIR.format(gates=slim, depgraph=json.dumps(spec["depgraph"]), files=repair.files_for_repair(task, gate_log),
-                            metrics_api=METRICS_API)
-    if "assumptions_stated" in (gate_log or {}).get("blocking", []):
-        user += quote_block(spec.get("generator_assumptions", []))
+    files_blob = repair.files_for_repair(task, gate_log)
+    depgraph_blob = json.dumps(spec["depgraph"])
+    extra_quotes = quote_block(spec.get("generator_assumptions", [])) if "assumptions_stated" in (gate_log or {}).get("blocking", []) else ""
+    # Place stable task context + rules in cached_prefix so multi-round S8 repairs & retries hit prompt cache.
+    cached_prefix = (f"{METRICS_API}\nDependency graph (fixed, do not change): {depgraph_blob}\n"
+                     f"Current files:\n{files_blob}\n")
+    user = S8_REPAIR.format(gates=slim, depgraph="(shown above)", files="(shown above)", metrics_api="")
+    if extra_quotes:
+        user += extra_quotes
     r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
-                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"))
+                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"), cached_prefix=cached_prefix)
     save_raw(it, "S8", r)
     patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     rv = repair.review(task, patch, spec["depgraph"])
@@ -1078,19 +1084,37 @@ def _holds_slots(it) -> bool:
                 it.state.get("status") == "parked" and not _remote_parked(it))
 
 
-def _occupied_slots(P):
+def _occupied_slots(P, item_ids=None, active_items: set[str] | None = None):
     """Harbor jobs holding a calib.max_concurrent_jobs slot: records of the item's current stage (S9 -> calibration
     runs, S9R -> review runs; the stage's watcher is what settles them) without an outcome that are launched,
     reserved (about to launch / recovering), or whose job already exists."""
     out = []
     invalid = []
-    owners = [(it, job_stage(it)) for it in P.store.items(invalid=invalid)
-              if job_stage(it) in ("S9", "S9R") and _holds_slots(it)]
+    if item_ids is None:
+        from . import pools
+        item_ids = pools.active_item_ids(P)
+    if item_ids is not None:
+        owners = []
+        for iid in item_ids:
+            try:
+                it = P.store.item(iid)
+            except ValueError:
+                from .state import Item
+                invalid.append(Item(P.store.root, iid))
+                continue
+            st = job_stage(it)
+            if st in ("S9", "S9R") and _holds_slots(it):
+                owners.append((it, st))
+    else:
+        owners = [(it, job_stage(it)) for it in P.store.items(invalid=invalid)
+                  if job_stage(it) in ("S9", "S9R") and _holds_slots(it)]
     owners.extend((it, stage) for it in invalid for stage in ("S9", "S9R"))
     for it, st in owners:
         for r in _job_runs(P.cfg, it, st):
             if r.get("outcome") is None and (r.get("state") in ("launched", "reserved") or calib.job_started(r)
                                              or calib.remote_job(r, P.ledger)):
+                if active_items is not None:
+                    active_items.add(it.item_id)
                 out.append((r.get("job_name") or "?", "review" if st == "S9R" else r.get("who")))
     return out
 
@@ -1127,19 +1151,26 @@ def _slots_full(P, own: str | None = None, who: str | None = None) -> str | None
 
 
 @contextlib.contextmanager
-def slot_lock(P):
-    """Run-wide admission lock (flock on <run>/.calib-slots.lock), held only from the slot check through the
-    launch (never around preparation), so concurrent `run` / `calib watch` processes cannot both take the last
-    slot.  Taken inside an item lock; nothing takes an item lock while holding it.
+def slot_lock(P, who: str | None = None):
+    """Run-wide admission lock, held only from the slot check through the launch (never around preparation), so
+    concurrent `run` / `calib watch` processes cannot both take the last slot.  Taken inside an item lock; nothing
+    takes an item lock while holding it.
 
-    With [concurrency] the pool locks of the S9 / S9R routes are taken inside it (item lock -> calib slots lock
-    -> pool locks): the pool check and the runs.json write are then one critical section for every worker."""
+    With [concurrency] configured and a specific `who` ('glm', 'teacher', 'review'), only the pool lock for that
+    route is acquired, so launches on different pools (e.g. DeepSeek students vs Opus teachers/reviews) never block
+    each other.  Without `who` (or without [concurrency]), the legacy `.calib-slots.lock` and all calibration pool
+    locks are taken in lock order (item lock -> calib slots lock -> pool locks)."""
     import fcntl
     from . import pools
     pool_mode = pools.enabled(P.cfg)
     if not pool_mode and P.cfg["calib"].get("max_concurrent_jobs") is None \
             and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
         yield
+        return
+    if pool_mode and who:
+        route = "S9R" if who == "review" else f"S9:{who}"
+        with pools.hold(P, (route,)):
+            yield
         return
     p = Path(P.cfg["run"]["root"]) / ".calib-slots.lock"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1243,7 +1274,7 @@ def _s9(P, it):
                     return it.finish("waiting", f"calib blocked: prepare_command failed "
                                                 f"({(prep.get('error') or '')[:120]}); fix and run "
                                                 "`tbsgen calib prepare --item ID`")
-            with slot_lock(P):
+            with slot_lock(P, rec.get("who")):
                 full = _slots_full(P, rec["job_name"], rec["who"]) if rec["state"] == "intent" and needs_launch else None
                 if not full:
                     rec = calib.launch(P.cfg, rec, P.ledger, lambda r: _save_run(it, r), started=started)
@@ -1494,7 +1525,7 @@ def _launch_calib_run(P, it, what, *, wave=None):
         # actual spend reaches the cap no further run is started (review #6)
         return "stop", it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})")
     it.state.pop("infra_backoff_until", None)     # a new scheduled run ends the no-model backoff
-    with slot_lock(P):
+    with slot_lock(P, what):
         full = _slots_full(P, rec["job_name"], rec["who"])
         if not full:
             _save_run(it, rec)                               # intent persisted before reserve/launch (review #3)
@@ -2419,7 +2450,7 @@ def _s9r(P, it):
                 save(rec)
                 return it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})",
                                  paused_stage="S9R")
-            with slot_lock(P):
+            with slot_lock(P, "review"):
                 full = _slots_full(P, rec["job_name"], "review") if rec["state"] == "intent" and needs_launch else None
                 if not full:
                     rec = calib.launch(rcfg, rec, P.ledger, save, started=started)
@@ -2506,7 +2537,7 @@ def _s9r(P, it):
     if cap is not None:
         return it.finish("paused", f"budget:run_total_actual ({calib.actual_spend(P.ledger):.2f} >= {cap})",
                          paused_stage="S9R")
-    with slot_lock(P):
+    with slot_lock(P, "review"):
         full = _slots_full(P, rec["job_name"], "review")
         if not full:
             save(rec)
@@ -2813,8 +2844,14 @@ def _s8_review(P, it):
         return _s8_review_locked_(P, it)
 
 
+_REVISION_CACHED_PREFIX: contextvars.ContextVar[str] = contextvars.ContextVar("tbsgen_revision_cached_prefix", default="")
+
+
 def _request_revision_patch(P, it, user, *, record_cost=None, on_reserved=None):
     options = dict(retry_thinking=False, require_price=True, on_reserved=on_reserved) if record_cost else {}
+    prefix = _REVISION_CACHED_PREFIX.get()
+    if prefix:
+        options["cached_prefix"] = prefix
     r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
                                 max_tokens=P.cfg["gen"].get("s6a_max_tokens"), **options)
     if record_cost:
@@ -2850,15 +2887,23 @@ def _s8_review_locked_(P, it):
     spec = read_json(it.p("_spec", "spec.json"))
     task = it.p("task")
     th = read_json(it.p("thresholds.json"))["thresholds"]
+    th_blob = json.dumps({k: {"direction": v["direction"], "threshold": v["threshold"]} for k, v in th.items()})
+    files_blob = review.files_for_revision(it.dir)
+    cached_prefix = (f"Thresholds (FIXED: never change, loosen or remove any of them; check() calls keep the same "
+                     f"metric, threshold and direction): {th_blob}\n"
+                     f"Current files (the reference solution is shown read-only; it must not change):\n{files_blob}\n")
     user = S8_REVIEW.format(issues=json.dumps(issues, indent=1, ensure_ascii=False)[:30000],
-                            thresholds=json.dumps({k: {"direction": v["direction"], "threshold": v["threshold"]}
-                                                   for k, v in th.items()}),
-                            files=review.files_for_revision(it.dir), allowed=", ".join(review.REVISION_PATHS)
+                            thresholds="(shown above)",
+                            files="(shown above)", allowed=", ".join(review.REVISION_PATHS)
                                                                      + ", baselines/exploit_*.py, "
                                                                      + review.GATING_PATH,
                             gating=json.dumps(bool(spec.get("resource_metric_gating"))))
     user += quote_block(spec.get("generator_assumptions", []))     # a revision may rewrite instruction.md too
-    patch = _request_revision_patch(P, it, user)
+    tok = _REVISION_CACHED_PREFIX.set(cached_prefix)
+    try:
+        patch = _request_revision_patch(P, it, user)
+    finally:
+        _REVISION_CACHED_PREFIX.reset(tok)
     chk = review.revision_review(task, patch, spec["depgraph"], th)
     d = it.p("repair", f"review-{n + 1}")
     d.mkdir(parents=True, exist_ok=True)

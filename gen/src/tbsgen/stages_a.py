@@ -247,7 +247,7 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
     """One multi-file call; if required files are missing (typically stop_reason=max_tokens), at most
     `continue_calls` continuation calls that show the files already received and ask only for the missing ones."""
     client = P.client(role)
-    r = client.chat(SYSTEM, user, stage=stage, item=it.item_id, max_tokens=max_tokens)
+    r = client.chat(SYSTEM, user, stage=stage, item=it.item_id, max_tokens=max_tokens, cache_user=True)
     save_raw(it, stage, r)
     files = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     log = [dict(stop=r.stop_reason, out_tok=r.usage.get("output_tokens"), got=sorted(files))]
@@ -262,11 +262,11 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
         if not missing():
             break
         shown = "\n".join(f"=== FILE: {k} ===\n{v}" for k, v in files.items())
-        cont = (user + "\n\nYour previous answer was cut off or incomplete.  Files already received (fixed, do NOT "
-                "repeat them):\n" + shown + "\n=== END ===\n\nNow write ONLY these missing files, consistent with the "
-                f"files above: {sorted(missing())}.  Keep code compact.  Format: === FILE: <path> === blocks, then "
-                "=== END ===")
-        r = client.chat(SYSTEM, cont, stage=stage, item=it.item_id, max_tokens=max_tokens)
+        cont_tail = ("\n\nYour previous answer was cut off or incomplete.  Files already received (fixed, do NOT "
+                     "repeat them):\n" + shown + "\n=== END ===\n\nNow write ONLY these missing files, consistent with the "
+                     f"files above: {sorted(missing())}.  Keep code compact.  Format: === FILE: <path> === blocks, then "
+                     "=== END ===")
+        r = client.chat(SYSTEM, cont_tail, stage=stage, item=it.item_id, max_tokens=max_tokens, cached_prefix=user)
         save_raw(it, stage, r)
         more = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
         files.update({k: v for k, v in more.items() if k not in files})
@@ -339,17 +339,33 @@ def s6a_run(P, it):
             shutil.rmtree(nd)
         nd.mkdir(parents=True)
         nd.chmod(0o777)
-        mn = runner.measure(P.cfg, task, gen, nd, work, f"nop{s}")
-        meas.setdefault("nop", {})[str(s)] = mn["values"]
-        meas.setdefault("speed_bench", {})[str(s)] = runner.speed_bench(P.cfg, task, gen, work, s)
-        for who, prog in (("ref", "solution/solve.py"), ("mid", "baselines/mid.py"), ("naive", "baselines/naive.py")):
-            if not (task / prog).exists():
-                continue
+        workers = runner._parallel_workers(P.cfg)
+        progs = [(who, prog) for who, prog in
+                 (("ref", "solution/solve.py"), ("mid", "baselines/mid.py"), ("naive", "baselines/naive.py"))
+                 if (task / prog).exists()]
+
+        def _measure_arm(entry):
+            kind = entry[0]
+            if kind == "nop":
+                return ("nop", runner.measure(P.cfg, task, gen, nd, work, f"nop{s}"))
+            if kind == "bench":
+                return ("bench", runner.speed_bench(P.cfg, task, gen, work, s))
+            who, prog = entry[1], entry[2]
             sv = runner.solve(P.cfg, task, gen, prog, work, f"{who}{s}")
             m = runner.measure(P.cfg, task, gen, Path(sv["outdir"]), work, f"{who}{s}")
-            meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
-                                             err=(sv["err"] or m["err"])[-400:])
-            meas[who][str(s)] = m["values"]
+            return (who, sv, m)
+
+        jobs = [("nop",), ("bench",)] + [("arm", who, prog) for who, prog in progs]
+        for res in runner._run_parallel(workers, jobs, _measure_arm):
+            if res[0] == "nop":
+                meas.setdefault("nop", {})[str(s)] = res[1]["values"]
+            elif res[0] == "bench":
+                meas.setdefault("speed_bench", {})[str(s)] = res[1]
+            else:
+                who, sv, m = res
+                meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
+                                                 err=(sv["err"] or m["err"])[-400:])
+                meas[who][str(s)] = m["values"]
     write_json(it.p("S6A_measure.json"), meas)
     if any(meas["runs"][f"ref{s}"]["solve_rc"] != 0 for s in P.cfg["gen"]["seeds"]):
         return _to_repair(P, it, "reference_failed", meas)
@@ -743,6 +759,18 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
             est_usd = float(max_usd)
         it.state.pop("infra_backoff_until", None)
         with _agent_slot_lock(P), pools.hold(P, [kind]):
+            why = _agent_admission(P, it, kind)
+        if why:
+            it.finish(_admission_status(why), why, paused_stage=kind)
+            return None
+        # Stage inputs and build the Harbor task tree outside the global slot/pool locks (still inside item_lock),
+        # then re-check admission atomically with job numbering, reservation and launch.
+        work = it.p(kind, "work")
+        codeagent.stage_inputs(P.cfg, it, work, with_contract)
+        images = kind == "S5G" and taskimage.author_images(P.cfg, it.state)
+        task = codeagent.build_agent_task(P.cfg, kind, it.item_id, work, it.p(kind, "task"), instruction, need,
+                                          timeout_s, image_outputs=images)
+        with _agent_slot_lock(P), pools.hold(P, [kind]):
             # admission check, job number, intent, reservation and launch under one run-level lock: two processes
             # stepping different papers cannot both take the last slot / daily admission.  With [concurrency] the
             # pool lock is held too, so the check and the job record are one critical section across the pool.
@@ -752,11 +780,6 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                 it.finish(_admission_status(why), why, paused_stage=kind)
                 return None
             n = it.bump(f"{kind}:job")
-            work = it.p(kind, "work")
-            codeagent.stage_inputs(P.cfg, it, work, with_contract)
-            images = kind == "S5G" and taskimage.author_images(P.cfg, it.state)
-            task = codeagent.build_agent_task(P.cfg, kind, it.item_id, work, it.p(kind, "task"), instruction, need,
-                                              timeout_s, image_outputs=images)
             jobs = Path(codeagent._c(P.cfg).get("agent_jobs_dir") or it.p(kind, "jobs"))
             conf = codeagent.agent_job_config(P.cfg, task, f"tbsgen-{it.item_id}-{kind.lower()}{n}", jobs, max_usd,
                                               kind=kind)
@@ -1118,6 +1141,56 @@ def _launch_failed(it, kind):
     return None
 
 
+def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: dict,
+                          version: str, images: bool, authored: bool):
+    """Single low-effort fallback call to fix schema-only spec.json errors after a finished S5G job, instead of
+    dropping a $7+ authoring run.  Returns `(repaired_spec, [])` on success, else `None` (caller keeps original
+    errors and drops as `spec_invalid`)."""
+    from . import codeagent
+    from .budget import BudgetStop
+    from .models import ModelError
+    try:
+        client = P.client("spec")
+    except (ModelError, KeyError, ValueError):
+        return None
+    root = Path(rec["trial"]) if rec.get("trial") else out
+    ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
+    df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
+    prompt = (
+        "An authoring agent finished writing a benchmark task, but `_spec/spec.json` failed schema validation.\n"
+        f"Validation errors:\n{json.dumps(errs, indent=1)}\n\n"
+        f"Current spec.json:\n{json.dumps(spec, indent=1)}\n\n"
+        f"Task instruction excerpt:\n{ins}\n"
+        + (f"\nDockerfile excerpt:\n{df}\n" if df else "")
+        + "\nFix ONLY the validation errors above while preserving all existing valid fields (title, domain, field, "
+          "form, metrics, method_names, public_files, hidden_files, truth_files, generator_assumptions, data_formats, "
+          "image, etc.). For depgraph: ensure valid node objects with unique string ids, at least one node with "
+          "kind=\"deliverable\", at least one with provision=\"hidden_truth\", for PROG at least one with kind=\"shift\", "
+          "edges only between existing node ids, mid_drop=[one derive/compute node id], naive_drop=[>=2 node ids "
+          "including mid_drop]. For image: base must be a pinned tag/digest matching Dockerfile FROM, packages bare "
+          "Python import names, notes a string.\n"
+          "Return ONLY ONE corrected JSON object."
+    )
+    try:
+        r = client.chat(SYSTEM, prompt, stage="S5", item=it.item_id, max_tokens=8000, effort="low")
+        save_raw(it, "S5G_spec_repair", r)
+        cand = extract_json(r.text)
+    except (BudgetStop, ModelError, ValueError, TypeError) as exc:
+        write_json(it.p("S5G_spec_repair.json"), dict(ok=False, orig_errors=errs, error=f"{type(exc).__name__}: {exc}"[:300]))
+        return None
+    if not isinstance(cand, dict):
+        write_json(it.p("S5G_spec_repair.json"), dict(ok=False, orig_errors=errs, error="not a JSON object"))
+        return None
+    prepare_authored_spec(cand, version, images, authored)
+    new_errs = validate_spec(cand, P.cfg)
+    write_json(it.p("S5G_spec_repair.json"), dict(ok=not new_errs, orig_errors=errs, remaining_errors=new_errs,
+                                                  usd=r.usd, model=r.model))
+    if new_errs:
+        return None
+    P.store.event("s5g_spec_repaired", item=it.item_id, orig_errors=errs[:5], usd=r.usd)
+    return cand, []
+
+
 def s5g(P, it):
     """Serialised per item (`run` and `calib watch` may both step it): the job number, inputs, launch and the
     acceptance of the result happen under the item lock, on a freshly loaded state."""
@@ -1227,6 +1300,10 @@ def _s5g(P, it):
     if fixed:
         P.store.event("s5g_spec_normalized", item=it.item_id, image_packages=fixed[:10])
     errs = validate_spec(spec, P.cfg)
+    if errs and codegate.ccfg(P.cfg).get("spec_repair", True):
+        repaired = _repair_authored_spec(P, it, spec, errs, out, rec, version, images, authored)
+        if repaired is not None:
+            spec, errs = repaired
     write_json(it.p("_spec", "spec_errors.json"), errs)
     if errs:
         return it.finish("dropped", "spec_invalid")

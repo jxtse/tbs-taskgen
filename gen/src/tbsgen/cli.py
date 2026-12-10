@@ -284,11 +284,24 @@ def main(argv=None):
         if a.loop is not None:
             P.live_caps = caps              # also between items: one pass over a long queue can take most of an hour
 
+        last_full_status = [0.0]
+
         def run_pass(stopping):
             caps.apply()                    # <run>/limits.override.toml: job caps without a restart
             P.stopped_models.clear()
+            now = time.monotonic()
+            # In --loop mode, throttle expensive full P.status() scans on idle passes to once every 300s.
+            want_summary = (a.loop is None) or (now - last_full_status[0] >= 300.0)
             result = P.run(a.max_steps, _ids(a.only), until=a.until, stages=a.stages, stopping=stopping,
-                           poll_calib=a.loop is not None or a.stages is not None)
+                           poll_calib=a.loop is not None or a.stages is not None, summary=want_summary)
+            if not want_summary and result["progress"]:
+                result = P.status()
+                result["progress"] = True
+                if a.until:
+                    result["until"] = a.until
+                want_summary = True
+            if want_summary:
+                last_full_status[0] = time.monotonic()
             print(json.dumps(result, indent=1, ensure_ascii=False), flush=True)
             return 0, result["progress"]
         if a.loop is not None:

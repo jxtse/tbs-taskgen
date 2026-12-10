@@ -5,9 +5,24 @@ from itertools import combinations
 import json
 from pathlib import Path
 import re
+import threading
 
 from .spec import is_resource_metric, metric_family
 from .state import TERMINAL, read_json
+
+_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict[str, str | None]]] = {}
+_LIVE_CACHE: dict[tuple[str, bool], tuple[tuple[int, int, int] | None, list["Template"], dict[str, list[str]], dict[str, str]]] = {}
+_INV_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict | None]] = {}
+_TARGET_CACHE: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return None
 
 
 # Prefer the stated domain, then the field, then the title. Specific imaging terms disambiguate tissue from MRI.
@@ -99,21 +114,53 @@ def item_template(item, early=False):
 
 
 def released_ids(run):
+    return set(released_labels(run))
+
+
+def _cached_target(item_dir: Path) -> str | None:
+    p = item_dir / "S1_candidate.json"
+    sig = _stat_sig(p)
+    key = str(p)
+    with _CACHE_LOCK:
+        hit = _TARGET_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    val = (read_json(p, {}) or {}).get("_target") if sig is not None else None
+    with _CACHE_LOCK:
+        _TARGET_CACHE[key] = (sig, val)
+    return val
+
+
+def _cached_inventory(path: Path):
+    sig = _stat_sig(path)
+    key = str(path)
+    with _CACHE_LOCK:
+        hit = _INV_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    val = read_json(path, None) if sig is not None else None
+    with _CACHE_LOCK:
+        _INV_CACHE[key] = (sig, val)
+    return val
+
+
+def _cached_live_clusters(run: Path, early: bool):
+    """Return `(live_templates, root_to_members, id_to_root)` cached by `manifest.jsonl` stat signature."""
     manifest = run / "release/manifest.jsonl"
-    live = set()
-    if manifest.exists():
-        for line in manifest.read_text().splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue  # same last-valid-record semantics as the release stage
-            if not isinstance(row, dict) or not isinstance(row.get("item_id"), str):
-                continue
-            if row.get("withdrawn"):
-                live.discard(row["item_id"])
-            else:
-                live.add(row["item_id"])
-    return live
+    sig = _stat_sig(manifest)
+    key = (str(run), early)
+    with _CACHE_LOCK:
+        hit = _LIVE_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1], hit[2], hit[3]
+    ids = sorted(released_labels(run))
+    live = [item_template(run / "items" / i) for i in ids]
+    groups = clusters(live, early=early)
+    root_to_members = {g[0]: g for g in groups}
+    id_to_root = {iid: g[0] for g in groups for iid in g}
+    with _CACHE_LOCK:
+        _LIVE_CACHE[key] = (sig, live, root_to_members, id_to_root)
+    return live, root_to_members, id_to_root
 
 
 def summarize(released, inflight):
@@ -148,8 +195,14 @@ def report(run: Path, runs_root: Path | None = None):
 def released_labels(run):
     """{item_id: label} of the live releases (same last-record semantics as released_ids)."""
     manifest = run / "release/manifest.jsonl"
+    sig = _stat_sig(manifest)
+    key = str(manifest)
+    with _CACHE_LOCK:
+        hit = _MANIFEST_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return dict(hit[1])
     live = {}
-    if manifest.exists():
+    if sig is not None:
         for line in manifest.read_text().splitlines():
             try:
                 row = json.loads(line)
@@ -161,6 +214,8 @@ def released_labels(run):
                 live.pop(row["item_id"], None)
             else:
                 live[row["item_id"]] = row.get("label")
+    with _CACHE_LOCK:
+        _MANIFEST_CACHE[key] = (sig, dict(live))
     return live
 
 
@@ -176,7 +231,7 @@ def o70_quota(P, it):
     path = cfg.get("o70_inventory")
     if not path:
         return None
-    inv = read_json(Path(path), None)
+    inv = _cached_inventory(Path(path))
     if not isinstance(inv, dict) or not isinstance(inv.get("target_group"), dict):
         return dict(error="inventory_unreadable", reason=None)
     groups = inv["target_group"]
@@ -190,7 +245,7 @@ def o70_quota(P, it):
     for i, label in sorted(released_labels(P.store.root).items()):
         if label != "hard" or i == it.item_id or i in counted:
             continue
-        t = (read_json(P.store.root / "items" / i / "S1_candidate.json", {}) or {}).get("_target")
+        t = _cached_target(P.store.root / "items" / i)
         if groups.get(t) == group:
             released.append(i)
     cap = int(cfg.get("o70_max_hard", 4))
@@ -209,12 +264,18 @@ def admission(P, it, stage):
     # only a paper's first authoring: re-authoring after a finished S5G job and hardening rounds are already invested
     first = stage == "S5G" and not it.state.get("harden_active") and not it.p("S5G_result.json").exists()
     o70 = o70_quota(P, it) if first else None
-    candidate = item_template(it.dir, early=stage == "S5G")
-    ids = released_ids(P.store.root) - {it.item_id}
-    live = [item_template(P.store.root / "items" / i) for i in sorted(ids)]
+    early = stage == "S5G"
+    candidate = item_template(it.dir, early=early)
+    all_live, root_to_members, id_to_root = _cached_live_clusters(P.store.root, early=early)
+    if it.item_id in id_to_root:
+        live = [r for r in all_live if r.id != it.item_id]
+        group = next(g for g in clusters([candidate, *live], early=early) if candidate.id in g)
+        members = [i for i in group if i != candidate.id]
+    else:
+        live = all_live
+        hit_roots = {id_to_root[r.id] for r in live if related(candidate, r, early=early)}
+        members = sorted(iid for root in hit_roots for iid in root_to_members[root])
     share = (1 + sum(r.area == candidate.area for r in live)) / (1 + len(live))
-    group = next(g for g in clusters([candidate, *live], early=stage == "S5G") if candidate.id in g)
-    members = [i for i in group if i != candidate.id]
     reason = None
     # an area share means nothing over a handful of releases
     if len(live) >= int(cfg.get("min_released", 20)) and share > cfg["max_area_share"]:

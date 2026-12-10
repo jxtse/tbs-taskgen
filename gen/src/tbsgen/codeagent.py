@@ -344,8 +344,95 @@ AGENT_DOCKERFILE = """FROM {image}
 WORKDIR /app
 COPY work /work
 {repo_check}
+{hook_setup}
 RUN mkdir -p /app/out /logs/verifier && chmod -R a+rwX /work /app
 """
+
+STOP_HOOK_SCRIPT = r"""#!/usr/bin/env python3
+# Claude Code Stop hook for S5G authoring jobs: run spec + deliverable preflight before exiting so a small
+# schema or environment lint mistake is fixed in 1 hot-cache turn instead of dropping a $7+ authoring job.
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+NEED = {need}
+IMAGE_OUTPUTS = {image_outputs}
+COUNTER = Path("/tmp/.tbsgen_stop_blocks")
+MAX_BLOCKS = 2
+
+
+def main():
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        ev = json.loads(raw) if raw.strip() else {{}}
+    except ValueError:
+        ev = {{}}
+    if ev.get("stop_hook_active"):
+        return
+    try:
+        used = int(COUNTER.read_text().strip()) if COUNTER.exists() else 0
+    except (OSError, ValueError):
+        used = 0
+    if used >= MAX_BLOCKS:
+        return
+
+    out = Path("/app/out")
+    problems = []
+    missing = [p for p in NEED if not (out / p).is_file()]
+    if missing:
+        problems.append("Missing required deliverables under /app/out: " + ", ".join(missing))
+
+    spec = out / "_spec/spec.json"
+    checker = Path("/work/contract/check_spec.py")
+    if spec.is_file() and checker.is_file():
+        r = subprocess.run([sys.executable, str(checker), str(spec)], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            msg = (r.stdout or r.stderr or "check_spec.py failed").strip()
+            problems.append("spec.json failed /work/contract/check_spec.py:\n" + msg[:1500])
+
+    env = out / "task/environment"
+    if IMAGE_OUTPUTS and env.is_dir():
+        bad_dirs = [p.name for p in env.iterdir() if p.is_dir()]
+        if bad_dirs:
+            problems.append("Remove subdirectories from /app/out/task/environment/ before finishing: " + ", ".join(sorted(bad_dirs)))
+
+    self_check = Path("/work/contract/self_check.py")
+    task_dir = out / "task"
+    if task_dir.is_dir() and self_check.is_file():
+        r = subprocess.run([sys.executable, str(self_check), str(task_dir)], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            msg = (r.stdout or r.stderr or "").strip()
+            if msg:
+                problems.append("task failed /work/contract/self_check.py:\n" + msg[:1500])
+
+    if not problems:
+        return
+    try:
+        COUNTER.write_text(str(used + 1))
+    except OSError:
+        pass
+    reason = ("Fix these preflight issues before finishing (attempt "
+              f"{{used + 1}}/{{MAX_BLOCKS}}):\n\n" + "\n\n".join(problems))
+    print(json.dumps({{"decision": "block", "reason": reason}}))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+CLAUDE_STOP_SETTINGS = json.dumps({
+    "hooks": {
+        "Stop": [{
+            "hooks": [{
+                "type": "command",
+                "command": "python3 /work/contract/stop_check.py",
+                "timeout": 45,
+            }]
+        }]
+    }
+}, indent=2) + "\n"
 
 RUN_WRAPPER = """#!/bin/bash
 # usage: /work/tbsgen-run.sh <command...>   runs the command, records a receipt in /app/out/runs/ (cmd, rc, seconds)
@@ -400,8 +487,17 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
     check = (f"RUN test -d /work/repo && test -n \"$(ls -A /work/repo)\" && "
              f"test \"$(cat /work/repo.PIN)\" = {json.dumps(str(marker.get('pin')))} || "
              f"(echo 'authors repo not injected or pin mismatch' >&2; exit 1)") if marker else ""
+    hook_setup = ""
+    if kind == "S5G" and (out / "environment" / "work" / "contract" / "check_spec.py").is_file():
+        hook_script = out / "environment" / "work" / "contract" / "stop_check.py"
+        hook_script.write_text(STOP_HOOK_SCRIPT.format(need=json.dumps(need), image_outputs=repr(bool(image_outputs))))
+        hook_script.chmod(0o755)
+        (out / "environment" / "work" / "contract" / "claude-stop-settings.json").write_text(CLAUDE_STOP_SETTINGS)
+        hook_setup = ("RUN mkdir -p /app/.claude /root/.claude && "
+                      "cp /work/contract/claude-stop-settings.json /app/.claude/settings.json && "
+                      "cp /work/contract/claude-stop-settings.json /root/.claude/settings.json")
     (out / "environment" / "Dockerfile").write_text(AGENT_DOCKERFILE.format(
-        image=image or _c(cfg).get("agent_base_image", "python:3.11-slim"), repo_check=check))
+        image=image or _c(cfg).get("agent_base_image", "python:3.11-slim"), repo_check=check, hook_setup=hook_setup))
     # S4c run receipts: the agent runs the authors' example through this wrapper (command, exit code, log)
     (out / "environment" / "work" / "tbsgen-run.sh").write_text(RUN_WRAPPER)
     (out / "environment" / "work" / "tbsgen-run.sh").chmod(0o755)

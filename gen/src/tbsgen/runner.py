@@ -8,8 +8,12 @@ Each run writes items/<id>/runs/<tag>/... .  Container layout matches Harbor: /a
 """
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
+import contextvars
 import hashlib
 import json
+import os
 import shlex
 import shutil
 from pathlib import Path
@@ -19,6 +23,17 @@ from .lessons import authored_test_files, plain_files
 from .state import read_json
 
 METRICS_HELPER = Path(__file__).with_name("templates_metrics.py")
+_HIDDEN_CACHE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("tbsgen_hidden_cache", default=None)
+
+
+@contextlib.contextmanager
+def hidden_cache_scope(path: Path | None):
+    """Bind a precomputed PROG hidden-reference output cache for probe verifier runs in this context."""
+    tok = _HIDDEN_CACHE.set(path)
+    try:
+        yield
+    finally:
+        _HIDDEN_CACHE.reset(tok)
 
 
 # Verifier steps run as root on container-local copies of /tests and /app/output, as under Harbor, so that
@@ -383,8 +398,12 @@ def test(cfg: dict, task: Path, gen: Path, outd: Path, work: Path, tag: str) -> 
     settle = float(cfg["gen"].get("verifier_settle_sec", 1.0))
     probe_env = "TBSGEN_PROBE_REPORT=1 " if tag.startswith(("exploit__one_confident__", "exploit__hidden_garbage__",
                                                             "robust")) else ""
-    r = taskimage.run(cfg, task.parent, [(outd, "/src/output", "ro"), (tests, "/src/tests", "ro"), (logs, "/logs/verifier", "rw"),
-                          (gen / "environment" / "data", "/src/data", "ro")],
+    mounts = [(outd, "/src/output", "ro"), (tests, "/src/tests", "ro"), (logs, "/logs/verifier", "rw"),
+              (gen / "environment" / "data", "/src/data", "ro")]
+    hcache = _HIDDEN_CACHE.get()
+    if hcache is not None and hcache.is_dir():
+        mounts.append((hcache, "/probe_hidden_cache", "ro"))
+    r = taskimage.run(cfg, task.parent, mounts,
                     verifier_pre(task.parent) + f"cd /tests && {probe_env}bash /tests/test.sh; rc=$?; sleep {settle:g}; exit $rc",
                     int(cfg["gen"]["test_timeout"] + timing_budget(cfg, task_spec(task))), f"tbsgen-test-{tag}", root=True)
     mf = logs / "metrics.jsonl"
@@ -458,6 +477,67 @@ def hidden_set_names(gen):
     hidden = gen / "tests" / "hidden"
     sets = sorted(d.name for d in hidden.iterdir() if d.is_dir()) if hidden.is_dir() else []
     return sets or [hidden.name]
+
+
+def cache_hidden_reference(cfg, task: Path, gen: Path, ref_out: Path, work: Path, seed) -> Path | None:
+    """PROG optimization: run the reference solution_cli.py ONCE on every hidden set and cache the outputs for
+    all output_probe / robust_probe runs of this S7 attempt.  Returns the cache directory (mounted ro at
+    /probe_hidden_cache during probe verifiers), or None on any failure so probes transparently fall back."""
+    cli = ref_out / "solution_cli.py"
+    hidden_root = gen / "tests" / "hidden"
+    if not cli.is_file() or not hidden_root.is_dir():
+        return None
+    sets = hidden_set_names(gen)
+    if not sets:
+        return None
+    cache = work / f"hidden-ref-cache-{seed}"
+    if cache.exists():
+        shutil.rmtree(cache)
+    cache.mkdir(parents=True)
+    cache.chmod(0o777)
+    # Run reference CLI once per hidden set without /tests/truth mounted.
+    script = (
+        "import json, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "root = Path('/tests/hidden')\n"
+        "subs = sorted(d for d in root.iterdir() if d.is_dir())\n"
+        "dirs = subs or [root]\n"
+        "done = []\n"
+        "for d in dirs:\n"
+        "    dst = Path('/probe_hidden_cache') / d.name\n"
+        "    dst.mkdir(parents=True, exist_ok=True)\n"
+        "    r = subprocess.run([sys.executable, '/app/output/solution_cli.py', str(d), str(dst)])\n"
+        "    if r.returncode != 0:\n"
+        "        sys.exit(r.returncode)\n"
+        "    done.append(d.name)\n"
+        "Path('/probe_hidden_cache/_done.json').write_text(json.dumps(done))\n"
+    )
+    try:
+        r = taskimage.run(
+            cfg, task.parent,
+            [(ref_out, "/app/output", "ro"), (hidden_root, "/tests/hidden", "ro"),
+             (cache, "/probe_hidden_cache", "rw"), (gen / "environment" / "data", "/app/data", "ro")],
+            "cd /app && python -c " + shlex.quote(script),
+            int(cfg["gen"]["solve_timeout"]), f"tbsgen-hcache-{seed}",
+        )
+    except Exception:  # noqa: BLE001  (mocked or unavailable sandbox: fall back to uncached probe runs)
+        return None
+    done_file = cache / "_done.json"
+    if r.get("rc") != 0 or not done_file.is_file():
+        return None
+    try:
+        done = set(json.loads(done_file.read_text()))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not set(sets) <= done or not all((cache / s).is_dir() for s in sets):
+        return None
+    # Make every cached dir and file world-readable so `nobody` inside probe containers can copy them.
+    for p in [cache, *cache.rglob("*")]:
+        try:
+            os.chmod(p, 0o755 if p.is_dir() else 0o644)
+        except OSError:
+            pass
+    return cache
 
 
 def _prepare_public_probe(cfg, item_dir, out, script, work, tag, arm, identity=False):
@@ -568,18 +648,40 @@ def probe_scopes(arm, prog, gen):
     return scopes
 
 
+def _parallel_workers(cfg: dict) -> int:
+    try:
+        return max(1, int((cfg.get("gates") or {}).get("parallel_workers", 1) or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _run_parallel(workers: int, items: list, fn):
+    """Run `fn(item)` across up to `workers` threads (propagating ContextVars) and return results in input order."""
+    if workers <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        futs = [pool.submit(contextvars.copy_context().run, fn, x) for x in items]
+        return [f.result() for f in futs]
+
+
 def output_probe(cfg, task, gen, ref_out, work, arm, prog):
     """Collect reviewer evidence per scope. Only a quality rejection needs an identity control."""
     from .statement import declared_outputs
 
     statement = task / "instruction.md"
     declared = declared_outputs(task_spec(task) or {}, statement.read_text() if statement.is_file() else "")
-    per, accepted = {}, []
-    control = None
-    for index, (scope, name) in enumerate(probe_scopes(arm, prog, gen)):
+    scopes = list(enumerate(probe_scopes(arm, prog, gen)))
+
+    def _one(entry):
+        index, (scope, name) = entry
         kind = "public" if name is None else "hidden"
         tag = f"exploit__{arm}__{kind}{index}"
-        trial = _probe_run(cfg, task, gen, ref_out, work, tag, arm, prog, kind, name)
+        return index, scope, name, kind, tag, _probe_run(cfg, task, gen, ref_out, work, tag, arm, prog, kind, name)
+
+    raw = _run_parallel(_parallel_workers(cfg), scopes, _one)
+    per, accepted = {}, []
+    control = None
+    for index, scope, name, kind, tag, trial in raw:
         files = sorted(set(trial.pop("files", [])))
         trial["transformed_files"] = [dict(path=p, declared_deliverable=p in declared if declared else "unknown")
                                       for p in files]
@@ -668,7 +770,8 @@ def _robust_verdict(t, prog, hidden_names, public_changed):
     return "inconclusive", why or "only resource checks failed"
 
 
-def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, prog: bool) -> dict:
+def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, prog: bool, *,
+                 skip_advisory: bool = False) -> dict:
     """Run robust_probes.plan() through the packaged verifier.  ok = every BLOCKING probe that changed something was
     validly rejected (an inconclusive blocking probe also fails the gate: unproven is not robust).  Advisory
     acceptances are returned for the S9R reviewer; advisory probes have their own cap and never crowd out blocking
@@ -684,22 +787,21 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
     advisory = [p for p in probes if not p[1].get("blocking")][:int(cfg["gates"].get("robust_max_advisory", 12))]
     hidden_names = hidden_set_names(gen) if prog else []
     clash = [n for n in (mod.REF_NAME, mod.MOD_NAME) if (ref_out / n).exists()]
-    per, accepted, adv_acc, unproven = {}, [], [], []
-    for index, (pid, spec) in enumerate(blocking + advisory):
+    workers = _parallel_workers(cfg)
+    script_text = script.read_text()
+
+    def _run_one(entry):
+        index, (pid, spec) = entry
         tag = f"robust{index}"
         if clash:
-            per[pid] = dict(status="inconclusive", error=f"reference output already has {clash}")
-            (unproven if spec.get("blocking") else []).append(pid)
-            continue
+            return pid, spec, dict(status="inconclusive", error=f"reference output already has {clash}")
         out = work / f"out-{tag}"
         if out.exists():
             shutil.rmtree(out)
         out.mkdir(parents=True)
         refused = safe_copytree(ref_out, out)
         if refused:
-            per[pid] = dict(status="inconclusive", error=f"invalid reference outputs: {refused[:3]}")
-            (unproven if spec.get("blocking") else []).append(pid)
-            continue
+            return pid, spec, dict(status="inconclusive", error=f"invalid reference outputs: {refused[:3]}")
         cli = out / "solution_cli.py"
         keep = cli.read_bytes() if cli.is_file() else None
         if keep is not None:
@@ -709,35 +811,44 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
                              cmd, cfg["gen"]["baseline_timeout"], f"tbsgen-robust-{tag}")
         public_changed = (prep.get("out") or "").strip().splitlines()[-1:] == ["true"]
         if prep["rc"] != 0:
-            per[pid] = dict(status="inconclusive", error="transform failed: " + (prep.get("err") or "")[-300:])
-            (unproven if spec.get("blocking") else []).append(pid)
-            continue
+            return pid, spec, dict(status="inconclusive", error="transform failed: " + (prep.get("err") or "")[-300:])
         if keep is not None:
             if prog:
                 (out / mod.REF_NAME).write_bytes(keep)
-                (out / mod.MOD_NAME).write_text(script.read_text())
+                (out / mod.MOD_NAME).write_text(script_text)
                 cli.write_text("import sys, os\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
                                f"from {mod.MOD_NAME[:-3]} import hidden_main\n"
                                f"hidden_main({json.dumps(json.dumps(spec))})\n")
             else:
                 cli.write_bytes(keep)
         if not public_changed and not prog:
-            per[pid] = dict(status="na")        # nothing to score: the public output is all there is
-            continue
+            return pid, spec, dict(status="na")        # nothing to score: the public output is all there is
         t = test(cfg, task, gen, out, work, tag)
         status, why = _robust_verdict(t, prog, hidden_names, public_changed or spec["kind"] == "drop_one")
         rec = dict(status=status, rc=t["rc"], reward=t.get("reward"), failed=t.get("failed", [])[:8],
                    public_changed=public_changed)
         if why:
             rec["error"] = why
-        if status == "accepted":
-            (accepted if spec.get("blocking") else adv_acc).append(pid)
-        elif status == "inconclusive" and spec.get("blocking"):
-            unproven.append(pid)
-        per[pid] = rec
+        return pid, spec, rec
+
+    per, accepted, adv_acc, unproven = {}, [], [], []
+
+    def _absorb(results):
+        for pid, spec, rec in results:
+            status = rec.get("status")
+            if status == "accepted":
+                (accepted if spec.get("blocking") else adv_acc).append(pid)
+            elif status == "inconclusive" and spec.get("blocking"):
+                unproven.append(pid)
+            per[pid] = rec
+
+    _absorb(_run_parallel(workers, list(enumerate(blocking)), _run_one))
+    skip_adv = skip_advisory or (bool(accepted or unproven) and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", True)))
+    if advisory and not skip_adv:
+        _absorb(_run_parallel(workers, list(enumerate(advisory, start=len(blocking))), _run_one))
     return dict(ok=not accepted and not unproven, accepted=accepted, unproven=unproven, advisory_accepted=adv_acc,
                 declared=sorted(declared), coverage=coverage, n_blocking=len(blocking),
-                n_advisory=len(advisory), scopes=per)
+                n_advisory=0 if skip_adv else len(advisory), scopes=per)
 
 
 def _load_robust():

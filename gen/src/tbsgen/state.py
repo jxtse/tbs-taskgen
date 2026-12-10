@@ -34,8 +34,49 @@ STAGES = ["S1", "S2a", "S2", "S3", "S3b", "S3c", "S4", "S4c", "S5", "S5G", "S6I"
 TERMINAL = {"done", "dropped", "parked"}
 
 
+_ACTIVE_SLOT_STATES = frozenset({"reserved", "launched", "remote_unknown"})
+
+
+def mark_pool_active(root: Path, item_id: str) -> None:
+    """Record an item in `<run>/.pool-active/<item_id>` so pool occupancy scans stay O(active)."""
+    if not item_id or item_id.startswith(".") or "/" in item_id or "\\" in item_id:
+        return
+    try:
+        idx = Path(root) / ".pool-active"
+        idx.mkdir(parents=True, exist_ok=True)
+        marker = idx / item_id
+        with open(marker, "a"):
+            pass
+        os.utime(marker, None)
+    except OSError:
+        pass
+
+
+def _maybe_mark_pool_active(path: Path, obj) -> None:
+    """Maintain `<run>/.pool-active/<item_id>` before replacing a job record with an active slot."""
+    name = path.name
+    if name not in ("run.json", "runs.json"):
+        return
+    parent = path.parent
+    if name == "run.json":
+        if parent.name not in ("S4c", "S5G") or not isinstance(obj, dict):
+            return
+        if obj.get("state") not in _ACTIVE_SLOT_STATES:
+            return
+    else:
+        if parent.name not in ("calib", "review") or not isinstance(obj, list):
+            return
+        if not any(isinstance(r, dict) and r.get("outcome") is None for r in obj):
+            return
+    item_dir = parent.parent
+    if item_dir.parent.name != "items":
+        return
+    mark_pool_active(item_dir.parent.parent, item_dir.name)
+
+
 def write_json(path: Path, obj, atomic: bool = True):
     path.parent.mkdir(parents=True, exist_ok=True)
+    _maybe_mark_pool_active(path, obj)
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=str))
     os.replace(tmp, path) if atomic else tmp.rename(path)

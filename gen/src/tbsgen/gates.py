@@ -318,8 +318,9 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
     per_set = any(requires_hidden_provenance(v) for v in versions)
     g, det = {}, {}
     # determinism
-    a = runner.generate(cfg, task, seeds[0], work / "detA")
-    b = runner.generate(cfg, task, seeds[0], work / "detB")
+    workers = runner._parallel_workers(cfg)
+    a, b = runner._run_parallel(min(workers, 2), [work / "detA", work / "detB"],
+                                lambda dst: runner.generate(cfg, task, seeds[0], dst))
     g["determinism"] = a["rc"] == 0 and b["rc"] == 0 and a["hash_env"] == b["hash_env"] and \
         a["hash_tests"] == b["hash_tests"]
     det["determinism"] = dict(a={k: a[k] for k in ("rc", "hash_env", "hash_tests", "err")},
@@ -348,22 +349,27 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
                 ok = {k: False for k in ok}
                 det["seeds"][s] = dict(gen=r)
                 continue
-        sd = {}
-        for tag, prog in [("ref", "solution/solve.py"), ("nop", None), ("mid", "baselines/mid.py"),
-                          ("naive", "baselines/naive.py")] + [(Path(e).stem, e) for e in exploits]:
+        arm_list = ([("ref", "solution/solve.py"), ("nop", None), ("mid", "baselines/mid.py"),
+                     ("naive", "baselines/naive.py")] + [(Path(e).stem, e) for e in exploits])
+
+        def _run_arm(pair):
+            tag, prog = pair
             sv = runner.solve(cfg, task, gen, prog, work, f"{tag}{s}")
             t = runner.test(cfg, task, gen, Path(sv["outdir"]), work, f"{tag}{s}")
             od = Path(sv["outdir"])
-            sd[tag] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], solve_err=sv["err"][-300:], passed=t["passed"],
-                           verifier_rc=t["rc"], reward=t.get("reward"), n_checks=t["n_checks"], n_failed=t["n_failed"],
-                           failed=t["failed"],
-                           out_files=sum(1 for p in od.rglob("*") if p.is_file()) if od.exists() else 0,
-                           metrics=[{k: m.get(k) for k in ("name", "value", "threshold", "direction", "passed", "aux",
-                                                            "rc", "wall_times", "gated", "threshold_effective",
-                                                            "speed_ratio", "hidden_sets") if k in m}
-                                    for m in t["metrics"]])
+            entry = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], solve_err=sv["err"][-300:], passed=t["passed"],
+                         verifier_rc=t["rc"], reward=t.get("reward"), n_checks=t["n_checks"], n_failed=t["n_failed"],
+                         failed=t["failed"],
+                         out_files=sum(1 for p in od.rglob("*") if p.is_file()) if od.exists() else 0,
+                         metrics=[{k: m.get(k) for k in ("name", "value", "threshold", "direction", "passed", "aux",
+                                                          "rc", "wall_times", "gated", "threshold_effective",
+                                                          "speed_ratio", "hidden_sets") if k in m}
+                                  for m in t["metrics"]])
             if s == seeds[0] and tag == "ref":
-                sd[tag]["verifier"] = {k: t[k] for k in ("out", "err", "metrics") if k in t}
+                entry["verifier"] = {k: t[k] for k in ("out", "err", "metrics") if k in t}
+            return tag, entry
+
+        sd = dict(runner._run_parallel(workers, arm_list, _run_arm))
         ref = sd["ref"]
         for tag, arm in sd.items():
             observed = {(m.get("name"), m.get("direction"), m.get("threshold"))
@@ -435,27 +441,38 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         g["truth_isolation"], det["truth_isolation"] = tp["ok"], tp
         arms.append(("hidden_garbage", "hidden_garbage"))
     isolated = g.get("truth_isolation", True) is not False      # never run the reference wrapper with truth readable
-    for gate, arm in arms:
-        if reference_ok and isolated:
-            result = runner.output_probe(cfg, task, gen, ref_out, work, arm, prog)
-            if not prog:
-                result["control"] = reference
+    hidden_cache = (runner.cache_hidden_reference(cfg, task, gen, ref_out, work, seed)
+                    if prog and reference_ok and isolated else None)
+    required_blocking = _blocking(cfg)
+    already_blocking_failed = (
+        ("determinism" in required_blocking and not g["determinism"])
+        or ("truth_isolation" in required_blocking and g.get("truth_isolation") is False)
+        or any(not v for k, v in ok.items() if k in required_blocking)
+    )
+    skip_advisory = already_blocking_failed and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", True))
+    with runner.hidden_cache_scope(hidden_cache):
+        for gate, arm in arms:
+            if reference_ok and isolated:
+                result = runner.output_probe(cfg, task, gen, ref_out, work, arm, prog)
+                if not prog:
+                    result["control"] = reference
+            else:
+                reason = f"seed {seed} reference failed" if not reference_ok else "not run: truth isolation failed"
+                scopes = {scope: dict(status="inconclusive", error=reason, transformed_files=[])
+                          for scope, _ in runner.probe_scopes(arm, prog, gen)}
+                result = dict(ok=True, inconclusive=True, reference=reference, error=reason, scopes=scopes)
+            det["seeds"][seed][f"exploit__{arm}"] = result
+            g[gate] = result["ok"]
+            det[gate] = result
+        # 2026-12-03 grader audit: constant-per-deliverable, dropped-file and constant+duplicate-key probes (blocking)
+        if not cfg["gates"].get("robust_probes", True):
+            rob = dict(ok=True, skipped="disabled by gates.robust_probes", scopes={})
+        elif reference_ok and isolated:
+            rob = (runner.robust_probe(cfg, task, gen, ref_out, work, prog, skip_advisory=True)
+                   if skip_advisory else runner.robust_probe(cfg, task, gen, ref_out, work, prog))
         else:
-            reason = f"seed {seed} reference failed" if not reference_ok else "not run: truth isolation failed"
-            scopes = {scope: dict(status="inconclusive", error=reason, transformed_files=[])
-                      for scope, _ in runner.probe_scopes(arm, prog, gen)}
-            result = dict(ok=True, inconclusive=True, reference=reference, error=reason, scopes=scopes)
-        det["seeds"][seed][f"exploit__{arm}"] = result
-        g[gate] = result["ok"]
-        det[gate] = result
-    # 2026-12-03 grader audit: constant-per-deliverable, dropped-file and constant+duplicate-key probes (blocking)
-    if not cfg["gates"].get("robust_probes", True):
-        rob = dict(ok=True, skipped="disabled by gates.robust_probes", scopes={})
-    elif reference_ok and isolated:
-        rob = runner.robust_probe(cfg, task, gen, ref_out, work, prog)
-    else:
-        rob = dict(ok=False, error=f"seed {seed} reference failed" if not reference_ok else
-                   "not run: truth isolation failed", scopes={})
+            rob = dict(ok=False, error=f"seed {seed} reference failed" if not reference_ok else
+                       "not run: truth isolation failed", scopes={})
     g["grader_robust"], det["grader_robust"] = rob["ok"], rob
     # a PROG task needs at least one hidden check that the mid baseline fails on every seed of THIS round (measured
     # at the thresholds in force, so a locked v1 threshold record without `separating` is judged on evidence):
