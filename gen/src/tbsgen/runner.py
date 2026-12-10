@@ -16,6 +16,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 from pathlib import Path
 
 from . import sandbox, taskimage
@@ -523,20 +524,40 @@ def cache_hidden_reference(cfg, task: Path, gen: Path, ref_out: Path, work: Path
     except Exception:  # noqa: BLE001  (mocked or unavailable sandbox: fall back to uncached probe runs)
         return None
     done_file = cache / "_done.json"
-    if r.get("rc") != 0 or not done_file.is_file():
+    if r.get("rc") != 0:
         return None
     try:
-        done = set(json.loads(done_file.read_text()))
+        entries = []
+        pending = [cache]
+        while pending:
+            path = pending.pop()
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                # iterdir reports inaccessible directories. rglob silently skips their contents.
+                pending.extend(path.iterdir())
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            entries.append((path, info.st_mode))
+        if not stat.S_ISREG(done_file.lstat().st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(done_file, flags)) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            done = set(json.load(handle))
     except (OSError, ValueError, TypeError):
         return None
     if not set(sets) <= done or not all((cache / s).is_dir() for s in sets):
         return None
     # Make every cached dir and file world-readable so `nobody` inside probe containers can copy them.
-    for p in [cache, *cache.rglob("*")]:
+    for path, mode in entries:
         try:
-            os.chmod(p, 0o755 if p.is_dir() else 0o644)
-        except OSError:
+            os.chmod(path, 0o755 if stat.S_ISDIR(mode) else 0o644, follow_symlinks=False)
+        except NotImplementedError:
             pass
+        except OSError:
+            return None
     return cache
 
 
