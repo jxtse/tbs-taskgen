@@ -598,3 +598,20 @@ def test_official_prepare_reuses_authored_receipt(authored_official_item, tmp_pa
     assert receipt["ok"], receipt["error"]
     assert "published_digest" not in receipt
     assert calib.ensure_prepared(cfg, authored_official_item) == dict(receipt, reused=True)
+
+
+def test_official_review_uses_authored_package_environment(authored_official_item, monkeypatch):
+    from tbsgen import review, taskimage
+    item = authored_official_item
+    state = read_json(item / "state.json")
+
+    def unexpected_check(*args):
+        pytest.fail("official review checked the old S6I alias")
+
+    monkeypatch.setattr(taskimage, "check_tag", unexpected_check)
+    task = review.build_task(dict(review={}), item, state, 1)
+    recipe = (task / "environment/Dockerfile").read_text()
+    assert recipe.startswith((item / "pkg/environment/Dockerfile").read_text().rstrip() + "\n")
+    assert f"FROM {taskimage.harbor_tag(item, state['image_digest'])}" not in recipe
+    assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
+    assert "ADD review/pkg/tests/hidden.tar /tests/hidden/" in recipe
