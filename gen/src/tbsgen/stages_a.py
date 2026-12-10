@@ -1147,12 +1147,28 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
     dropping a $7+ authoring run.  Returns `(repaired_spec, [])` on success, else `None` (caller keeps original
     errors and drops as `spec_invalid`)."""
     from . import codeagent
-    from .budget import BudgetStop
-    from .models import ModelError
-    try:
-        client = P.client("spec")
-    except (ModelError, KeyError, ValueError):
+    # Only repair validator messages with an unambiguous location.
+    paths = set()
+    for error in errs:
+        if error.startswith(("depgraph node", "depgraph.nodes", "no deliverable node", "no hidden_truth node",
+                             "PROG needs a shift node")):
+            paths.add("nodes")
+        elif error.startswith(("bad edge ", "depgraph.edges")):
+            paths.add("edges")
+        elif error.startswith(("mid_drop ", "depgraph.mid_drop")):
+            paths.add("mid_drop")
+        elif error.startswith(("naive_drop ", "depgraph.naive_drop")):
+            paths.add("naive_drop")
+        else:
+            return None
+    if not isinstance(spec, dict) or not isinstance(spec.get("depgraph"), dict):
         return None
+
+    def unaffected(obj):
+        graph = {k: v for k, v in obj["depgraph"].items() if k not in paths}
+        return json.dumps(dict(obj, depgraph=graph), sort_keys=True)
+
+    client = P.client("spec")
     root = Path(rec["trial"]) if rec.get("trial") else out
     ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
     df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
@@ -1171,15 +1187,17 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
           "Python import names, notes a string.\n"
           "Return ONLY ONE corrected JSON object."
     )
+    r = client.chat(SYSTEM, prompt, stage="S5G", item=it.item_id, max_tokens=8000, effort="low")
+    save_raw(it, "S5G_spec_repair", r)
     try:
-        r = client.chat(SYSTEM, prompt, stage="S5", item=it.item_id, max_tokens=8000, effort="low")
-        save_raw(it, "S5G_spec_repair", r)
         cand = extract_json(r.text)
-    except (BudgetStop, ModelError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         write_json(it.p("S5G_spec_repair.json"), dict(ok=False, orig_errors=errs, error=f"{type(exc).__name__}: {exc}"[:300]))
         return None
     if not isinstance(cand, dict):
         write_json(it.p("S5G_spec_repair.json"), dict(ok=False, orig_errors=errs, error="not a JSON object"))
+        return None
+    if not isinstance(cand.get("depgraph"), dict) or unaffected(cand) != unaffected(spec):
         return None
     prepare_authored_spec(cand, version, images, authored)
     new_errs = validate_spec(cand, P.cfg)
@@ -1300,7 +1318,7 @@ def _s5g(P, it):
     if fixed:
         P.store.event("s5g_spec_normalized", item=it.item_id, image_packages=fixed[:10])
     errs = validate_spec(spec, P.cfg)
-    if errs and codegate.ccfg(P.cfg).get("spec_repair", True):
+    if errs and codegate.ccfg(P.cfg).get("spec_repair", False):
         repaired = _repair_authored_spec(P, it, spec, errs, out, rec, version, images, authored)
         if repaired is not None:
             spec, errs = repaired

@@ -405,7 +405,7 @@ DEFAULTS: dict[str, Any] = {
         "infra_repeat_park_transient": 3,
         # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
         # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
-        "spec_repair": True,
+        "spec_repair": False,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup

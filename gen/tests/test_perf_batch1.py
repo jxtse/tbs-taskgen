@@ -288,7 +288,9 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch):
                                 nodes=[n for n in bad_spec["depgraph"]["nodes"] if n.get("kind") != "deliverable"])
     P, it, _ = _agent_item(tmp_path, monkeypatch, _s5g_files(bad_spec), stage="S5G")
     P.cfg["taskimage"]["enabled"] = True
-    fc = FakeClient(P.ledger, P.cfg, [{"stage": "S5", "text": json.dumps(good_spec)}])
+    P.cfg["code"]["spec_repair"] = True
+    stages_a.prepare_authored_spec(good_spec, "cg-v10-lessons-v1", True, True)
+    fc = FakeClient(P.ledger, P.cfg, [{"stage": "S5G", "text": json.dumps(good_spec)}])
     P._clients["spec"] = fc
     P.run(max_steps=2, until="S5G")
     st = it.load().state
