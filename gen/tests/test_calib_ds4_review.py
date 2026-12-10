@@ -627,9 +627,19 @@ def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch):
         it.goto("S9", "frozen")
         it.finish("waiting", "submit disabled")
     write_json(jobs / iid / "result.json", {"finished_at": "now"})
+    write_json(jobs / iid / "config.json", {"agents": [None]})
+    it = P.store.item(iid)
+    [bad] = _runs(P, iid)
+    sibling = dict(bad, job_name="sibling", job_dir=str(jobs / "sibling"), reservation_key="sibling",
+                   ledger_call=P.ledger.reserve("opus", "S9", iid, True, reservation_key="sibling"))
+    _finish(jobs, "sibling", cost=1.25)
+    write_json(jobs / "sibling/config.json", {"agents": [{"model_name": "opus"}], "job_name": "sibling"})
+    write_json(it.p("calib/runs.json"), [bad, sibling])
     monkeypatch.setattr(P, "run", lambda **kw: None)
     actions = watch_tick(P)["actions"]
     assert [(a["item"], a["action"]) for a in actions] == [(iid, "ingest_error"), ("zz-later", "reconciled")]
+    assert P.ledger.settled_usd(sibling["ledger_call"], iid, "S9") == 1.25
+    assert any(e["kind"] == "ingest_error" and e["job"] == iid for e in _events(P))
     assert P.ledger.reserved_call(iid)
 
 

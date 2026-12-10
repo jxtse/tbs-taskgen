@@ -969,7 +969,10 @@ def pending_launcher(rec: dict, ledger=None, *, include_attempted=False) -> bool
 
 def check_job_identity(jd, rec, *, review=False, marker=None, partial=False):
     conf = read_json(jd / "config.json", {})
-    agents = conf.get("agents") or [{}]
+    agents = conf.get("agents", [{}])
+    if not isinstance(agents, list) or not all(isinstance(agent, dict) for agent in agents):
+        raise ValueError("job identity mismatch: agents must be a list of objects")
+    agents = agents or [{}]
     tasks = conf.get("tasks") or [{}]
     if review and (len(agents) != 1 or len(tasks) != 1):
         raise ValueError("job identity mismatch: review requires one recorded model and task")

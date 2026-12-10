@@ -2257,127 +2257,151 @@ def poll_calibration(P, it):
         runs = _job_runs(P.cfg, it, stage)
         if (stage == "S9" and it.state["status"] == "waiting" and not P.cfg["calib"].get("allow_submit")
                 and _teacher_policy_changed(P.cfg)):
-            surplus = _surplus_teachers(P, it, runs)
-            started = _started_teacher_intents(runs)
-            for rec in surplus:
+            return _poll_frozen_teachers(P, it, runs)
+        return _poll_job_runs(P, it, stage, runs)
+
+
+def _poll_frozen_teachers(P, it, runs):
+    surplus = _surplus_teachers(P, it, runs)
+    result = None
+    error = None
+    for rec in runs:
+        if rec.get("who") != "teacher" or rec.get("outcome") is not None:
+            continue
+        try:
+            if rec in surplus:
                 calib.bind_reservation(rec, P.ledger)
                 _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
-            for rec in started:
+            elif rec.get("state") in ("intent", "reserved") and calib.job_started(rec):
+                calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+            else:
+                action = _poll_job_runs(P, it, "S9", [rec])
+                if action and action["action"] == "ingest_error":
+                    raise ValueError(action["error"])
+                result = action or result
+                continue
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    students = [r for r in runs if r.get("who") != "teacher"]
+    if students or not (result or error):
+        # Preserve pending terminal transitions when every teacher is finished.
+        pending = students if any(r.get("outcome") is None for r in runs) else runs
+        result = _poll_job_runs(P, it, "S9", pending) or result
+    return error or result
+
+
+def _poll_job_runs(P, it, stage, runs):
+    live = [r for r in runs if calib.pending_launcher(
+        r, P.ledger, include_attempted=it.state["status"] == "paused" or r.get("abandon_pending"))]
+    # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
+    # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
+    # only after every finished sibling has been collected
+    paused = it.state.get("status") == "paused"
+    done = [r for r in live if r.get("state") != "remote_unknown"
+            and not (paused and calib.remote_job(r, P.ledger))
+            and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
+    cur = (done[0] if done else None) or next(
+        (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
+    if (_remote_parked(it) or paused) and not done:
+        remote_runs = ([r for r in live if calib.remote_job(r, P.ledger)] if paused else
+                       [r for r in live if r.get("state") == "remote_unknown"])
+        for cur in remote_runs:
+            save = _save_run if stage == "S9" else _save_review
+            cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
+            action = calib.reconcile_remote(cfg, cur, P.ledger, lambda r: save(it, r))
+            if action not in ("not_started", "awaiting_ingest"):
+                if calib.remember_remote_marker(cur):
+                    save(it, cur)
+                continue
+            # the launcher's end is proven: unpark and let this tick attach / reschedule through the normal path
+            if action == "not_started":
+                it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
+            if not paused and not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
+                it.state["status"] = "active"
+                it.state.pop("reason", None)
+            it.save()
+            P.store.event("remote_unknown_reconciled", item=it.item_id, stage=stage, job=cur["job_name"],
+                          action=action)
+            if action == "awaiting_ingest":
                 try:
-                    calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
-                except ValueError as exc:
-                    P.store.event("ingest_error", item=it.item_id, job=rec["job_name"], error=str(exc)[:300])
-                    return dict(item=it.item_id, action="ingest_error", job=rec["job_name"], error=str(exc)[:300])
-            if surplus or started:
-                return dict(item=it.item_id, action="reconciled")
-        live = [r for r in runs if calib.pending_launcher(
-            r, P.ledger, include_attempted=it.state["status"] == "paused" or r.get("abandon_pending"))]
-        # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
-        # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
-        # only after every finished sibling has been collected
-        paused = it.state.get("status") == "paused"
-        done = [r for r in live if r.get("state") != "remote_unknown"
-                and not (paused and calib.remote_job(r, P.ledger))
-                and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
-        cur = (done[0] if done else None) or next(
-            (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
-        if (_remote_parked(it) or paused) and not done:
-            remote_runs = ([r for r in live if calib.remote_job(r, P.ledger)] if paused else
-                           [r for r in live if r.get("state") == "remote_unknown"])
-            for cur in remote_runs:
-                save = _save_run if stage == "S9" else _save_review
-                cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
-                action = calib.reconcile_remote(cfg, cur, P.ledger, lambda r: save(it, r))
-                if action not in ("not_started", "awaiting_ingest"):
-                    if calib.remember_remote_marker(cur):
-                        save(it, cur)
-                    continue
-                # the launcher's end is proven: unpark and let this tick attach / reschedule through the normal path
-                if action == "not_started":
-                    it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
-                if not paused and not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
-                    it.state["status"] = "active"
-                    it.state.pop("reason", None)
-                it.save()
-                P.store.event("remote_unknown_reconciled", item=it.item_id, stage=stage, job=cur["job_name"],
-                              action=action)
-                if action == "awaiting_ingest":
-                    try:
-                        t = _ingest_run(P, it, cur, stage, Path(cur["job_dir"]))
-                        return dict(item=it.item_id, action="reconciled_ingest", job=cur["job_name"],
-                                    outcome=t.get("outcome"), result_type=t.get("result_type"))
-                    except ValueError as e:
-                        return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
-                if it.state.get("probe_migration_job_stage") == stage:
-                    _after_ingest(P, it, cur, stage)
-                return dict(item=it.item_id, action="reconciled", job=cur["job_name"], result=action)
-            cur = next((r for r in live if not calib.remote_job(r, P.ledger)), None)
-            if not paused or cur is None:
-                return None
-        if cur is None:
-            if runs and runs[-1].get("outcome") is not None and (
-                    it.state.get("pending_job_finish") or it.state.get("probe_migration_job_stage")):
-                _after_ingest(P, it, runs[-1], stage)
-                return dict(item=it.item_id, action="recovered", job=runs[-1]["job_name"])
+                    t = _ingest_run(P, it, cur, stage, Path(cur["job_dir"]))
+                    return dict(item=it.item_id, action="reconciled_ingest", job=cur["job_name"],
+                                outcome=t.get("outcome"), result_type=t.get("result_type"))
+                except ValueError as e:
+                    return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
+            if it.state.get("probe_migration_job_stage") == stage:
+                _after_ingest(P, it, cur, stage)
+            return dict(item=it.item_id, action="reconciled", job=cur["job_name"], result=action)
+        cur = next((r for r in live if not calib.remote_job(r, P.ledger)), None)
+        if not paused or cur is None:
             return None
-        remote = calib.remote_job(cur, P.ledger)
-        if remote:
-            save = _save_run if stage == "S9" else _save_review
-            action = _reconcile_remote(P, it, cur, save)
-            if action == "remote_unknown":
-                return dict(item=it.item_id, action=action, job=cur["job_name"])
-            if action != "awaiting_ingest":
-                return None
+    if cur is None:
+        if runs and runs[-1].get("outcome") is not None and (
+                it.state.get("pending_job_finish") or it.state.get("probe_migration_job_stage")):
+            _after_ingest(P, it, runs[-1], stage)
+            return dict(item=it.item_id, action="recovered", job=runs[-1]["job_name"])
+        return None
+    remote = calib.remote_job(cur, P.ledger)
+    if remote:
+        save = _save_run if stage == "S9" else _save_review
+        action = _reconcile_remote(P, it, cur, save)
+        if action == "remote_unknown":
+            return dict(item=it.item_id, action=action, job=cur["job_name"])
+        if action != "awaiting_ingest":
+            return None
+    jd = Path(cur["job_dir"])
+    if remote or (read_json(jd / "result.json", {}) or {}).get("finished_at"):
+        try:
+            t = _ingest_run(P, it, cur, stage, jd)
+            return dict(item=it.item_id, action="ingest", job=cur["job_name"], outcome=t.get("outcome"),
+                        result_type=t.get("result_type"))
+        except ValueError as e:
+            return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
+    c = P.cfg["calib"]
+    kind = "launcher_failed" if calib.launcher_failed(cur, c) else \
+        "job_died" if calib.launcher_died(cur, c) else None
+    if kind is None and it.state.get("status") == "paused":
+        for sibling in live:
+            if sibling is cur:
+                continue
+            if calib.launcher_failed(sibling, c):
+                cur, kind = sibling, "launcher_failed"
+                break
+            if calib.launcher_died(sibling, c):
+                cur, kind = sibling, "job_died"
+                break
+    if kind is None:
+        return None
+    if cur.get("abandon_pending"):
+        save = _save_run if stage == "S9" else _save_review
+        _abandon_run(P, it, cur, save, stage, "abandoned")
+        if cur.get("outcome") is not None:
+            _after_ingest(P, it, cur, stage)
+    elif it.state.get("status") == "paused":
+        save = _save_run if stage == "S9" else _save_review
         jd = Path(cur["job_dir"])
-        if remote or (read_json(jd / "result.json", {}) or {}).get("finished_at"):
-            try:
-                t = _ingest_run(P, it, cur, stage, jd)
-                return dict(item=it.item_id, action="ingest", job=cur["job_name"], outcome=t.get("outcome"),
-                            result_type=t.get("result_type"))
-            except ValueError as e:
-                return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
-        c = P.cfg["calib"]
-        kind = "launcher_failed" if calib.launcher_failed(cur, c) else \
-            "job_died" if calib.launcher_died(cur, c) else None
-        if kind is None and it.state.get("status") == "paused":
-            for sibling in live:
-                if sibling is cur:
-                    continue
-                if calib.launcher_failed(sibling, c):
-                    cur, kind = sibling, "launcher_failed"
-                    break
-                if calib.launcher_died(sibling, c):
-                    cur, kind = sibling, "job_died"
-                    break
-        if kind is None:
-            return None
-        if cur.get("abandon_pending"):
-            save = _save_run if stage == "S9" else _save_review
-            _abandon_run(P, it, cur, save, stage, "abandoned")
-            if cur.get("outcome") is not None:
-                _after_ingest(P, it, cur, stage)
-        elif it.state.get("status") == "paused":
-            save = _save_run if stage == "S9" else _save_review
-            jd = Path(cur["job_dir"])
-            if kind == "launcher_failed" and not (jd / "config.json").exists() and not any(jd.glob("*/result.json")):
-                _settle_not_launched(P, it, cur, save, "launcher ended without a job")
-            else:
-                _settle_dead_job(P, it, cur, save=save)
-            it.save()
-        elif it.state.get("probe_migration_job_stage"):
-            save = _save_run if stage == "S9" else _save_review
-            job_dir = Path(cur["job_dir"])
-            if ((job_dir / "config.json").exists() or (job_dir / "result.json").exists()
-                    or any(job_dir.glob("*/result.json"))):
-                _settle_dead_job(P, it, cur, save=save)
-            else:
-                _cancel_probe_job(P, it, cur, save)
-            if cur.get("outcome") is not None:
-                _after_ingest(P, it, cur, stage)
+        if kind == "launcher_failed" and not (jd / "config.json").exists() and not any(jd.glob("*/result.json")):
+            _settle_not_launched(P, it, cur, save, "launcher ended without a job")
         else:
-            it.state["status"] = "active"       # s9() / s9r() reconcile the dead launch
-            it.save()
-        return dict(item=it.item_id, action=kind, job=cur["job_name"])
+            _settle_dead_job(P, it, cur, save=save)
+        it.save()
+    elif it.state.get("probe_migration_job_stage"):
+        save = _save_run if stage == "S9" else _save_review
+        job_dir = Path(cur["job_dir"])
+        if ((job_dir / "config.json").exists() or (job_dir / "result.json").exists()
+                or any(job_dir.glob("*/result.json"))):
+            _settle_dead_job(P, it, cur, save=save)
+        else:
+            _cancel_probe_job(P, it, cur, save)
+        if cur.get("outcome") is not None:
+            _after_ingest(P, it, cur, stage)
+    else:
+        it.state["status"] = "active"       # s9() / s9r() reconcile the dead launch
+        it.save()
+    return dict(item=it.item_id, action=kind, job=cur["job_name"])
 
 
 def watch_tick(P, only: list[str] | None = None, max_steps: int = 50) -> dict:
