@@ -292,3 +292,24 @@ def test_paused_unknown_drains_siblings(tmp_path):
     assert [r["outcome"] for r in _runs(P, iid)] == [None, "pass", None, "infra"]
     assert it.load().state["status"] == "paused"
 
+
+@pytest.mark.parametrize("second_reward,expected", [(0, "infra"), (1, "pass")])
+def test_finished_retry_drains(tmp_path, second_reward, expected):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    jd = _finish(jobs, runs[0]["job_name"], reward=1, cost=1)
+    trial = _trial(jd, reward=second_reward, cost=2, name="retry") / "result.json"
+    result = read_json(trial)
+    result["agent_execution"]["finished_at"] = "2026-11-09T04:00:00Z"
+    write_json(trial, result)
+    _finish(jobs, runs[1]["job_name"], reward=0, cost=1)
+    it.finish("paused", "budget")
+    for _ in range(2):
+        stages_b.poll_calibration(P, it)
+    first, sibling = _runs(P, iid)[:2]
+    assert (first["outcome"], first.get("cost_usd"), sibling["outcome"]) == (expected, 3, "fail")
+    if second_reward == 0:
+        assert first["result_type"] == "ambiguous_retry"
+

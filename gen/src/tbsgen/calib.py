@@ -1650,7 +1650,7 @@ def collect(job_dir: Path, model: str | None = None, prices: dict | None = None,
     return [classify_trial(t, model, prices, require_metrics=require_metrics) for t in trial_dirs]
 
 
-def final_trial(job_dir: Path, trials: list[dict]) -> dict:
+def final_trial(job_dir: Path, trials: list[dict], *, duration_matters=True) -> dict:
     """Harbor retries run serially. Use the recorded attempt start time across retained trials."""
     if len(trials) == 1:
         return trials[0]
@@ -1670,9 +1670,9 @@ def final_trial(job_dir: Path, trials: list[dict]) -> dict:
         final = [trial for time, trial in attempts if time == latest]
     # Older results can share a timestamp. Preserve their original order when the
     # choice cannot affect the calibration decision (including timeout handling).
-    decisions = {(r["outcome"], r["result_type"], r["minutes"]) for r in final}
+    decisions = {(r["outcome"], r["result_type"], r["minutes"] if duration_matters else None) for r in final}
     if len(decisions) != 1:
-        raise ValueError("ambiguous Harbor retry start times")
+        return dict(outcome="infra", result_type="ambiguous_retry", minutes=None)
     return final[0]
 
 
