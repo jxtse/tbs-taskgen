@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from pathlib import Path
 
 from . import calib, repair, review
 from .prereview import edit_adds_answer
@@ -116,6 +117,31 @@ def _record(it):
 def candidate_dir(it):
     # PKG checks discover item state and image inventory from the package parent.
     return it.p(".prereview-candidate")
+
+
+PIPELINE_FILES = ("task.toml",)       # written by package.package, never by the model
+
+
+def adopt_pipeline_files(pkg, out, rec=None) -> list[str]:
+    """Copy the pipeline-written files (task.toml: the [agent] / [environment] limits) from a rebuilt package into
+    pkg/.  finish_package commits only the model's documents; without this a pre-review package keeps its old
+    task.toml, S9 reads limits that do not match and sends it back to PKG forever.  Also records the files in the
+    pre-review record's patch when given, so the commit is replayable."""
+    taken = []
+    for name in PIPELINE_FILES:
+        src, dst = Path(out) / name, Path(pkg) / name
+        if not src.is_file():
+            continue
+        data = src.read_bytes()
+        if dst.is_file() and dst.read_bytes() == data:
+            continue
+        dst.write_bytes(data)
+        taken.append(name)
+    if rec is not None and taken:
+        rec.setdefault("pipeline_files", {})
+        for name in taken:
+            rec["pipeline_files"][name] = (Path(out) / name).read_bytes().decode(errors="replace")
+    return taken
 
 
 def _finish(it, rec, *, applied=False, reason=None):
@@ -266,7 +292,7 @@ def finish_package(it, out, validation):
     # Provenance includes the build timestamp and cumulative ledger spend. Keep the original bytes.
     if not set(patch) <= {"instruction.md", *format_notes(pkg)}:
         return reject(it, "file outside the allowed documents")
-    skip = {"provenance.json", *patch}
+    skip = {"provenance.json", *PIPELINE_FILES, *patch}
     if (hashlib.sha256(it.p("thresholds.json").read_bytes()).hexdigest() != rec["threshold_hash"]
             or calib.pkg_sha(out, exclude=skip) != calib.pkg_sha(pkg, exclude=skip)):
         return reject(it, "protected files changed during rebuild")
@@ -281,6 +307,7 @@ def finish_package(it, out, validation):
     if "verifier_timeout_fix" in original_check:
         validation = dict(validation, verifier_timeout_fix=original_check["verifier_timeout_fix"])
     rec.update(status="committing", approved=approved, package_check=validation)
+    adopt_pipeline_files(pkg, out, rec)
     write_json(_record(it), rec)
     resume_edit(it)
 
@@ -336,6 +363,9 @@ def resume_edit(it, ledger=None):
             return True
         rec["output_checked"] = True
         write_json(_record(it), rec)
+    for rel, body in (rec.get("pipeline_files") or {}).items():
+        if rel in PIPELINE_FILES:
+            it.p("pkg", rel).write_bytes(body.encode())
     for rel, body in rec["approved"].items():
         it.p("pkg", rel).write_bytes(body.encode())
     write_json(it.p("PKG_check.json"), rec["package_check"])

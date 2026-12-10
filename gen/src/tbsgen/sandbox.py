@@ -33,6 +33,14 @@ def image_exists(image: str) -> bool:
     return sh(["docker", "image", "inspect", image], 30)["rc"] == 0
 
 
+def _threads(sb: dict) -> int:
+    """BLAS / OpenMP threads of a sandbox run: its CPU count (sandbox.cpus, at least 1)."""
+    try:
+        return max(1, int(float(sb.get("cpus") or 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
 def run(cfg: dict, mounts: list[tuple], cmd: str, timeout: int, name: str = "", root: bool = False, image: str | None = None) -> dict:
     sb = cfg["sandbox"]
     name = re.sub(r"[^a-zA-Z0-9_.-]", "-", (name or "tbsgen") + "-" + uuid.uuid4().hex[:6])[:120]
@@ -42,8 +50,8 @@ def run(cfg: dict, mounts: list[tuple], cmd: str, timeout: int, name: str = "", 
         raise ValueError("sandbox.backend must be docker or ssh (task code hard-codes /app, /tests paths)")
     args = ["docker", "run", "--rm", "--name", name, "--network", "none", "--cpus", str(sb["cpus"]),
             "--memory", sb["memory"], "--memory-swap", sb["memory"], "--pids-limit", str(sb["pids"]),
-            "--user", "0:0" if root else f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", "-e", "OMP_NUM_THREADS=2",
-            "-e", "OPENBLAS_NUM_THREADS=2", "-e", "MPLCONFIGDIR=/tmp"]
+            "--user", "0:0" if root else f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", "-e", f"OMP_NUM_THREADS={_threads(sb)}",
+            "-e", f"OPENBLAS_NUM_THREADS={_threads(sb)}", "-e", "MPLCONFIGDIR=/tmp"]
     if image and image.startswith(("tbsgen-task:", "sha256:")):
         args.append("--pull=never")
     for src, dst, mode in mounts:
@@ -88,7 +96,8 @@ def run_remote(cfg: dict, mounts: list[tuple], cmd: str, timeout: int, name: str
     user = "0:0" if root else "$(id -u):$(id -g)"
     dargs = ["docker", "run", "--rm", "--name", name, "--network", "none", "--cpus", str(sb["cpus"]),
              "--memory", sb["memory"], "--memory-swap", sb["memory"], "--pids-limit", str(sb["pids"]),
-             "-e", "HOME=/tmp", "-e", "OMP_NUM_THREADS=2", "-e", "OPENBLAS_NUM_THREADS=2", "-e", "MPLCONFIGDIR=/tmp"]
+             "-e", "HOME=/tmp", "-e", f"OMP_NUM_THREADS={_threads(sb)}", "-e", f"OPENBLAS_NUM_THREADS={_threads(sb)}",
+             "-e", "MPLCONFIGDIR=/tmp"]
     if image and image.startswith(("tbsgen-task:", "sha256:")):
         dargs.append("--pull=never")
     line = (" ".join(shlex.quote(a) for a in dargs) + f" --user {user} " +

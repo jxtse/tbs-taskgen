@@ -553,7 +553,18 @@ DEFAULTS: dict[str, Any] = {
         # round left): a failure among them labels it "unstable" (kept; the library tiers it medium), all passing
         # -> "easy".  2 = the original GLM 1/2 rule; 3 = GLM#2 and GLM#3 (a 2/3 task is medium, not easy)
         "student_runs_on_first_pass": 2,
-        "keep_labels": ["hard", "unstable"],  # decision 2026-11-05: GLM 1/2, or GLM 0 + teacher pass
+        "keep_labels": ["hard", "unstable"],  # decision 2026-11-05: GLM 1/2, or GLM 0 + teacher pass (sequential
+                                            # policy; calib.policy ds4 has its own keep set, calib.keep_labels)
+        # Label rule: "sequential" (above: GLM#1, then teacher or more GLM runs) or "ds4" (Richard 2026-12-10):
+        # ds4_student_runs student runs at once; all pass -> easy; >= ds4_medium_min pass -> ds4_teacher_runs teacher
+        # runs (recorded) -> medium; fewer -> teacher runs -> any pass hard, none frontier (calib.ds4_plan).
+        # "ds4" keeps hard / medium / frontier whatever keep_labels says, ignores difficulty.harden and
+        # calib.variant_depth (no hardening / S9b round: an easy item is dropped), and one launch wave is one infra
+        # attempt (calib.ds4_infra_park).
+        "policy": "sequential",
+        "ds4_student_runs": 4,
+        "ds4_teacher_runs": 2,
+        "ds4_medium_min": 2,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
@@ -597,7 +608,8 @@ DEFAULTS: dict[str, Any] = {
     "prereview": {"mode": "off", "allowed_contexts": ["base", "review_revision"]},
     "review": {
         # A Claude Code agent (fresh context, inside the task's own image, model endpoint only) audits every task
-        # S9 would keep (calib.keep_labels) and, as a diagnosis, the labels in review_parked.  Verdicts pass /
+        # S9 would keep (calib.keep_labels; under ds4 hard / medium / frontier) and, as a diagnosis, the labels in
+        # review_parked.  Verdicts pass /
         # revise / drop (the verdict is derived from the blocking issues' fix_kinds: any fundamental -> drop, only
         # local ones -> revise, none -> pass); there is no human exit.  pass -> S10; revise -> S8 review revision
         # (thresholds locked) -> S6A_run..PKG -> S9 -> S9R again, up to max_revisions, then drop; drop -> dropped.
@@ -634,6 +646,12 @@ DEFAULTS: dict[str, Any] = {
     "package": {
         "dockerfile_mode": "selfcontained",  # "selfcontained" (pip in Dockerfile, portable) | "local_base"
         "agent_hours": 2,
+        # packaged task resources ([environment] of task.toml; the verifier time note states task_cpus).  The
+        # training library standard (Richard 2026-12-08): agent_hours 8, task_cpus 4, task_memory_mb 8192.
+        "task_cpus": 2,
+        "task_memory_mb": 4096,
+        # True: the statement carries no agent time budget (S6C is not given one; PKG removes a leftover line)
+        "no_time_budget": False,
         "verifier_timeout": 900,
         "autofix_verifier_timeout": True,
         "max_verifier_timeout_s": 7200,
@@ -686,7 +704,26 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         raise ValueError("review.release_models must be a list of model names")
     if "hosts" in cfg["fulltext"]["remote"]:
         raise ValueError("fetch.remote.hosts is unsupported: configure a single remote host with remote.host")
+    validate_package_limits(cfg)
     return cfg
+
+
+def validate_package_limits(cfg: dict) -> None:
+    """package.task_cpus / task_memory_mb are packaged into every task.toml and compared with the runs' recorded
+    limits: a zero / negative value would make every package mismatch its runs."""
+    pk = cfg.get("package") or {}
+    try:
+        cpus = int(pk.get("task_cpus"))
+    except (TypeError, ValueError):
+        raise ValueError(f"package.task_cpus must be an integer >= 1, got {pk.get('task_cpus')!r}") from None
+    try:
+        mem = int(pk.get("task_memory_mb"))
+    except (TypeError, ValueError):
+        raise ValueError(f"package.task_memory_mb must be an integer > 0, got {pk.get('task_memory_mb')!r}") from None
+    if cpus < 1:
+        raise ValueError(f"package.task_cpus must be an integer >= 1, got {cpus}")
+    if mem <= 0:
+        raise ValueError(f"package.task_memory_mb must be an integer > 0, got {mem}")
 
 
 def resolve_role(cfg: dict, role: str) -> str | None:

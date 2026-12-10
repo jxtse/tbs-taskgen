@@ -37,6 +37,7 @@ import uuid
 from pathlib import Path
 
 from . import taskimage
+from .package import task_cpus, task_memory_mb
 from .state import item_lock, read_json, write_json
 from .taskhash import pkg_sha
 
@@ -123,8 +124,23 @@ def next_action(runs: list[dict], cfg: dict, hardened: bool = False) -> tuple[st
         real = decisive_runs(runs, cfg)
     except _Park as e:
         return "label", str(e)
+    park = infra_park(runs, cfg)
+    if park:
+        return "label", park
+    glm = [r for r in real if r["who"] == "glm"]
+    tea = [r for r in real if r["who"] == "teacher"]
+    return _sequential_rule(glm, tea, c, hardened)
+
+
+def infra_park(runs: list[dict], cfg: dict) -> str | None:
+    """parked:infra (more consecutive infra runs than calib.infra_retries) or parked:infra_repeat:<sig> (the same
+    deterministic error signature calib.infra_repeat_park times in a row), else None.
+
+    Under calib.policy = "ds4" the runs of one launch wave go out together, so a wave is one infra attempt (see
+    ds4_infra_park); this sequential rule stays for the sequential policy / S9R."""
+    c = cfg["calib"]
     trailing, streak = [], []
-    for r in reversed(runs):
+    for r in reversed(_by_ingest(runs)):
         if r.get("preflight_refused") or r.get("obsolete_probe_job"):
             continue                    # no attempt was made
         if r["outcome"] != "infra":
@@ -134,16 +150,244 @@ def next_action(runs: list[dict], cfg: dict, hardened: bool = False) -> tuple[st
             trailing.append(r)          # a run proven to make no model call is not an infra attempt
     trailing_infra = len(trailing)
     if trailing_infra > c["infra_retries"]:
-        return "label", "parked:infra"
+        return "parked:infra"
     repeat = failclass.repeat_limit(streak[0].get("error_signature") if streak else None, c)
     window = streak[:repeat]
     if len(window) >= repeat:
         sigs = [r.get("error_signature") for r in window]
         if sigs[0] and len(set(sigs)) == 1 and all(r.get("deterministic", True) for r in window):
             short = window[0].get("error_signature_short") or "sig"
-            return "label", f"parked:infra_repeat:{short}"
-    glm = [r for r in real if r["who"] == "glm"]
-    tea = [r for r in real if r["who"] == "teacher"]
+            return f"parked:infra_repeat:{short}"
+    return None
+
+
+def _ingest_key(r: dict) -> float:
+    v = r.get("ingested_ts")
+    if v is None:
+        v = r.get("ts")
+    try:
+        return float(v or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _by_ingest(runs: list[dict]) -> list[dict]:
+    """Runs in ingest order.  A wave finishes its jobs in any order, so 'in a row' must follow when the results
+    arrived, not the order the runs were written."""
+    return sorted(runs, key=_ingest_key)
+
+
+def _attempted(r: dict) -> bool:
+    return not (r.get("preflight_refused") or r.get("obsolete_probe_job") or r.get("no_model_call"))
+
+
+def stop_job(cfg: dict, rec: dict) -> bool:
+    """Stop a launched run's launcher so an abandoned run does not keep running (and spending) after its item is
+    dropped or parked.  True when a live launcher was stopped (tmux session killed, wrapper signalled)."""
+    import signal
+    import subprocess
+    stopped = False
+    if pid := rec.get("manual_launcher_pid"):
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+            stopped = True
+        except (ProcessLookupError, OSError, ValueError):
+            pass
+    if name := rec.get("tmux"):
+        try:
+            r = subprocess.run([cfg["calib"].get("tmux_bin", "tmux"), "kill-session", "-t", f"={name}"],
+                               capture_output=True, text=True, timeout=20)
+            stopped = stopped or r.returncode == 0
+        except Exception:  # noqa: BLE001  (no tmux server, permission ...)
+            pass
+    return stopped
+
+
+def ds4_infra_park(runs: list[dict], cfg: dict) -> str | None:
+    """ds4 rule: a launch wave counts as one infra attempt when every run of it failed infrastructure, so four
+    parallel sandbox failures are not four attempts.  The repeated-signature rule needs the same signature in
+    infra_retries-calib.infra_repeat_park *different* waves (a concurrent batch cannot repeat itself into a park)."""
+    c = cfg["calib"]
+    waves: dict[int, list[dict]] = {}
+    for r in _by_ingest(runs):
+        waves.setdefault(int(r.get("wave") or 1), []).append(r)
+    streak_waves: list[list[dict]] = []
+    for w in sorted(waves, reverse=True):
+        group = [r for r in waves[w] if _attempted(r)]
+        if not group or any(r["outcome"] != "infra" for r in group):
+            break                       # not an all-infra wave: the streak of failed launches ends here
+        streak_waves.append(group)
+    if len(streak_waves) > c["infra_retries"]:
+        return "parked:infra"
+    sigs = [g[0].get("error_signature") for g in streak_waves]
+    if sigs and sigs[0]:
+        repeat = failclass.repeat_limit(sigs[0], c)
+        window = sigs[:repeat]
+        deterministic = all(r.get("deterministic", True) for g in streak_waves[:repeat] for r in g)
+        if len(window) >= repeat and len(set(window)) == 1 and deterministic:
+            short = next(r.get("error_signature_short") for r in streak_waves[0] if r.get("error_signature_short"))
+            return f"parked:infra_repeat:{short or 'sig'}"
+    return None
+
+
+
+# ------------------------------------------------------------------ calib.policy = "ds4" (Richard 2026-12-10)
+# The student (DeepSeek) runs calib.ds4_student_runs (4) times in parallel, then:
+#   all pass                         -> "easy"  (not kept: dropped)
+#   >= calib.ds4_medium_min (2) pass -> teacher (Opus) calib.ds4_teacher_runs (2) times -> "medium"
+#   fewer passes                     -> teacher 2 times -> any teacher pass "hard", none "frontier"
+# Infra runs are not attempts (relaunched up to the infra_park limits); every run's job dir is kept.
+POLICIES = ("sequential", "ds4")
+
+
+def policy(cfg: dict) -> str:
+    p = cfg["calib"].get("policy") or "sequential"
+    if p not in POLICIES:
+        raise ValueError(f"calib.policy must be one of {POLICIES}, got {p!r}")
+    return p
+
+
+DS4_KEEP = ("hard", "medium", "frontier")
+DS4_LEGACY = {"unstable": "medium"}     # an older rule's label has no ds4 meaning
+
+
+def keep_labels(cfg: dict) -> set[str]:
+    """The labels an item is kept for (reviewed at S9R, then S10).  calib.policy = "ds4" has its own scale -- easy is
+    dropped, medium is a kept label -- so its keep set does not depend on calib.keep_labels, which stays the
+    sequential policy's setting."""
+    if policy(cfg) == "ds4":
+        return set(DS4_KEEP)
+    return set(cfg["calib"].get("keep_labels") or ())
+
+
+def migrate_label(cfg: dict, state: dict) -> str | None:
+    """A label recorded under an older rule that has no constant here: under ds4 a legacy "unstable" (the
+    sequential GLM 1/2 label; the library tiers it medium) is read as "medium", so a passing review still keeps the
+    item.  Records the migration in state["calib_label"]; returns the effective label."""
+    label = state.get("calib_label")
+    if policy(cfg) != "ds4" or label not in DS4_LEGACY:
+        return label
+    state["calib_label"] = DS4_LEGACY[label]
+    return state["calib_label"]
+
+
+def effective_label(cfg: dict, state: dict) -> str | None:
+    """The item's label under the configured policy, migrating a legacy label without writing state."""
+    label = state.get("calib_label")
+    if policy(cfg) == "ds4" and label in DS4_LEGACY:
+        return DS4_LEGACY[label]
+    return label
+
+
+def policy_tag(cfg: dict) -> str:
+    """Recorded on every run: the policy and the task limits it ran under (a run under another tag is stale)."""
+    return (f"{policy(cfg)}:{float(cfg['package'].get('agent_hours', 2)):g}h:{task_cpus(cfg)}c:"
+            f"{task_memory_mb(cfg)}m")
+
+
+def task_limits(pkg: Path) -> dict | None:
+    """Agent time limit and resources of a packaged task (task.toml), None if unreadable."""
+    try:
+        t = tomllib.loads((Path(pkg) / "task.toml").read_text())
+        return dict(agent_sec=float(t["agent"]["timeout_sec"]), cpus=int(t["environment"]["cpus"]),
+                    memory_mb=int(t["environment"].get("memory_mb") or 0))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def wanted_limits(cfg: dict) -> dict:
+    return dict(agent_sec=float(cfg["package"]["agent_hours"] * 3600), cpus=task_cpus(cfg),
+                memory_mb=task_memory_mb(cfg))
+
+
+def current_runs(runs: list[dict], cfg: dict) -> list[dict]:
+    """The runs the ds4 rule counts: launched under policy ds4 on a package with the configured limits.  Earlier
+    runs (another rule, a 2 h / 2-CPU package) stay in runs.json and their job dirs are kept, but do not count."""
+    want = wanted_limits(cfg)
+    return [r for r in runs if r.get("policy") == "ds4" and r.get("limits") == want
+            and not r.get("obsolete_probe_job")]
+
+
+def ds4_counts(runs: list[dict], cfg: dict) -> dict:
+    """Decisive student / teacher runs of the ds4 rule (the first N of each role), with pass counts."""
+    c = cfg["calib"]
+    real = [r for r in decisive_runs(current_runs(runs, cfg), cfg) if r.get("outcome") is not None]
+    n_s, n_t = int(c.get("ds4_student_runs", 4)), int(c.get("ds4_teacher_runs", 2))
+    glm = [r for r in real if r["who"] == "glm"][:n_s]
+    tea = [r for r in real if r["who"] == "teacher"][:n_t]
+    return dict(n_s=n_s, n_t=n_t, glm=glm, tea=tea, ds_pass=sum(r["outcome"] == "pass" for r in glm),
+                opus_pass=sum(r["outcome"] == "pass" for r in tea),
+                opus_timeouts=sum(1 for r in tea if is_timeout(r)))
+
+
+def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
+    """("run", who, k): launch k more runs of who (k counts runs already pending); ("wait", None, 0): the needed
+    runs are pending; ("label", label, 0)."""
+    c = cfg["calib"]
+    try:
+        cnt = ds4_counts(runs, cfg)
+    except _Park as e:
+        return "label", str(e), 0
+    runs = current_runs(runs, cfg)
+    pend = [r for r in runs if r.get("outcome") is None]
+    ready = _ds4_ready(cnt)
+    # An infra park of the current wave decides nothing when the decisive runs already fix the label: a passing
+    # student among four failed launches still makes the item easy, and one live run may still change the count.
+    park = None if ready or pend else ds4_infra_park(runs, cfg)
+    if park:
+        return "label", park, 0
+    if len(cnt["glm"]) < cnt["n_s"]:
+        k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
+        return ("run", "glm", k) if k > 0 else ("wait", None, 0)
+    if cnt["ds_pass"] >= cnt["n_s"]:
+        return "label", "easy", 0
+    if ready:
+        return "label", _ds4_label(cnt, c), 0
+    if len(cnt["tea"]) < cnt["n_t"]:
+        if not c.get("teacher_available", True):
+            return "label", "parked:teacher_unavailable", 0
+        k = cnt["n_t"] - len(cnt["tea"]) - sum(1 for r in pend if r.get("who") == "teacher")
+        return ("run", "teacher", k) if k > 0 else ("wait", None, 0)
+    return "label", _ds4_label(cnt, c), 0
+
+
+def _ds4_ready(cnt: dict) -> bool:
+    """The decisive runs already fix the label (no further run can change it): every needed student and (unless the
+    student solved all) every needed teacher run has an outcome."""
+    if len(cnt["glm"]) < cnt["n_s"]:
+        return False
+    if cnt["ds_pass"] >= cnt["n_s"]:
+        return True
+    return len(cnt["tea"]) >= cnt["n_t"]
+
+
+def _ds4_label(cnt: dict, c: dict) -> str:
+    return "medium" if cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2)) else \
+        ("hard" if cnt["opus_pass"] else "frontier")
+
+
+def next_wave(runs: list[dict]) -> int:
+    """The launch wave number for the runs about to start: one more than the highest wave recorded.  Runs launched
+    together share it, so the infra rule reads a parallel batch as one attempt (ds4_infra_park)."""
+    return max((int(r.get("wave") or 0) for r in runs), default=0) + 1
+
+
+def ds4_flags(runs: list[dict], cfg: dict, label: str) -> list[str]:
+    """Review hints: a medium task no teacher run solved (DeepSeek can, Opus cannot: check the grader); frontier
+    teacher runs that ended on the time limit."""
+    try:
+        cnt = ds4_counts(runs, cfg)
+    except _Park:
+        return []
+    flags = []
+    if label == "medium" and cnt["tea"] and not cnt["opus_pass"]:
+        flags.append(f"opus_0of{len(cnt['tea'])}")
+    if cnt["opus_timeouts"]:
+        flags.append(f"opus_timeouts_{cnt['opus_timeouts']}")
+    return flags
+
+
+def _sequential_rule(glm, tea, c, hardened):
     if not glm:
         return "run", "glm"
     need = int(c.get("hardened_min_student_runs", 1) or 1) if hardened else 1
@@ -453,7 +697,7 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
     rec = dict(who=who, n=n, item=item_dir.name, model=model, job_name=job_name, config=str(p),
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
-               outcome=None, epoch=epoch)
+               outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
     if cfg.get("config_path"):
         rec["config_path"] = cfg["config_path"]
     if _unprepared(cfg, who, rec["task"]):

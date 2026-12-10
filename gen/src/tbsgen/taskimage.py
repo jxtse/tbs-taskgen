@@ -23,6 +23,15 @@ COPY data /app/data
 RUN mkdir -p /app/output
 ENV OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2
 """
+
+
+def required_tail(cfg: dict | None) -> str:
+    """REQUIRED_TAIL with the task's thread count (package.task_cpus)."""
+    from .package import task_cpus
+    n = task_cpus(cfg)
+    return REQUIRED_TAIL.replace("=2 ", f"={n} ").replace("THREADS=2\n", f"THREADS={n}\n")
+
+
 DIGEST = r"sha256:[0-9a-f]{64}"
 BASE_REF = re.compile(
     r"(?:(?:[a-z0-9][a-z0-9.-]*|\[[a-f0-9:]+\])(?::[0-9]+)?/)?"
@@ -540,7 +549,7 @@ def assemble(cfg, item_dir, dest):
         if f.name != "Dockerfile":
             shutil.copyfile(f, dest / f.name)
     offline = (cfg["package"].get("network") or {}).get("disable_index")
-    (dest / "Dockerfile").write_text(text.rstrip() + "\n" + REQUIRED_TAIL + (OFFLINE_INDEX if offline else ""))
+    (dest / "Dockerfile").write_text(text.rstrip() + "\n" + required_tail(cfg) + (OFFLINE_INDEX if offline else ""))
     (dest / "data").mkdir(exist_ok=True)
     return bases(text)[-1]
 

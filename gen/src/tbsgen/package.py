@@ -50,7 +50,7 @@ timeout_sec = {agent_sec}
 [environment]
 build_timeout_sec = 900.0
 cpus = {cpus}
-memory_mb = 4096
+memory_mb = {memory_mb}
 storage_mb = 4096
 gpus = 0
 {env_network}
@@ -69,7 +69,7 @@ ENV PIP_NO_INDEX=1 PIP_INDEX_URL=http://127.0.0.1:9/no-index PIP_EXTRA_INDEX_URL
 DOCKERFILE_SELF = """FROM python:3.11-slim
 RUN python -m pip install --no-cache-dir numpy==2.1.3 scipy==1.14.1 pandas==2.2.3 scikit-learn==1.5.2 \\
         statsmodels==0.14.4 pytest==8.3.3{extra}
-ENV OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2
+{threads}
 {offline}WORKDIR /app
 COPY data /app/data
 RUN mkdir -p /app/output
@@ -108,7 +108,8 @@ def dockerfile(cfg: dict, mode: str | None = None, extra_pip=()) -> str:
         raise ValueError("invalid extra_pip")
     off = OFFLINE_INDEX if (cfg["package"].get("network") or {}).get("disable_index") else ""
     if (mode or cfg["package"]["dockerfile_mode"]) == "selfcontained":
-        return DOCKERFILE_SELF.format(offline=off, extra="".join(" " + pin for pin in extra_pip))
+        return DOCKERFILE_SELF.format(offline=off, extra="".join(" " + pin for pin in extra_pip),
+                                      threads=thread_env(cfg))
     return DOCKERFILE_LOCAL.format(image=cfg["sandbox"]["image"], offline=off)
 
 
@@ -167,7 +168,8 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
         keywords=json.dumps(spec.get("competencies", [])[:8], ensure_ascii=False),
         domain=_q(spec.get("domain", "")), field=_q(spec.get("field", "")), form=_q(spec.get("form", "")),
         expert_h=float(spec.get("expert_time_hours", 2.0)), verifier_sec=source_verifier_timeout(cfg, spec, task),
-        agent_sec=float(pk["agent_hours"] * 3600), cpus=TASK_CPUS, **network_policy(cfg)))
+        agent_sec=float(pk["agent_hours"] * 3600), cpus=task_cpus(cfg), memory_mb=task_memory_mb(cfg),
+        **network_policy(cfg)))
     provenance = dict(provenance, extra_pip=spec.get("extra_pip", []),
                       verifier_overhead_sec=pk.get("verifier_overhead_sec", 120))
     (out / "provenance.json").write_text(json.dumps(provenance, indent=1, ensure_ascii=False, default=str))
@@ -215,7 +217,173 @@ def verifier_time_errors(pkg: Path, overhead: float) -> list[str]:
     return []
 
 
-TASK_CPUS = 2          # [environment].cpus of every packaged task (also stated in the instruction's time note)
+TASK_CPUS = 2          # default [environment].cpus of a packaged task (package.task_cpus overrides it)
+
+
+def thread_env(cfg: dict | None) -> str:
+    """The BLAS / OpenMP thread line of a task image: as many threads as the task has CPUs."""
+    n = task_cpus(cfg)
+    return f"ENV OMP_NUM_THREADS={n} OPENBLAS_NUM_THREADS={n} MKL_NUM_THREADS={n} NUMEXPR_NUM_THREADS={n}"
+
+
+def task_cpus(cfg: dict | None) -> int:
+    return int(((cfg or {}).get("package") or {}).get("task_cpus") or TASK_CPUS)
+
+
+def task_memory_mb(cfg: dict | None) -> int:
+    return int(((cfg or {}).get("package") or {}).get("task_memory_mb") or 4096)
+
+
+# Agent time budgets a statement must not carry when package.no_time_budget is on (the agent's limit is the
+# harness's task.toml [agent].timeout_sec).  The verifier's own wall-clock limit (seconds, solution_cli) is kept.
+_HAVE = r"you have\s+(?:a\s+|an\s+)?(?:(?:total|overall|remaining|maximum|max)\s+)?"
+_DUR = r"\**\s*(?:about |roughly |approximately |around |up to )?\**\s*(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s*\**\s*(?:hours?|h)\b"
+# "you have N hours" is an agent budget only in budget context: followed by to/for solving/complete/work, or the
+# sentence also names the time budget / time limit (a data description -- "4 hours of sensor readings" -- is kept)
+_BUDGET_CONTEXT = re.compile(r"\bbudget\b|\btime limit\b|\bto\s+(?:solve|complete|finish|work)\b|"
+                             r"\bfor\s+(?:solving|completing|finishing|working|this\s+task|the\s+(?:task|work|solution|assignment))\b",
+                             re.I)
+AGENT_BUDGET = re.compile("|".join([
+    r"\btime budget\b[^.!?\n]{0,40}?" + _DUR,            # "Time budget: about 2 hours"
+    r"^\W*time budget\b",                                 # a bare "Time budget:" line / list item
+    _DUR + r"\s*(?:of\s+)?(?:time\s+)?budget\b",         # "about 2 hours of time budget"
+    _HAVE + _DUR,                                          # "You have about 2 hours" (context checked below)
+    r"\b(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s+hours?\s+of\s+(?:working|agent)\s+time\b",
+]), re.I | re.M)
+# The verifier's own wall-clock limit: a sentence that states it is not an agent budget (it is kept, and only the
+# agent-budget part of a mixed line is removed sentence by sentence)
+_TB_KEEP = re.compile(r"\bverifier\b|solution_cli|\d\s*(?:seconds?|s\b|sec\b|minutes?\b)", re.I)
+_DURATION = re.compile(r"^[\s*(\[\-]*\**\s*(?:about |roughly |approximately |around |up to )?\**\s*"
+                       r"(?:\d+(?:\.\d+)?|one|two|three|four|eight)\s*\**\s*(?:hours?|h)\b[\s).\]\-*]*$", re.I)
+_HEADING = re.compile(r"^#{1,4}\s*\**\s*time budget\s*:?\s*\**\s*$", re.I)
+_SUBHEAD = re.compile(r"^#{1,4}\s*([^*#].*?)\s*$")
+
+
+def _budget_sentence(sentence: str) -> bool:
+    """Is this sentence an agent time budget (as opposed to a reference to the verifier's limit / a data span)?"""
+    if _TB_KEEP.search(sentence):
+        return False                        # the verifier's own limit, or a path that must survive
+    m = AGENT_BUDGET.search(sentence)
+    if not m:
+        return False
+    if "you have" not in m.group(0).lower():
+        return True                         # "time budget" / "N hours of time budget": explicit
+    if _BUDGET_CONTEXT.search(sentence):
+        return True                         # "You have 2 hours to solve it." / "... time budget of 2 hours."
+    # A whole-sentence claim ("You have about **2 hours**.") states the agent's own limit: no data description
+    # ends there ("You have 4 hours of sensor readings ..." continues with what the hours contain)
+    return bool(re.fullmatch(r"[\s*_]*[.!?]?[\s*_]*", sentence[m.end():], re.I))
+
+
+_CLAUSE = re.compile(r"\s*(?:;|,\s*(?:and\s+|then\s+)?|\s+and\s+(?=(?:save|write|put|store|place|produce|output)\b))\s*",
+                     re.I)
+
+
+def _budget_clause(sentence: str) -> bool:
+    """The sentence carries an agent budget in one of its clauses although the whole sentence also states the
+    verifier's limit (\"Time budget: 2 hours; verifier timeout is 600 seconds.\")."""
+    clauses = _CLAUSE.split(sentence)
+    return len(clauses) > 1 and any(_budget_sentence(c) for c in clauses)
+
+
+def _without_budget(sentence: str) -> str:
+    """The sentence without its agent-budget part.  A sentence that is only a budget goes; when the budget shares
+    the sentence with another requirement (\"Time budget: about 2 hours; save results in /app/output.\") or with
+    the verifier's own limit, only the budget clause goes and the rest is kept."""
+    if not _budget_sentence(sentence):
+        if not _budget_clause(sentence):
+            return sentence
+        rest = [c.strip() for c in _CLAUSE.split(sentence) if c.strip() and not _budget_sentence(c)]
+        out = ", ".join(rest)
+        out = out[0].upper() + out[1:]
+        return out if re.search(r"[.!?]\**$", out) else out + "."
+    clauses = _CLAUSE.split(sentence)
+    if len(clauses) == 1:
+        return ""
+    rest = [c for c in clauses if c.strip() and not AGENT_BUDGET.search(c)]
+    if not rest or all(re.fullmatch(r"[\s*_.!?]*", c) for c in rest):
+        return ""
+    out = ", ".join(c.strip() for c in rest)
+    out = out[0].upper() + out[1:]
+    return out if re.search(r"[.!?]\**$", out) else out + "."
+
+
+def has_agent_budget(text: str) -> bool:
+    """A statement still states an agent time budget (the post-condition of strip_time_budget).  The same
+    per-sentence / budget-context rule is used, so a data span or the verifier's own limit is not a budget."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if _HEADING.match(line.strip()) and _is_duration_line(_next_para(lines, i + 1)):
+            return True
+        if any(_budget_sentence(x) or _budget_clause(x) for x in _sentences(line)):
+            return True
+    return False
+
+
+def _sentences(line: str) -> list[str]:
+    return [x for x in re.split(r"(?<=[.!?])(?:\*\*)?\s+", line) if x]
+
+
+def _is_duration_line(line: str) -> bool:
+    return bool(_DURATION.match(line.strip()))
+
+
+def _skip_duration_body(lines: list[str], i: int) -> int:
+    """i: index of the line after a budget label.  Skip its blank run; when the next paragraph is a bare duration
+    ("About 2 hours.") it is the label's value and goes with it."""
+    j = i
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    if j < len(lines) and _is_duration_line(lines[j]):
+        return j + 1
+    return i
+
+
+def _next_para(lines: list[str], i: int) -> str:
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    return lines[i] if i < len(lines) else ""
+
+
+def _value_after(lines: list[str], i: int) -> int:
+    """i: index of a line that was removed.  When the next non-blank paragraph is a bare duration ("About 2
+    hours.") it was the removed label's value and goes with it; else only the removed line goes."""
+    k = i + 1
+    while k < len(lines) and not lines[k].strip():
+        k += 1
+    if k < len(lines) and _is_duration_line(lines[k]):
+        return k + 1
+    return i + 1
+
+
+def strip_time_budget(text: str) -> str:
+    """Remove agent time-budget sentences ("Time budget: about 2 hours.", "You have 2 hours to solve it.") and a
+    "Time budget" heading with its body; a list item or line left empty is removed with it.  The rule applies per
+    sentence and only in budget context, so a data span ("4 hours of sensor readings") and a sentence stating the
+    verifier's own limit are kept."""
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _HEADING.match(line.strip()):
+            i = _value_after(lines, i)          # the heading itself goes, and its bare-duration body
+            continue
+        parts = _sentences(line)
+        kept = [r for r in (_without_budget(x) for x in parts) if r]
+        if not kept:
+            i = _value_after(lines, i)          # a bare "Time budget:" label takes its duration paragraph
+            continue
+        rest = " ".join(kept).strip()
+        lead = re.match(r"^\s*(?:[-*+]\s+)?", line).group(0)
+        out.append(rest if rest.startswith(lead.strip() or "\0") else lead + rest)
+        i += 1
+    text = "\n".join(out)
+    # a remaining reference to the (removed) agent budget, e.g. "well under the time budget": the harness limit
+    text = re.sub(r"\b(within|under|of) the time budget\b(?![^.\n]{0,30}second)", r"\1 the time limit", text)
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
 TIME_NOTE_MARK = "<!-- tbsgen:verifier-time -->"
 TIME_NOTE_END = "<!-- /tbsgen:verifier-time -->"
 
@@ -234,11 +402,14 @@ def instruction_text(cfg: dict, spec: dict, text: str) -> str:
     kept), so it is idempotent and safe if the marked statement was copied back into task/."""
     from .runner import scored_budget
     text = strip_time_note(text).rstrip() + "\n"
+    if ((cfg or {}).get("package") or {}).get("no_time_budget"):
+        text = strip_time_budget(text).rstrip() + "\n"
     if spec.get("form") != "PROG":
         return text
     sb = f"{scored_budget(cfg):g}"
+    cpus = task_cpus(cfg)
     return (text + "\n" + TIME_NOTE_MARK + "\n## Verifier time limit\n"
-            f"The verifier runs `solution_cli.py` once on each hidden input set, on {TASK_CPUS} CPU cores. These scored "
+            f"The verifier runs `solution_cli.py` once on each hidden input set, on {cpus} CPU cores. These scored "
             f"runs together get at most {sb} seconds of wall time (timed repeats for runtime metrics, if any, have "
             "their own allowance). A run still going when the time is used up is stopped and scored as a failed run "
             "(missing or partial outputs). Make sure your program finishes well within this limit.\n" + TIME_NOTE_END
