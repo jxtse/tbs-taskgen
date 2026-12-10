@@ -701,3 +701,16 @@ def test_long_public_archive_member(tmp_path):
     official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
     with tarfile.open(out / "tests/app_data.tar") as archive:
         assert archive.extractfile(name).read() == b"sample"
+
+
+@pytest.mark.parametrize("mutation", [
+    "echo changed > {out}/environment/data/series.csv",
+    "sed -i '/^ADD hidden.tar /d' {out}/tests/Dockerfile",
+])
+def test_first_prepare_rejects_changed_inputs(authored_official_item, tmp_path, mutation):
+    from tbsgen import calib
+    root = tmp_path / "prepared"
+    root.mkdir()
+    cfg = dict(calib=dict(prepared_tasks_dir=str(root), prepare_command="cp -r {pkg} {out} && " + mutation))
+    assert not calib.ensure_prepared(cfg, authored_official_item)["ok"]
+

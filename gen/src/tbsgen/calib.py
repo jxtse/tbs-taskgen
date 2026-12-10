@@ -38,6 +38,7 @@ from pathlib import Path
 
 from . import official, taskimage
 from .package import agent_hours, task_cpus, task_memory_mb
+from .runner import public_digests
 from .state import item_lock, read_json, write_json
 from .taskhash import pkg_sha
 
@@ -453,10 +454,7 @@ def _prepare_receipt(path: Path) -> dict:
 def _prepared_inputs(root: Path) -> dict:
     """Contents the hook must preserve, including the effective verifier timeout.
 
-    An official package (separate verifier container) has its build definitions rewritten by the sandbox-template
-    preparation itself: prepare_one points tests/Dockerfile's FROM at the envd image it registered.  Those files say
-    how to build the image, not what the task is, so they are left out of the comparison for that layout only; every
-    other tests/ file is still compared byte for byte."""
+    Official preparation may substitute the verifier base image. Preserve the rest of its recipe."""
     import hashlib
     with (root / "task.toml").open("rb") as stream:
         verifier = tomllib.load(stream).get("verifier", {})
@@ -466,6 +464,15 @@ def _prepared_inputs(root: Path) -> dict:
     if timeout is not None and type(timeout) not in (int, float):
         raise ValueError("invalid [verifier].timeout_sec")
     contents = {"verifier.timeout_sec": timeout}
+    data = official.data_path(root)
+    if data.parent.is_symlink():
+        raise ValueError("cannot verify a linked environment")
+    digests = public_digests(data) if data.exists() or data.is_symlink() else {}
+    provenance = read_json(official.provenance_path(root), {}) or {}
+    if (digests != provenance.get("public_digests", digests)
+            or sorted(digests) != sorted(provenance.get("public_manifest", digests))):
+        raise ValueError("public data differs from the source manifest")
+    contents["public_digests"] = digests
     rewritten = set(official.template_rewrites(root))
     for name in ("instruction.md", "tests", "solution"):
         base = root / name
@@ -477,7 +484,8 @@ def _prepared_inputs(root: Path) -> dict:
                 contents[rel] = None
             elif path.is_file():
                 if rel.as_posix() in rewritten:
-                    contents[rel] = "<rewritten by the sandbox-template preparation>"
+                    contents[rel] = re.sub(rb"(?m)^(FROM[ \t]+)[a-zA-Z0-9][a-zA-Z0-9._/@:-]*(?=[ \t]*$)",
+                                           rb"\1<base>", path.read_bytes(), count=1)
                     continue
                 with path.open("rb") as stream:
                     contents[rel] = hashlib.file_digest(stream, "sha256").digest()
