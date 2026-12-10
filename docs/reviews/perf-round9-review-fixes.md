@@ -9,3 +9,9 @@ Review baseline `9e1a018`. Both findings were fixed by hand with a regression te
 | P1 capped prepared review with two Harbor attempts multiplies the agent budget | Yes | see `git log` | `test_capped_review_runs_one_attempt` | `n_attempts` stayed 2 / forced to 1 | `apply_review_budget` sets `n_attempts = 1` and `n_concurrent_trials = 1` whenever the review cap binds; uncapped configs are untouched. |
 
 No config keys added or changed.
+
+## Round 10
+
+| Finding | Reproduced? | Test | Failed before / passes after | Notes |
+|---|---|---|---|---|
+| P1 capped prepared review with a dataset (or several tasks) resolves to several Harbor trials | Yes | `test_capped_review_rejects_multi_task_configs` | did not raise / raises config error | `check_review_agent` (called by both automatic and manual launch before reservation/send) rejects nonempty `datasets` or a task count other than one when the review cap binds; the item pauses on the config error, uncapped configs are unchanged. |
