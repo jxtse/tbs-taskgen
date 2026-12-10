@@ -456,3 +456,17 @@ def test_regate_recovers_named_base_ds4_runs(tmp_path, monkeypatch):
     assert [r["n"] for r in retained] == [1, 2, 3, 4]
     assert calib.ds4_plan(retained, P.cfg) == ("label", "easy", 0)
 
+
+
+@pytest.mark.parametrize("reward,expected", [(1, "pass"), (0, "infra")])
+def test_malformed_retry_time_settles_all_costs(tmp_path, reward, expected):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    first = _runs(P, iid)[0]
+    jd = _finish(jobs, first["job_name"], reward=1, cost=1)
+    path = _trial(jd, reward=reward, cost=2, name="retry") / "result.json"
+    write_json(path, dict(read_json(path), started_at="invalid"))
+    assert stages_b.poll_calibration(P, it)["action"] == "ingest"
+    settled = _runs(P, iid)[0]
+    assert (settled["outcome"], settled["cost_usd"]) == (expected, 3)

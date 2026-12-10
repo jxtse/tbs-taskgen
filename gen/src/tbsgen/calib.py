@@ -1679,12 +1679,16 @@ def final_trial(job_dir: Path, trials: list[dict], *, duration_matters=True) -> 
     for trial in trials:
         result = read_json(job_dir / trial["trial"] / "result.json", {})
         started = result.get("started_at") or (result.get("agent_execution") or {}).get("started_at")
-        if not started:
+        try:
+            if not isinstance(started, str):
+                raise ValueError("missing start time")
+            timestamp = datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError, OSError):
             # Older Harbor artifacts can lack chronology. Only use them if every
             # possible choice agrees on the outcome the planner consumes.
             final = trials
             break
-        attempts.append((datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp(), trial))
+        attempts.append((timestamp, trial))
     else:
         latest = max(time for time, _ in attempts)
         final = [trial for time, trial in attempts if time == latest]
