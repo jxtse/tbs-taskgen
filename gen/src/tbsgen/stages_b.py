@@ -2256,7 +2256,7 @@ def poll_calibration(P, it):
         if stage not in ("S9", "S9R") or not (it.state["status"] in ("waiting", "paused") or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
-        if (stage == "S9" and it.state["status"] == "waiting" and not P.cfg["calib"].get("allow_submit")
+        if (stage == "S9" and it.state["status"] in ("waiting", "paused") and not P.cfg["calib"].get("allow_submit")
                 and _teacher_policy_changed(P.cfg)):
             return _poll_frozen_teachers(P, it, runs)
         return _poll_job_runs(P, it, stage, runs)

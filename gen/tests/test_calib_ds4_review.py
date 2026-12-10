@@ -613,7 +613,8 @@ def test_old_teacher_reservation_after_policy_change(tmp_path, medium, waiting, 
     assert _settled(P, iid)[0][0] == 0
 
 
-def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True])
+def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch, paused):
     P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
     P.cfg["calib"]["ds4_teacher_early_stop"] = True
     for name in (iid, "zz-later"):
@@ -634,13 +635,26 @@ def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch):
                    ledger_call=P.ledger.reserve("opus", "S9", iid, True, reservation_key="sibling"))
     _finish(jobs, "sibling", cost=1.25)
     write_json(jobs / "sibling/config.json", {"agents": [{"model_name": "opus"}], "job_name": "sibling"})
+    if paused:
+        for rec in (bad, sibling):
+            rec.update(state="launched", remote_route=False)
+            P.ledger.reserve("opus", "S9", iid, True, reservation_key=rec["reservation_key"], send=True)
     write_json(it.p("calib/runs.json"), [bad, sibling])
     monkeypatch.setattr(P, "run", lambda **kw: None)
+    if paused:
+        it.finish("paused", "budget:daily_total")
     actions = watch_tick(P)["actions"]
     assert [(a["item"], a["action"]) for a in actions] == [(iid, "ingest_error"), ("zz-later", "reconciled")]
+    if paused:
+        [action] = watch_tick(P, only=[iid])["actions"]
+        assert action["action"] == "ingest_error" and action["job"] == iid
+        assert it.load().state["status"] == "paused" and it.state["reason"] == "budget:daily_total"
     assert P.ledger.settled_usd(sibling["ledger_call"], iid, "S9") == 1.25
     assert any(e["kind"] == "ingest_error" and e["job"] == iid for e in _events(P))
-    assert P.ledger.reserved_call(iid)
+    if paused:
+        assert P.ledger.job_was_sent(iid, "S9", iid, bad["ledger_call"])
+    else:
+        assert P.ledger.reserved_call(iid)
 
 
 def test_frozen_student_poll_skips_hash(tmp_path, monkeypatch):
