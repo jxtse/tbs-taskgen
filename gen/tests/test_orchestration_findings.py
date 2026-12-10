@@ -29,3 +29,9 @@ def test_missing_explicit_config(tmp_path, command):
 def test_layout_and_route_validation(settings):
     with pytest.raises(ValueError, match="layout|S5G"):
         load_config(overrides=settings)
+
+
+def test_reset_missing_item(tmp_path):
+    with pytest.raises(SystemExit, match="unknown item"):
+        cli.main(["reset", "--run", str(tmp_path), "--item", "missing", "--stage", "package"])
+    assert not (tmp_path / "items/missing").exists()

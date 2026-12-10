@@ -361,6 +361,8 @@ def main(argv=None):
             print(json.dumps(harbor_local.check(P.cfg, Path(a.run), P.store.item(i).dir)))
     elif a.cmd == "reset":
         it = P.store.item(a.item)
+        if not any(it.p(name).is_file() for name in ("state.json", "S1_candidate.json")):
+            sys.exit(f"unknown item: {a.item}")
         with it.operator_lock():
             it.state.setdefault("history", []).append(dict(stage=it.state["stage"], result="manual_reset", to=a.stage,
                                                           prev_status=it.state["status"], prev_reason=it.state.get("reason"),
