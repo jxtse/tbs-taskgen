@@ -461,3 +461,84 @@ def test_timeout_rebinds_retained_ds4_through_s10(tmp_path, monkeypatch):
     released = stages_b._live_release(P, it.item_id)
     assert [r["job_name"] for r in released["calib_runs"]] == [str(i) for i in range(6)]
     assert "rescored_pkg_sha" not in read_json(it.p("calib/runs.json"))[-1]
+
+
+@pytest.mark.parametrize("errors, official, status, prefix", [
+    (["check-task-absolute-path: instruction.md uses relative paths (should be absolute under /app): a.csv"],
+     True, "parked", "review:official_checks"),
+    (["check-task-absolute-path: instruction.md uses relative paths (should be absolute under /app): a.csv",
+      "missing tests/test.sh"], True, "dropped", "review:gate_failed"),
+    (["missing tests/test.sh"], False, "dropped", "review:gate_failed"),
+])
+def test_reviewed_task_failing_only_official_checks_is_parked_not_dropped(tmp_path, monkeypatch, errors, official,
+                                                                          status, prefix):
+    """A reviewed task whose rebuilt package fails only the official repository's static checks (a statement
+    written before the official layout, e.g. a quoted bare file name in an output example) is parked for repair;
+    any other package failure of a locked revision still drops it."""
+    pipeline, it, _ = _setup(tmp_path, "run_solution(900)", locked=True)
+    failures = [e for e in errors if e.startswith("check-")] if official else []
+    monkeypatch.setattr(package, "validate_pkg", lambda *a, **k: dict(
+        ok=False, errors=list(errors), warnings=[], run_solution_timeouts={}, official_failures=failures))
+    stages_b.pkg(pipeline, it)
+    assert it.state["status"] == status and it.state["reason"].startswith(prefix), it.state["reason"]
+
+
+def test_official_failure_does_not_hide_a_changed_locked_truth(tmp_path, monkeypatch):
+    """Codex review on #94: with an official-format failure present the locked-baseline check still runs, so a
+    revision that also changed the locked hidden truth is reported and dropped, not parked as a format problem."""
+    from tbsgen import review as review_mod
+    pipeline, it, _ = _setup(tmp_path, "run_solution(60)", locked=True)
+    it.state["locked_tree_sha"] = stages_b._locked_tree_sha(it.p("pkg"))
+    it.state["revision_data_hash"] = review_mod.pkg_data_hash(it.p("pkg"))
+    it.save()
+    it.p("runs/s7-1/detA/tests/truth/sample").write_text("2")          # the revision changed the locked truth
+    official_err = "check-task-absolute-path: instruction.md uses relative paths (should be absolute under /app): a.csv"
+    real = package.validate_pkg
+
+    def with_official_failure(*a, **k):
+        v = real(*a, **k)
+        return dict(v, ok=False, errors=[*v.get("errors", []), official_err],
+                    official_failures=[*v.get("official_failures", []), official_err])
+
+    monkeypatch.setattr(package, "validate_pkg", with_official_failure)
+    stages_b.pkg(pipeline, it)
+    assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed"), it.state["reason"]
+    assert any("locked reference" in e for e in read_json(it.p("PKG_check.json"))["errors"])
+
+
+def test_unknown_timeout_does_not_hide_a_changed_locked_truth(tmp_path):
+    """Codex re-review on #94: an unknown run_solution timeout is parkable, so the locked-baseline check must run with
+    it too; a changed hidden truth then drops the revision instead of parking it as a timeout problem."""
+    from tbsgen import review as review_mod
+    pipeline, it, _ = _setup(tmp_path, "run_solution(dynamic())", locked=True)
+    it.state["locked_tree_sha"] = stages_b._locked_tree_sha(it.p("pkg"))
+    it.state["revision_data_hash"] = review_mod.pkg_data_hash(it.p("pkg"))
+    it.save()
+    it.p("runs/s7-1/detA/tests/truth/sample").write_text("2")
+    stages_b.pkg(pipeline, it)
+    assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed"), it.state["reason"]
+    assert any("locked reference" in e for e in read_json(it.p("PKG_check.json"))["errors"])
+
+
+def test_only_format_checks_of_the_real_validator_are_parkable(tmp_path):
+    """Codex re-review on #94: parking is limited to statement/packaging-format checks.  With the real official
+    validator a bare file name in the statement is parkable; a grader that can write a reward of 2 is not."""
+    import test_official_layout as T
+    from tbsgen import official, official_ci
+    src = T.build_package(tmp_path / "src")
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(T.SPEC), thresholds=T.THRESHOLDS, item_id="item")
+    assert official_ci.run(out)["ok"], official_ci.run(out)["failures"]
+    ins = out / "instruction.md"
+    ins.write_text(ins.read_text().replace("\n\n", '\n\nExample: {"file": "series.csv"}\n\n', 1))
+    fails = official_ci.run(out)["failures"]
+    assert fails and all(f.startswith("check-task-absolute-path") for f in fails), fails
+    assert all(stages_b._official_format_only(f) for f in fails)
+    ins.write_text(ins.read_text().replace('Example: {"file": "series.csv"}\n\n', ""))
+    (official.tests_path(out) / "reward_hook.py").write_text(
+        f"# {official.canary(official.DEFAULTS)}\n"
+        'from pathlib import Path\nPath("/logs/verifier/reward.txt").write_text("2")\n')
+    fails = official_ci.run(out)["failures"]
+    assert fails and all(f.startswith("check-binary-reward") for f in fails), fails
+    assert not any(stages_b._official_format_only(f) for f in fails), fails
+    assert not stages_b._official_format_only("check-task-absolute-path: could not run (OSError: x)")

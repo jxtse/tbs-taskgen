@@ -965,7 +965,8 @@ def _validate_official(pkg: Path, cfg: dict | None = None) -> dict:
         if (Path(pkg) / gen_only).exists():
             errs.append(f"{gen_only}/ must not be packaged")
     return dict(ok=not missing and not errs, missing=missing, errors=errs, warnings=warnings,
-                run_solution_timeouts=check, checks=ci["checks"], layout="official")
+                run_solution_timeouts=check, checks=ci["checks"], layout="official",
+                official_failures=list(ci["failures"]))
 
 
 def network_errors(t: dict, mode: str) -> tuple[list, list]:

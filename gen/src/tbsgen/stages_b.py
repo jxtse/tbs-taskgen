@@ -880,7 +880,10 @@ def pkg(P, it):
             v = dict(v, ok=False, errors=list(v.get("errors") or []) + [f"targeting_leak: {tl[:3]}"])
     if it.state.get("prereview_pending"):
         return prereview_flow.finish_package(it, out, v)
-    if it.state.get("thresholds_locked") and (v["ok"] or v.get("run_solution_timeouts", {}).get("errors")):
+    official_failures = {e for e in (v.get("official_failures") or ()) if _official_format_only(e)}
+    if it.state.get("thresholds_locked"):
+        # every locked revision checks its baseline, whatever else failed: no parkable diagnostic (a verifier
+        # timeout, known or unknown, or an official format check) may hide a changed reference/hidden/truth
         why = _revision_pkg_problem(it, gate)
         if not why and locked_package and not it.state.get("locked_tree_sha"):
             why = "cannot verify the reviewed reference and hidden/truth trees"
@@ -891,9 +894,14 @@ def pkg(P, it):
     if not v["ok"]:
         raw = v.get("errors")
         errs = [str(x) for x in (raw if isinstance(raw, (list, tuple)) else []) if x]
+        official_only = bool(errs) and set(errs) <= official_failures
         if it.state.get("thresholds_locked") and not timeout_only:
-            # the package the review revision produced is broken: retry the revision (feedback) / drop
-            return _revision_retry(P, it, "package_invalid: " + "; ".join(errs)[:200])
+            # the package the review revision produced is broken: retry the revision (feedback) / drop.  A package
+            # that fails only the official repository's static checks (e.g. a statement written before the official
+            # layout quotes a bare file name) is a format problem, not a failed revision: park it for repair
+            # instead of dropping a reviewed task.
+            return _revision_retry(P, it, "package_invalid: " + "; ".join(errs)[:200],
+                                   exhausted="parked" if official_only else "dropped")
         return it.finish("parked", "package_invalid")
     repaired = v.get("verifier_timeout_fix")
     if repaired or it.state.get("requires_formal_review_sha"):
@@ -2742,7 +2750,18 @@ def withdraw(P, item_id: str, reason: str) -> bool:
     return True
 
 
-def _revision_retry(P, it, why: str):
+# Official static checks whose failure is a statement / packaging-format problem a person can repair without
+# touching the task's science: parking (not dropping) a reviewed task is limited to these.  Semantic checks (reward
+# range, verifier wiring, network, resources, ...) and any check that could not run keep the normal retry/drop.
+OFFICIAL_FORMAT_CHECKS = ("check-task-absolute-path", "check-instruction-suffix", "check-task-readme", "check-canary")
+
+
+def _official_format_only(error: str) -> bool:
+    name, _, msg = str(error).partition(": ")
+    return name in OFFICIAL_FORMAT_CHECKS and not msg.startswith("could not run")
+
+
+def _revision_retry(P, it, why: str, exhausted: str = "dropped"):
     """A review revision failed to clear a locked-threshold gate (S6B reference / S7 gate / PKG checks): retry the
     revision with the failure fed back while revision rounds remain; otherwise drop the item.  review.allow_human
     (off by default) restores the old operator park instead."""
@@ -2757,6 +2776,8 @@ def _revision_retry(P, it, why: str):
         it.state["revision_feedback"] = str(why)[:2000]
         it.state["repair_from"] = f"review:r{rnd}"
         return it.goto("S8", f"review revision retry: {why[:160]}")
+    if exhausted == "parked":
+        return finish_job_stage(P, it, "parked", f"review:official_checks ({why[:300]})")
     return finish_job_stage(P, it, "dropped", f"review:gate_failed ({why[:300]})")
 
 
