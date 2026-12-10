@@ -265,6 +265,50 @@ If the controller never captured the mapping, `--synced --remote-task PATH` rest
 task path. This also works when the item is still waiting after the watcher reported a job identity mismatch.
 `regate` requires all calibration and review runs for the item to be closed.
 
+## Automatic retry
+
+Transient failures are retried without an operator. `Pipeline.run` sweeps the run directory before each pass (at
+most once per `retry.sweep_interval_s`, default 300), and `tbsgen retry --run DIR [--dry-run] [--only ID,..]`
+forces one sweep now. A sweep takes each item's step lock, reloads its state, skips items whose job is still
+running and leaves deterministic failures and operator decisions alone.
+
+Each failure kind is a class with a match (status + stage + reason pattern), an action, a backoff schedule, an
+attempt budget and a cost kind:
+
+| Class | Match | Action | Attempts | Cost |
+|---|---|---|---|---|
+| `calib_prepare` | S9 waiting `calib blocked: prepare_command failed` | `reprepare`: move the failed `calib/prepare*.json` aside so the hook runs again, then re-activate | 3 (600, 1800, 7200 s) | free |
+| `review_infra` | S9R parked `review:infra (...)` | `resume`: re-activate S9R and reopen the round's infra review runs | 2 (1800, 7200 s) | paid |
+| `model_error` | S5/S6A/S6M/S6C/S8 parked `model_error:<stage>:{server,stream,network,overload,rate,empty}` | `reactivate` the same stage | 4 (600, 1800, 7200, 21600 s) | paid |
+| `code_launch` | S4c/S5G paused `code:<stage>:launch_failed` | `resume` the paused stage (nothing ran, a fresh launch is safe) | 3 (600, 1800, 7200 s) | paid |
+| `code_fetch` | S3c paused `code:fetch:*` | `resume` | 2 (1800, 7200 s) | free |
+| `code_host` | S3b paused `code:code_host_unavailable` | `resume` | 3 (600, 3600, 21600 s) | free |
+
+Known but not retried here: `fulltext_unavailable` (the S3 queue and `tbsgen fetch` own it) and
+`remote_unknown: <job>` (reconciled by `run` for S4c/S5G and by `tbsgen calib watch` / `calib resolve-remote`
+for S9/S9R). Never retried: `budget:*`, `diversity:*`, `label:*`, `gates:*`, `repair_limit*`,
+`review:{drop,human,invalid}`, `spec_invalid`, `item_*_usd_cap`, `s5g_budget_exhausted`, `parked:*`,
+`blocklist:*`, `code:config:*`. A reason no class matches is left exactly as it is.
+
+Counters live in `state.json` under `auto_retry[<class>]` (`n`, `first_at`, `last_at`, `next_at`, `last_reason`,
+`stage`) and reset when the item reaches another stage. After the attempt budget, or when the same normalised
+reason (digits, ids and paths stripped) comes back the same number of times, the item is parked once with
+`auto_retry_exhausted:<class>: <original reason>`; `tbsgen resume --reason auto_retry_exhausted:` and a new failure
+start the class over. Events `auto_retry` and `auto_retry_exhausted` record every attempt, and
+`tbsgen status` / `tbsgen report` show the waiting and exhausted counts plus the paid retries used today.
+
+Config keys under `[retry]`: `enabled` (default `true`, a global kill switch), `sweep_interval_s` (300),
+`max_paid_per_day` (50, the daily cap on attempts that spend model money; free classes are not capped) and
+`classes`, per-class overrides:
+
+```toml
+[retry]
+sweep_interval_s = 300
+max_paid_per_day = 50
+[retry.classes.model_error]
+max_attempts = 2                     # or enabled = false, backoff = [600, 3600]
+```
+
 ### 多进程运行
 
 在同一控制机上，让所有 worker 使用相同的 run 目录和配置。以下示例在已安装 `tbsgen` 的环境中运行：
@@ -337,6 +381,60 @@ max_concurrent_jobs_by_who = { teacher = 2 }
 `tbsgen status --run "$run_dir" --config "$cfg"` 显示窗口用量；额度充足时用 `resume --reason budget:window:`
 恢复相应条目。`tbsgen report --run "$run_dir" --throughput --days 7` 从条目历史统计近七天各阶段按原因
 累计的等待小时、按运行中状态持续时间估算的平均并发数、每日发布数和到达各阶段的去重条目数。省略 `--days` 可查看整个 run。
+
+## Concurrency
+
+One cap per model route, shared by every stage and every worker process of a run. A *pool* counts the running
+Harbor jobs routed to it — S4c runnability, S5G authoring, S9 students (`glm`) and teachers, S9R reviews — regardless
+of which stage or process started them. That makes the real limit (the capacity of one model upstream) a single number:
+
+```toml
+[concurrency.pools.opus]              # S5G authoring + S9 teacher + S9R review: one Opus relay
+cap = 4                               # running jobs in this pool (0 = unlimited)
+reserve = { teacher = 1, review = 1 } # keep up to 1 slot for each: authoring may use cap - unused reserves
+
+[concurrency.pools.deepseek]          # S4c runnability + S9 students: effectively unlimited
+cap = 0
+
+[concurrency.routes]
+S4c = "deepseek"
+S5G = "opus"
+"S9:glm" = "deepseek"                 # role-level keys for S9 (the student)
+"S9:teacher" = "opus"
+S9R = "opus"
+```
+
+Raising Opus concurrency is changing one number: `cap = 8` above. No per-stage key has to be touched.
+
+Semantics:
+
+- **One budget.** A job is routed by `[concurrency.routes]` (`S4c`, `S5G`, `S9:<role>`, `S9R`); the pool counts every
+  running job routed to it, across all workers. Occupancy is read from the same on-disk job records the stages use
+  (`<item>/S4c/run.json`, `<item>/S5G/run.json`, `<item>/calib/runs.json`, `<item>/review/runs.json`).
+- **Reserves.** `reserve = { teacher = 1, review = 1 }` keeps those roles' unused slots out of the shared part: a
+  job may start while `used + 1 <= cap - sum(unused reserves)`, and a reserved role may always start while it is
+  below its own reserve. Reserves are a floor for the named role, never a private maximum (an idle teacher slot is
+  still available to the others), and a pool that reserves more than its `cap` logs one
+  `concurrency_pool_over_reserved` event.
+- **No preemption.** Lowering a `cap` (config or `limits.override.toml`) never stops a running job; admission simply
+  waits until occupancy falls below the new cap.
+- **One lock per pool.** Admission and the job-record write happen under one flock (`<run>/.pool-<name>.lock`), inside
+  the existing item lock, so two workers can never both take the last slot. A queued item stays `waiting` with reason
+  `queued: pool <name> full (used/cap, reserved for …)` and is retried by the next pass.
+- **Backward compatible.** Without a `[concurrency]` section the older keys (`code.max_concurrent_agent_jobs`,
+  `code.agent_job_caps`, `calib.max_concurrent_jobs`, `calib.max_concurrent_jobs_by_who`) behave exactly as before.
+  When the section is present it replaces them; a run that still sets both logs one
+  `concurrency_legacy_caps_ignored` event.
+
+`tbsgen status` prints a `pools` table (used / cap, used by role, reserves, items queued) and the daily report has a
+`## 并发池` section. `tbsgen run --loop` and `calib watch` re-read `<run>/limits.override.toml` every pass, so the cap
+can be widened for a night profile without a restart:
+
+```toml
+[concurrency.pools.opus]
+cap = 8
+reserve = { teacher = 2 }
+```
 
 ## Configuration
 

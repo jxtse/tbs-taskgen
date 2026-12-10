@@ -182,10 +182,9 @@ reference / mid / naive 实测中成立（`difficulty.preferred_problem`），�
   超出时条目暂停 `budget:daily_s5g_papers`，次日 `tbsgen resume --reason budget:daily` 恢复（驱动跨日时执行）。持久化启动意图时计入当天名额；确认首次作业未启动时退回名额。
   设了单篇上限时，作业在账本里按整份额度预留（成本未知时不会少算），恢复时沿用同一预留额。准入检查、预留和启动在 run 级锁
   `.agent-slots.lock` 下完成。
-- `code.max_concurrent_agent_jobs`：同时运行的 S4c + S5G 作业上限；满时条目 waiting（`queued: agent slots full`），
-  下一轮自动重试。
-- `code.agent_job_caps`（如 `{S4c = 10}`）：给某个阶段单设上限。该阶段只按自己的在跑作业计数，并退出共享的
-  `max_concurrent_agent_jobs` 池（S4c 改走另一条模型路由时，S5G 的 Opus 名额不再被 S4c 占用）。
+- `code.max_concurrent_agent_jobs` / `code.agent_job_caps`、`calib.max_concurrent_jobs` /
+  `calib.max_concurrent_jobs_by_who`：旧的分散上限。未配置 `[concurrency]` 时行为与以前完全一致；配置后由
+  provider 池取代（同一条模型线路的并发只写一个数），见根目录 README 的 `Concurrency` 一节。
 - S4c 单独换模型：`code.runnability_model`（如 `"deepseek-flash"`）、`code.runnability_env`（agent 环境变量覆盖，
   如 `{ANTHROPIC_BASE_URL = "http://<relay>"}`，优先于启动器进程环境）、`code.runnability_effort`、
   `code.runnability_cli_budget = false`（Claude Code 的价格表不认识非 Anthropic 模型时不传 `--max-budget-usd`；

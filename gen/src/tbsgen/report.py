@@ -122,6 +122,12 @@ def daily_report(P, day: str | None = None) -> Path:
              "## 条目状态", "", "| 状态 | 数 |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(st["by_status"].items())]
     lines += ["", f"待人工核实的远端作业（remote_unknown）：{st['remote_unknown']}"]
+    rt = st.get("retry") or {}
+    if rt.get("waiting") or rt.get("exhausted"):
+        lines += ["", "## 自动重试（retry.py）", ""]
+        lines += [f"- 等待自动重试：{k} {v}" for k, v in sorted(rt.get("waiting", {}).items())] or ["- 等待自动重试：无"]
+        lines += [f"- 已放弃（需人工）：{k} {v}" for k, v in sorted(rt.get("exhausted", {}).items())] or ["- 已放弃：无"]
+        lines.append(f"- 今日已用的付费重试：{rt.get('paid_today', 0)}")
     lines += ["", "## 当前阶段 × 状态", "", "| 阶段/状态 | 数 |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(st["by_stage"].items())]
     lines += ["", "## 丢弃 / 暂停 / 暂存原因", "", "| 原因 | 数 |", "|---|---|"]
@@ -138,6 +144,13 @@ def daily_report(P, day: str | None = None) -> Path:
               "价格为占位值（config.py models.prices），以实际账单为准。"]
     lines += ["", "## 熔断"]
     lines += [f"- {x['model']}: {x['reason']}" for x in led["breakers_open"]] or ["- 无"]
+    if st.get("pools"):                     # [concurrency]: per-pool usage
+        lines += ["", "## 并发池", "", "| 池 | 已用/上限 | 按角色 | 预留 | 排队 |", "|---|---|---|---|---|"]
+        for name, pool in sorted(st["pools"].items()):
+            cap = pool["cap"] or "∞"
+            by = ", ".join(f"{role} {n}" for role, n in sorted(pool["by_role"].items())) or "–"
+            reserve = ", ".join(f"{role} {n}" for role, n in sorted(pool["reserve"].items())) or "–"
+            lines.append(f"| {name} | {pool['used']}/{cap} | {by} | {reserve} | {pool['queued']} |")
     lines += ["", "## 待人工提交的校准与审核作业"]
     commands = []
     for it in P.store.items():
