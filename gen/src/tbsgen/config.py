@@ -409,8 +409,10 @@ DEFAULTS: dict[str, Any] = {
         # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
         # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
         "spec_repair": True,
+        # Stage verified setup and Dockerfile lint for S5G image authors.
+        "image_lint_contract": False,
         # Lightweight single-call Dockerfile lint repair on S6I lint failures before triggering full S5G re-authoring.
-        "dockerfile_lint_repair": True,
+        "dockerfile_lint_repair": False,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup

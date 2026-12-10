@@ -785,8 +785,9 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                                               kind=kind)
             extra = dict(budget=dict(timeout_s=timeout_s, max_usd=max_usd), est_usd=est_usd)
             if kind == "S5G":
-                from .prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION
-                extra["prompt_version"] = CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION
+                from .prompts_code import author_prompt_version
+                extra["prompt_version"] = author_prompt_version(
+                    images, codegate.ccfg(P.cfg).get("image_lint_contract", False))
                 if images:
                     extra["image_outputs"] = True
             if rnd is not None:
@@ -1229,6 +1230,9 @@ def _s5g(P, it):
     hkind = difficulty.round_kind(it) if hround else None
     images = taskimage.author_images(P.cfg, it.state)
     prompt = S5G_AUTHOR if images else LEGACY_AUTHOR
+    if images and c.get("image_lint_contract", False):
+        from .prompts_code import IMAGE_LINT_SECTION
+        prompt += IMAGE_LINT_SECTION
     instruction = prompt.format(item=it.item_id, minutes=int(tmo // 60), forms=P.cfg["spec"]["allowed_forms"],
                                     hours_lo=lo, hours_hi=hi)
     if images:
@@ -1518,7 +1522,7 @@ def _image_failure(P, it, result):
             return it.finish("parked", "parked:infra")
         delay = (600, 1800, 3600)[min(n, 3) - 1]
         return it.finish("waiting", f"S6I:infra:{gate}", retry_at=time.time() + delay)
-    if (gate == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", True)
+    if (gate == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
             and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
         it.state["dockerfile_lint_repaired"] = True
         it.save()

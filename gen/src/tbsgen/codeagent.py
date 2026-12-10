@@ -348,6 +348,17 @@ COPY work /work
 RUN mkdir -p /app/out /logs/verifier && chmod -R a+rwX /work /app
 """
 
+IMAGE_LINT_CHECK = r"""        linter = Path("/work/contract/lint_image.py")
+        if not bad_dirs and (env / "Dockerfile").is_file() and linter.is_file():
+            cmd = [sys.executable, str(linter), str(env)]
+            if spec.is_file():
+                cmd.append(str(spec))
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                msg = (r.stdout or r.stderr or "lint_image.py failed").strip()
+                problems.append("task/environment/Dockerfile failed /work/contract/lint_image.py:\n" + msg[:1500])"""
+
+
 STOP_HOOK_SCRIPT = r"""#!/usr/bin/env python3
 # Claude Code Stop hook for S5G authoring jobs: run spec + deliverable preflight before exiting so a small
 # schema or environment lint mistake is fixed in 1 hot-cache turn instead of dropping a $7+ authoring job.
@@ -397,16 +408,7 @@ def main():
         bad_dirs = [p.name for p in env.iterdir() if p.is_dir()]
         if bad_dirs:
             problems.append("Remove subdirectories from /app/out/task/environment/ before finishing: " + ", ".join(sorted(bad_dirs)))
-        linter = Path("/work/contract/lint_image.py")
-        if not bad_dirs and (env / "Dockerfile").is_file() and linter.is_file():
-            cmd = [sys.executable, str(linter), str(env)]
-            if spec.is_file():
-                cmd.append(str(spec))
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                msg = (r.stdout or r.stderr or "lint_image.py failed").strip()
-                problems.append("task/environment/Dockerfile failed /work/contract/lint_image.py:\n" + msg[:1500])
-
+{lint_check}
     self_check = Path("/work/contract/self_check.py")
     task_dir = out / "task"
     if task_dir.is_dir() and self_check.is_file():
@@ -499,7 +501,9 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
     hook_setup = ""
     if kind == "S5G" and (out / "environment" / "work" / "contract" / "check_spec.py").is_file():
         hook_script = out / "environment" / "work" / "contract" / "stop_check.py"
-        hook_script.write_text(STOP_HOOK_SCRIPT.format(need=json.dumps(need), image_outputs=repr(bool(image_outputs))))
+        lint = image_outputs and _c(cfg).get("image_lint_contract", False)
+        hook_script.write_text(STOP_HOOK_SCRIPT.format(need=json.dumps(need), image_outputs=repr(bool(image_outputs)),
+                                                      lint_check=IMAGE_LINT_CHECK + "\n" if lint else ""))
         hook_script.chmod(0o755)
         (out / "environment" / "work" / "contract" / "claude-stop-settings.json").write_text(CLAUDE_STOP_SETTINGS)
         hook_setup = ("RUN mkdir -p /app/.claude /root/.claude && "
@@ -1056,8 +1060,6 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         shutil.copy(it.p("S4c") / "HOWTO.md", work / "HOWTO.md")
         if (it.p("S4c") / "runnability.json").exists():
             shutil.copy(it.p("S4c") / "runnability.json", work / "runnability.json")
-    if (it.p("S4c") / "setup.sh").is_file():
-        shutil.copy(it.p("S4c") / "setup.sh", work / "setup.sh")
     if with_contract:
         _stage_difficulty(cfg, it, work)
     if with_contract:
@@ -1072,14 +1074,17 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         from .runner import metrics_template
         (work / "contract" / "_metrics_template.py").write_text(metrics_template(images))
         # the same spec check S5G applies to the result, runnable by the agent before it finishes
-        from .prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION
+        from .prompts_code import author_prompt_version
+        lint = images and _c(cfg).get("image_lint_contract", False)
         from .spec import spec_checker_script
         (work / "contract" / "check_spec.py").write_text(spec_checker_script(
-            cfg["spec"]["allowed_forms"], CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION, images))
+            cfg["spec"]["allowed_forms"], author_prompt_version(images, lint), images))
         # the lessons' mechanical rules (verifier safety, statement limits, exploit count); S7 runs the same code
         from .lessons import self_check_script
         (work / "contract" / "self_check.py").write_text(self_check_script())
-        if images:
+        if lint:
+            if it.p("S4c/setup.sh").is_file():
+                shutil.copy(it.p("S4c/setup.sh"), work / "setup.sh")
             from .taskimage import dockerfile_lint_script
             (work / "contract" / "lint_image.py").write_text(dockerfile_lint_script())
     return dict(work=str(work))

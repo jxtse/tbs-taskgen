@@ -174,15 +174,26 @@ last edit of spec.json (and after any Dockerfile change), fix every reported err
   than printing the entire paper at once.
 - Batch related inspection or validation commands into one Bash call to minimize round-trips, and avoid single
   blocking commands longer than ~4 minutes where possible so prompt cache stays warm.
-- If `/work/setup.sh` exists (from S4c runnability), inspect and reuse its verified system/Python package versions
-  instead of rediscovering dependencies from scratch.
-- If delivering `task/environment/Dockerfile`, run `python3 /work/contract/lint_image.py /app/out/task/environment /app/out/_spec/spec.json`
-  and fix every reported error before finishing.
 """
 # what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
 _LESSONS = __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
 S5G_AUTHOR += _LESSONS
 LEGACY_AUTHOR += _LESSONS          # the authoring job without task images (taskimage.enabled = false) gets them too
+
+IMAGE_LINT_SECTION = """
+## Image dependency setup and lint
+- If `/work/setup.sh` exists (from S4c runnability), inspect and reuse its verified system/Python package versions
+  instead of rediscovering dependencies from scratch.
+- If delivering `task/environment/Dockerfile`, run `python3 /work/contract/lint_image.py /app/out/task/environment /app/out/_spec/spec.json`
+  and fix every reported error before finishing.
+"""
+
+
+def author_prompt_version(images, lint_contract):
+    if images and lint_contract:
+        return "cg-v10.1-image-lint"
+    return CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION
+
 
 # appended to S5G_AUTHOR when difficulty.profile_path is set (difficulty.py)
 S5G_DIFFICULTY = """

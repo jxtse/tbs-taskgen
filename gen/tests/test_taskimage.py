@@ -1006,3 +1006,32 @@ def test_claimed_job_reconciles_before_image_restoration(tmp_path, monkeypatch, 
     assert read()["state"] == "remote_unknown"
     assert it.load().state["reason"] == f"remote_unknown: {original['job_name']}"
     assert read()["ledger_call"] == original["ledger_call"]
+
+
+@pytest.mark.parametrize("stage,images,enabled", [
+    ("S5G", True, None), ("S5G", True, True), ("S5G", False, True), ("S4c", True, True)])
+def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enabled):
+    from tbsgen.prompts_code import LEGACY_AUTHOR, S5G_AUTHOR
+    P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage=stage)
+    P.cfg["taskimage"]["enabled"] = images
+    if enabled is not None:
+        P.cfg["code"]["image_lint_contract"] = enabled
+    it.p("S4c").mkdir(exist_ok=True)
+    it.p("S4c/setup.sh").write_text("install")
+    P.step(it)
+    rec = read_json(it.p(stage, "run.json"))
+    task = Path(rec["task"])
+    work = task / "environment/work"
+    active = bool(stage == "S5G" and images and enabled)
+    assert (work / "setup.sh").exists() == active
+    assert (work / "contract/lint_image.py").exists() == active
+    hook = work / "contract/stop_check.py"
+    assert ("lint_image.py" in (hook.read_text() if hook.exists() else "")) == active
+    assert ("/work/contract/lint_image.py" in (task / "instruction.md").read_text()) == active
+    if stage == "S5G" and images:
+        assert rec["prompt_version"] == ("cg-v10.1-image-lint" if active else "cg-v10-lessons-v1")
+    assert hashlib.sha256(S5G_AUTHOR.encode()).hexdigest() == "4ace0afc54875ee80b4bc53549b787a0abc30256ec3e1e941c3cfc66aa875e95"
+    assert hashlib.sha256(LEGACY_AUTHOR.encode()).hexdigest() == "54d3363b6838609fe823aa143d512f7b4be4f598fedaa0c58d0b2aab91594b91"
+    from tbsgen.prompts_code import IMAGE_LINT_SECTION
+    assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "02d1975e993285c50aaed41c53f7532de7c41efb2dca20ee18f6167ada203a5e"
+    assert load_config()["code"]["dockerfile_lint_repair"] is False

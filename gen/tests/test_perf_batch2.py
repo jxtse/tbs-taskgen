@@ -123,7 +123,7 @@ def test_s4c_setup_sh_staged_and_stop_hook_dockerfile_lint(tmp_path):
     cfg = load_config(None, {
         "run": {"root": str(tmp_path / "run")},
         "taskimage": {"enabled": True},
-        "code": {"host": "tbs-local", "remote_root": "/tmp/code"},
+        "code": {"host": "tbs-local", "remote_root": "/tmp/code", "image_lint_contract": True},
     })
     P = Pipeline(cfg, clients={})
     it = P.store.item("doi-setup")
@@ -151,7 +151,8 @@ def test_s4c_setup_sh_staged_and_stop_hook_dockerfile_lint(tmp_path):
     (out_dir / "_spec" / "spec.json").write_text(json.dumps({"image": {"base": "python:3.11-slim"}}))
     (env_dir / "Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
 
-    hook_src = codeagent.STOP_HOOK_SCRIPT.format(need=json.dumps([]), image_outputs="True")
+    hook_src = codeagent.STOP_HOOK_SCRIPT.format(need=json.dumps([]), image_outputs="True",
+                                                 lint_check=codeagent.IMAGE_LINT_CHECK + "\n")
     hook_src = hook_src.replace('Path("/app/out")', f'Path({str(out_dir)!r})')
     hook_src = hook_src.replace('Path("/work/contract/lint_image.py")', f'Path({str(linter)!r})')
     hook_src = hook_src.replace('Path("/work/contract/check_spec.py")', f'Path({str(tmp_path / "no_spec.py")!r})')
