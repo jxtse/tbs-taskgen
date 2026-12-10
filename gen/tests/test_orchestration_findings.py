@@ -35,3 +35,10 @@ def test_reset_missing_item(tmp_path):
     with pytest.raises(SystemExit, match="unknown item"):
         cli.main(["reset", "--run", str(tmp_path), "--item", "missing", "--stage", "package"])
     assert not (tmp_path / "items/missing").exists()
+
+
+@pytest.mark.parametrize("selector", [",", "phase:no-such-phase"])
+def test_resume_invalid_filter(tmp_path, selector):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["resume", "--run", str(tmp_path), "--stage", selector])
+    assert exc.value.code == 2

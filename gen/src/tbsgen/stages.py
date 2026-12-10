@@ -152,7 +152,10 @@ def module_of_optional(internal_id: str) -> Module | None:
 def _lookup(name: str) -> "Module | Phase | str":
     key = str(name).strip()
     if key.startswith("phase:"):
-        return _PHASE_BY_NAME[key[len("phase:"):].strip().lower()]
+        phase = _PHASE_BY_NAME.get(key[len("phase:"):].strip().lower())
+        if phase is None:
+            raise ValueError(f"unknown phase: {name!r}")
+        return phase
     lowered = key.lower()
     module = (_MODULE_BY_NAME.get(lowered) or _MODULE_BY_NUMBER.get(lowered)
               or (_MODULE_BY_NUMBER.get(lowered.zfill(2)) if lowered.isdigit() else None))

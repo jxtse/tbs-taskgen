@@ -266,7 +266,8 @@ def test_cli_resume_stage_expands_module_names():
     assert cli._stage_ids_arg("calibrate") == ["S9"]
     assert cli._stage_ids_arg("screen") == ["S2a", "S2"]
     assert cli._stage_ids_arg("S9,S9R") == ["S9", "S9R"]
-    assert cli._stage_ids_arg("") == []
+    with pytest.raises(argparse.ArgumentTypeError, match="empty stage filter"):
+        cli._stage_ids_arg("")
 
 
 # ------------------------------------------------------------------------------- status / report presentation

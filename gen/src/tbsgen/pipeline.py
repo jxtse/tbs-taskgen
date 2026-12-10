@@ -94,6 +94,8 @@ def stage_name_ids(value: str) -> list[str]:
         if not _known(name):
             raise ValueError(f"unknown stage or module: {name!r}")
         out.extend(sorted(registry.ids_of(name), key=registry.order_key))
+    if not out:
+        raise ValueError("empty stage filter")
     return out
 
 
