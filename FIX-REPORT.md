@@ -25,3 +25,26 @@ cd gen && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=src timeout 1750 /
 ```
 
 `2031 passed, 61 skipped in 325.91s (0:05:25)`
+
+## Round 2
+
+All six P1 and four P2 findings reproduced on `686e8e2`. The first ten regressions ran together before the production edits. A second P1-2 regression exercised PKG routing against the same starting source. The failing pytest output is in [.tmp/r2/red.log](.tmp/r2/red.log) and [.tmp/r2/12-stage.red](.tmp/r2/12-stage.red). The combined targeted rerun reported [11 passed in 1.73s](.tmp/r2/green.log).
+
+| Finding | Reproduced? | Fix commit | Regression test in `gen/tests` | Before → after |
+|---|---|---|---|---|
+| P1-1 · Nested public filenames | Yes | `ba901ed` | `test_nested_public_manifest_order` | The inventory placed `a/x.csv` before `a.csv` → S7 and PKG agree on relative POSIX string order. |
+| P1-2 · Public input identity | Yes | `7d44796` | `test_public_manifest_binds_bytes`, `test_pkg_regates_changed_approved_input` | A same-name replacement passed validation and PKG advanced to S9 → PKG checks the passing environment hash and returns to S7 on drift. Assembly and validation check per-file SHA-256 digests. |
+| P1-3 · Passing report currency | Yes | `e6524e5` | `test_pre_threshold_gate_report_is_stale` | A v2 pass was current → v3 makes that pass eligible for the existing regate migration. Updated the existing policy-version test’s explicit v2 expectation to v3 and retained its v1 rejection assertion. |
+| P1-4 · Stale verifier after remeasurement | Yes | `c478dbd` | `test_remeasured_threshold_requests_verifier` | A changed bound left regeneration unset → unlocked S6B persists the regeneration request before replacing the old threshold signature. |
+| P1-5 · Baseline threshold identity | Yes | `1696031` | `test_baseline_thresholds_on_second_seed` | A different mid-arm threshold on seed two escaped the gate → S7 checks every arm, requires complete reference coverage and allows other arms to stop early. |
+| P1-6 · Official verifier fixtures | Yes | `a0c9226` | `test_official_fixture_bytes` | Official conversion inserted a comment into a label file → the verifier image, review image and staged host tests restore the archived fixture bytes. |
+| P2-1 · Explicit resume after relay outage | Yes | `571b38f` | `test_resume_no_model_allowance` | Explicit resume left the item parked → resume records the current job count as the start of a fresh allowance. The historical list and automatic cap are preserved. |
+| P2-2 · Nested verifier lint | Yes | `d966ad2` | `test_nested_authored_verifier_lint` | A nested helper produced no S3 finding → lint scans the authored Python inventory and identifies `criteria/helper.py`. |
+| P2-3 · Long archive member names | Yes | `e6bfcc1` | `test_long_public_archive_member` | A 101-byte basename raised `ValueError: name is too long` → normalized PAX archives preserve the name and exact contents. |
+| P2-4 · Interrupted accepted patch | Yes | `9419ac8` | `test_resume_accepted_environment_patch` | Restart at the round limit dropped the item before applying the accepted edit → S8 replays the archived writes, invalidates the receipt and reaches S6I after one model call. |
+
+An earlier full run exposed a standalone self-check import error. The P2-2 commit includes the correction. Two concurrency deadline cases also failed in that run and passed on isolated rerun. The final full run used the requested pytest selection, repository-local TMPDIR and an inherited network filter.
+
+Final full suite · [pytest output](.tmp/r2/final-head.log)
+
+`2042 passed, 61 skipped in 299.49s (0:04:59)`
