@@ -355,9 +355,11 @@ def test_s4c_runnable_then_s5g(tmp_path, monkeypatch):
     assert read_json(task / "environment" / "work" / ".tbsgen-remote-repo") == {"repo_dir": "/r/x/repo", "pin": "abc"}
     assert "/work/repo.PIN" in (task / "environment" / "Dockerfile").read_text()
     assert not (task / "environment" / "work" / "repo").exists()      # never copied off the build host
+    it.p("S4c", "setup.sh").write_text("old install")
     P.run(max_steps=2, until="S4c")
     st = P.store.item(it.item_id).state
     assert st["stage"] == "S5G", st
+    assert not it.p("S4c", "setup.sh").exists()
     assert read_json(it.p("S4c_runnability.json"))["cost_usd"] == 3.5
     with P.ledger._db() as db:
         rows = db.execute("SELECT stage, usd, status FROM calls WHERE item=?", (it.item_id,)).fetchall()

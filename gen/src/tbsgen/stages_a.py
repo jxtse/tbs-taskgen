@@ -1082,7 +1082,7 @@ def _s4c(P, it):
     out = codeagent.deliverable(rec)
     res = None
     if out:
-        for f in ("runnability.json", "HOWTO.md", "setup.sh"):
+        for f in ("runnability.json", "HOWTO.md"):
             body = codeagent.safe_read(out / f, root=Path(rec["trial"]))
             if body is not None:
                 it.p("S4c", f).write_text(body)
@@ -1127,6 +1127,11 @@ def _s4c(P, it):
                   "needs_mathematica": "code_needs_commercial_license",
                   "matlab_octave_incompatible": "code_matlab_octave_incompatible"}.get(why, "code_not_runnable")
         return it.finish("dropped", reason, detail=why)
+    setup = codeagent.safe_read(out / "setup.sh", root=Path(rec["trial"]))
+    if setup is None:
+        it.p("S4c", "setup.sh").unlink(missing_ok=True)
+    else:
+        it.p("S4c", "setup.sh").write_text(setup)
     it.advance("S4c", "S5G" if codegate.ccfg(P.cfg).get("authoring", "agent") == "agent" else "S5",
                language=res.get("language"), seconds=res.get("seconds"))
 
