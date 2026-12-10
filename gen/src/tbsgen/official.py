@@ -831,7 +831,8 @@ def agent_files(recipe: str, requirements: str | None, st: dict,
     the canary header, a public base without a platform pin, the pinned stack installed from a manifest (the
     source recipe's own install run when it has one), no test tooling (it moves to the verifier image), the
     environment variables of the source task, and the data copy stated once at the end.  `task_recipe` is the
-    package's source task recipe: when the package itself only names a prebuilt image, the stack is read there."""
+    package's source task recipe: when the package itself only names a prebuilt image, the stack is read there.
+    Apt package version pins are stripped because the official Dockerfile check rejects them."""
     base = _from_line(recipe)
     if not base:
         raise ValueError("environment/Dockerfile has no FROM line")
