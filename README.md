@@ -265,6 +265,50 @@ If the controller never captured the mapping, `--synced --remote-task PATH` rest
 task path. This also works when the item is still waiting after the watcher reported a job identity mismatch.
 `regate` requires all calibration and review runs for the item to be closed.
 
+## Automatic retry
+
+Transient failures are retried without an operator. `Pipeline.run` sweeps the run directory before each pass (at
+most once per `retry.sweep_interval_s`, default 300), and `tbsgen retry --run DIR [--dry-run] [--only ID,..]`
+forces one sweep now. A sweep takes each item's step lock, reloads its state, skips items whose job is still
+running and leaves deterministic failures and operator decisions alone.
+
+Each failure kind is a class with a match (status + stage + reason pattern), an action, a backoff schedule, an
+attempt budget and a cost kind:
+
+| Class | Match | Action | Attempts | Cost |
+|---|---|---|---|---|
+| `calib_prepare` | S9 waiting `calib blocked: prepare_command failed` | `reprepare`: move the failed `calib/prepare*.json` aside so the hook runs again, then re-activate | 3 (600, 1800, 7200 s) | free |
+| `review_infra` | S9R parked `review:infra (...)` | `resume`: re-activate S9R and reopen the round's infra review runs | 2 (1800, 7200 s) | paid |
+| `model_error` | S5/S6A/S6M/S6C/S8 parked `model_error:<stage>:{server,stream,network,overload,rate,empty}` | `reactivate` the same stage | 4 (600, 1800, 7200, 21600 s) | paid |
+| `code_launch` | S4c/S5G paused `code:<stage>:launch_failed` | `resume` the paused stage (nothing ran, a fresh launch is safe) | 3 (600, 1800, 7200 s) | paid |
+| `code_fetch` | S3c paused `code:fetch:*` | `resume` | 2 (1800, 7200 s) | free |
+| `code_host` | S3b paused `code:code_host_unavailable` | `resume` | 3 (600, 3600, 21600 s) | free |
+
+Known but not retried here: `fulltext_unavailable` (the S3 queue and `tbsgen fetch` own it) and
+`remote_unknown: <job>` (reconciled by `run` for S4c/S5G and by `tbsgen calib watch` / `calib resolve-remote`
+for S9/S9R). Never retried: `budget:*`, `diversity:*`, `label:*`, `gates:*`, `repair_limit*`,
+`review:{drop,human,invalid}`, `spec_invalid`, `item_*_usd_cap`, `s5g_budget_exhausted`, `parked:*`,
+`blocklist:*`, `code:config:*`. A reason no class matches is left exactly as it is.
+
+Counters live in `state.json` under `auto_retry[<class>]` (`n`, `first_at`, `last_at`, `next_at`, `last_reason`,
+`stage`) and reset when the item reaches another stage. After the attempt budget, or when the same normalised
+reason (digits, ids and paths stripped) comes back the same number of times, the item is parked once with
+`auto_retry_exhausted:<class>: <original reason>`; `tbsgen resume --reason auto_retry_exhausted:` and a new failure
+start the class over. Events `auto_retry` and `auto_retry_exhausted` record every attempt, and
+`tbsgen status` / `tbsgen report` show the waiting and exhausted counts plus the paid retries used today.
+
+Config keys under `[retry]`: `enabled` (default `true`, a global kill switch), `sweep_interval_s` (300),
+`max_paid_per_day` (50, the daily cap on attempts that spend model money; free classes are not capped) and
+`classes`, per-class overrides:
+
+```toml
+[retry]
+sweep_interval_s = 300
+max_paid_per_day = 50
+[retry.classes.model_error]
+max_attempts = 2                     # or enabled = false, backoff = [600, 3600]
+```
+
 ### 多进程运行
 
 在同一控制机上，让所有 worker 使用相同的 run 目录和配置。以下示例在已安装 `tbsgen` 的环境中运行：

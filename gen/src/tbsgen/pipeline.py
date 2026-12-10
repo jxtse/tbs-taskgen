@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import blocklist, intake, prereview_flow, screen_jev, stages_a as A, stages_b as B, taskimage
+from . import blocklist, intake, prereview_flow, retry, screen_jev, stages_a as A, stages_b as B, taskimage
 from .budget import EXCLUDE_UNSTARTED_JOBS, BudgetStop, Ledger, harden_scope, today, variant_scope
 from .calib import migrate_manual_commands, pending_launcher
 from .config import resolve_role
@@ -366,6 +366,7 @@ class Pipeline:
         if until is not None and until not in STAGES:
             raise ValueError(f"unknown stage {until!r}")
         poll_calib = poll_calib or stages is not None
+        retry.sweep(self, only=only, stages=stages)   # re-activate whatever transient class is due
         last = _stage_pos(until) if until else None
         steps = 0
         progress = True
@@ -511,6 +512,9 @@ class Pipeline:
                     continue
                 probe_park = (it.state["status"] == "parked" and it.state.get("reason") == "parked:probe_unreviewed"
                               and (self.cfg.get("review") or {}).get("enabled"))
+                # an item the retry sweep gave up on: a human re-activates it at its stage (the class starts over)
+                probe_park = probe_park or (it.state["status"] == "parked"
+                                            and str(it.state.get("reason", "")).startswith("auto_retry_exhausted:"))
                 if (it.state["status"] == "paused" or probe_park) and str(it.state.get("reason", "")).startswith(reasons_prefix):
                     if not self.ledger.window_allows(hist[-1]):
                         continue
@@ -534,4 +538,5 @@ class Pipeline:
                                        for r in read_json(i.p(directory, "runs.json"), []))
                                    + sum(read_json(i.p(stage, "run.json"), {}).get("state") == "remote_unknown"
                                          for i in items for stage in AGENT_STAGES),
-                    ledger_today=self.ledger.summary(today()), window_caps=self.ledger.window_usage())
+                    ledger_today=self.ledger.summary(today()), window_caps=self.ledger.window_usage(),
+                    retry=retry.summary(self))
