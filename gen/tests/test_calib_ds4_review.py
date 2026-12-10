@@ -578,7 +578,8 @@ def test_strip_time_budget_keeps_a_requirement_in_the_budget_sentence(text, keep
 
 
 @pytest.mark.parametrize("medium", [True, False])
-def test_old_teacher_reservation_after_policy_change(tmp_path, medium):
+@pytest.mark.parametrize("waiting,sibling_started", [(False, True), (True, True), (True, False)])
+def test_old_teacher_reservation_after_policy_change(tmp_path, medium, waiting, sibling_started, monkeypatch):
     P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
     it = P.store.item(iid)
     sha = calib.pkg_sha(it.p("pkg"))
@@ -593,13 +594,20 @@ def test_old_teacher_reservation_after_policy_change(tmp_path, medium):
     # Legacy sibling acquired external launch evidence after its intent was persisted.
     sibling = dict(runs[-1], job_name="live", job_dir=str(jobs / "live"), n=3, ledger_call=None,
                    reservation_key="live", state="intent", item=iid)
-    (jobs / "live").mkdir()
-    runs.append(sibling)
+    if sibling_started:
+        (jobs / "live").mkdir()
+        runs.append(sibling)
     write_json(it.p("calib/runs.json"), runs)
     P.cfg["calib"].update(ds4_teacher_on_medium=not medium, ds4_teacher_early_stop=not medium)
     it.goto("S9", "restart")
-    s9(P, it)
-    settled, live = _runs(P, iid)[-2:]
-    assert settled["state"] == "cancelled_unstarted"
-    assert live["state"] == "launched" and live["recovered"]
+    if waiting:
+        it.finish("waiting", "submit disabled")
+        monkeypatch.setattr(calib, "launch", lambda *a, **kw: pytest.fail("launch during freeze"))
+        assert P.step(it) == "ok"
+    else:
+        s9(P, it)
+    records = {r["job_name"]: r for r in _runs(P, iid)}
+    assert records["old"]["state"] == "cancelled_unstarted"
+    if sibling_started:
+        assert records["live"]["state"] == "launched" and records["live"]["recovered"]
     assert _settled(P, iid)[0][0] == 0

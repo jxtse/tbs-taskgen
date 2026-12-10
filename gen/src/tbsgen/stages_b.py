@@ -1334,10 +1334,20 @@ def _identity_runs(runs, sha, epoch):
 
 
 def _cancel_surplus_teachers(P, it, runs):
-    c = P.cfg["calib"]
-    if (calib.policy(P.cfg) != "ds4" or
-            (c.get("ds4_teacher_on_medium", True) and not c.get("ds4_teacher_early_stop", False))):
-        return
+    for rec in _surplus_teachers(P, it, runs):
+        calib.bind_reservation(rec, P.ledger)
+        _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+
+
+def _teacher_policy_changed(cfg):
+    c = cfg["calib"]
+    return calib.policy(cfg) == "ds4" and (not c.get("ds4_teacher_on_medium", True)
+                                            or c.get("ds4_teacher_early_stop", False))
+
+
+def _surplus_teachers(P, it, runs):
+    if not _teacher_policy_changed(P.cfg):
+        return []
     current = calib.current_runs(_package_runs(it, runs), P.cfg)
     unsent = [r for r in current if r.get("who") == "teacher" and _unstarted(r)
               and not calib.remote_job(r, P.ledger) and not
@@ -1345,9 +1355,13 @@ def _cancel_surplus_teachers(P, it, runs):
     if unsent:
         action, who, count = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
         needed = count if (action, who) == ("run", "teacher") else 0
-        for rec in unsent[needed:]:
-            calib.bind_reservation(rec, P.ledger)
-            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+        return unsent[needed:]
+    return []
+
+
+def _started_teacher_intents(runs):
+    return [r for r in runs if r.get("who") == "teacher" and r.get("outcome") is None
+            and r.get("state") in ("intent", "reserved") and calib.job_started(r)]
 
 
 def _ds4_repackage(P, it, runs) -> bool:
@@ -2203,6 +2217,9 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
         return False  # the watcher completes the saved terminal transition after settlement
     disabled = stage == "S9R" and not cfg["review"]["enabled"]
     runs = _job_runs(cfg, it, stage) or []
+    if (P is not None and stage == "S9" and not cfg["calib"].get("allow_submit")
+            and _teacher_policy_changed(cfg) and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs))):
+        return True
     if not disabled and not cfg["calib"].get("allow_submit") and not any(
             r.get("launch_attempted") and r.get("state") in ("intent", "reserved") for r in runs):
         return False
@@ -2235,6 +2252,17 @@ def poll_calibration(P, it):
         if stage not in ("S9", "S9R") or not (it.state["status"] in ("waiting", "paused") or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
+        if (stage == "S9" and it.state["status"] == "waiting" and not P.cfg["calib"].get("allow_submit")
+                and _teacher_policy_changed(P.cfg)):
+            surplus = _surplus_teachers(P, it, runs)
+            started = _started_teacher_intents(runs)
+            for rec in surplus:
+                calib.bind_reservation(rec, P.ledger)
+                _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            for rec in started:
+                calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+            if surplus or started:
+                return dict(item=it.item_id, action="reconciled")
         live = [r for r in runs if calib.pending_launcher(
             r, P.ledger, include_attempted=it.state["status"] == "paused" or r.get("abandon_pending"))]
         # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
