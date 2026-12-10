@@ -2054,25 +2054,27 @@ def poll_calibration(P, it):
         # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
         # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
         # only after every finished sibling has been collected
+        paused = it.state.get("status") == "paused"
         done = [r for r in live if r.get("state") != "remote_unknown"
+                and not (paused and calib.remote_job(r, P.ledger))
                 and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
         cur = (done[0] if done else None) or next(
             (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
-        if _remote_parked(it) and not done:
-            for cur in live:
-                if cur.get("state") != "remote_unknown":
-                    continue
+        if (_remote_parked(it) or paused) and not done:
+            remote_runs = ([r for r in live if calib.remote_job(r, P.ledger)] if paused else
+                           [r for r in live if r.get("state") == "remote_unknown"])
+            for cur in remote_runs:
                 save = _save_run if stage == "S9" else _save_review
                 cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
                 action = calib.reconcile_remote(cfg, cur, P.ledger, lambda r: save(it, r))
-                if action == "remote_unknown":
+                if action not in ("not_started", "awaiting_ingest"):
                     if calib.remember_remote_marker(cur):
                         save(it, cur)
                     continue
                 # the launcher's end is proven: unpark and let this tick attach / reschedule through the normal path
                 if action == "not_started":
                     it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
-                if not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
+                if not paused and not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
                     it.state["status"] = "active"
                     it.state.pop("reason", None)
                 it.save()
@@ -2086,7 +2088,9 @@ def poll_calibration(P, it):
                     except ValueError as e:
                         return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
                 return dict(item=it.item_id, action="reconciled", job=cur["job_name"], result=action)
-            return None
+            cur = next((r for r in live if not calib.remote_job(r, P.ledger)), None)
+            if not paused or cur is None:
+                return None
         if cur is None:
             if runs and runs[-1].get("outcome") is not None and (
                     it.state.get("pending_job_finish") or it.state.get("probe_migration_job_stage")):

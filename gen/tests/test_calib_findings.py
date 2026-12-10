@@ -273,3 +273,22 @@ def test_reserved_local_attempt_holds_slot(tmp_path, monkeypatch):
     assert not stages_b.running_jobs(P)
     assert it.load().state["status"] == "dropped"
 
+
+def test_paused_unknown_drains_siblings(tmp_path):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    for rec in runs[:2]:
+        rec.update(state="remote_unknown", remote_route=True)
+    write_json(it.p("calib", "runs.json"), runs)
+    it.finish("paused", "budget")
+    P.cfg["calib"]["stale_remote_grace_s"] = 0
+    _finish(jobs, runs[1]["job_name"], reward=1, cost=1)
+    Path(runs[1]["log"] + ".exit").write_text("0")
+    Path(runs[-1]["log"] + ".exit").write_text("1")
+    for _ in range(2):
+        stages_b.poll_calibration(P, it)
+    assert [r["outcome"] for r in _runs(P, iid)] == [None, "pass", None, "infra"]
+    assert it.load().state["status"] == "paused"
+
