@@ -524,3 +524,52 @@ def test_review_image_of_an_official_package_has_the_verifier_runner(tmp_path):
     assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
     vreq = (item / "pkg/tests/requirements-verifier.txt").read_text()
     assert "pytest==" in vreq and "pytest-json-ctrf==" in vreq
+
+
+# --- A package built as items/<id>/pkg names itself after the item, not `pkg` ------------------------------------
+def test_official_package_built_into_pkg_is_named_after_the_item(tmp_path):
+    """`package.package(layout="official")` writes into items/<id>/pkg, and official.convert used dst.name as the
+    slug, so a production official package declared name = "terminal-bench-science/pkg" and README "# pkg"."""
+    item = tmp_path / "items" / "doi-4b8fa1e92f929e05"
+    item.mkdir(parents=True)
+    build_package(item / "assembled")
+    gen0 = tmp_path / "gen0"
+    for rel in ("environment/data/series.csv", "tests/truth/params.csv", "tests/hidden/s1/trace.txt"):
+        (gen0 / rel).parent.mkdir(parents=True, exist_ok=True)
+        (gen0 / rel).write_text((item / "assembled" / rel).read_text())
+    for rel in ("task/tests/test_outputs.py", "task/tests/measure.py", "task/instruction.md"):
+        (item / rel).parent.mkdir(parents=True, exist_ok=True)
+    (item / "task/tests/test_outputs.py").write_text(TEST_OUTPUTS)
+    (item / "task/tests/measure.py").write_text((FIX / "tests" / "measure.py").read_text())
+    (item / "task/solution").mkdir(parents=True)
+    (item / "task/solution/solve.py").write_text((FIX / "solution" / "solve.py").read_text())
+    (item / "task/instruction.md").write_text(INSTRUCTION)
+    (item / "_spec").mkdir()
+    (item / "_spec/spec.json").write_text(json.dumps(SPEC))
+    (item / "thresholds.json").write_text(json.dumps(dict(status="ok", thresholds=THRESHOLDS)))
+    shutil.rmtree(item / "assembled")
+
+    cfg = load_config(None, {"package": {"layout": "official"}, "run": {"root": str(tmp_path)}})
+    out = package.package(cfg, item, gen0, dict(SPEC), dict(item_id=item.name))
+    assert out == item / "pkg"
+    name = tomllib.loads((out / "task.toml").read_text())["task"]["name"]
+    assert name == f"terminal-bench-science/{item.name}", name
+    assert name.endswith(item.name) and not name.endswith("/pkg")
+    assert (out / "README.md").read_text().splitlines()[3] == f"# {item.name}"
+    assert out.name in official.PACKAGING_DIRS                       # the checks know the folder name is not a slug
+    assert official.readme_header(out) == (out / "README.md").read_text().split("<!-- END MANAGED HEADER -->")[0] \
+        + "<!-- END MANAGED HEADER -->\n"
+    result = package.validate_pkg(out, cfg)
+    assert result["ok"], result["errors"]
+    assert result["layout"] == "official"
+    # the slug is the tool's own validator's idea of a slug: kebab-case, at most three tokens
+    assert not official_ci.check_task_slug(out / item.name)
+
+
+def test_released_folder_is_still_checked_against_its_own_name(tmp_path):
+    """In the released tree the folder IS the slug: the check keeps reporting a folder that disagrees with the name."""
+    out = converted(tmp_path)
+    assert official.validation_slug(out) == out.name
+    renamed = tmp_path / "some-other-name"
+    shutil.copytree(out, renamed)
+    assert any(f.startswith("check-task-fields:") for f in official_ci.check(renamed))

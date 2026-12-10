@@ -988,3 +988,40 @@ def test_prefer_tokens_needs_rates_and_nonzero_usage(tmp_path):
     prices = {"ds": {"in": 1.0, "out": 4.0, "prefer_tokens": True}}
     c = calib.trial_cost(t0, "ds", prices)                                    # all-zero usage
     assert c["cost_kind"] == "reported" and c["cost_usd"] == 3.0
+
+
+# --- an official package is prepared by the sandbox-template tool, which rewrites its build definitions -----------
+def _template_hook(tmp_path):
+    """A prepare hook that copies pkg/ and rewrites tests/Dockerfile the way sandbox_templates.prepare_one does:
+    FROM becomes the envd image the tool registered for the verifier template."""
+    s = tmp_path / "template-prep.sh"
+    s.write_text("#!/bin/bash\nset -e\nmkdir -p \"$2\"\ncp -r \"$1\"/. \"$2\"/\n"
+                 "printf 'FROM %s\\nCOPY . /tests/\\n' 'acr.example/tbsprod-envd-0123456789abcdef-20261210' "
+                 "> \"$2/tests/Dockerfile\"\n")
+    s.chmod(0o755)
+    return f"{s} {{pkg}} {{out}} {{item_id}}"
+
+
+def test_official_package_prepared_with_rewritten_build_definition_is_accepted(tmp_path):
+    """The template tool points tests/Dockerfile at the image it registered; S9 compared that file byte for byte and
+    blocked every official item with 'prepared ... differs from the source package'."""
+    root = tmp_path / "prepared"
+    P, [iid], _, _ = _env(tmp_path, prepared_tasks_dir=str(root), prepare_command=_template_hook(tmp_path))
+    it = P.store.item(iid)
+    (it.p("pkg/tests")).mkdir()
+    (it.p("pkg/tests/Dockerfile")).write_text("FROM python:3.11.11-slim-bookworm@sha256:" + "0" * 64 +
+                                              "\nCOPY . /tests/\n")
+    (it.p("pkg/tests/test_outputs.py")).write_text("assert True\n")
+    (it.p("pkg/task.toml")).write_text('[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 600.0\n')
+    r = calib.ensure_prepared(P.cfg, it.dir)
+    assert r["ok"], r.get("error")
+    assert (root / iid / "tests/Dockerfile").read_text().startswith("FROM acr.example/")
+    # the rewrite is the preparation's own doing: the prepared copy is reused, not rebuilt
+    assert calib.ensure_prepared(P.cfg, it.dir)["reused"]
+    # everything else in tests/ is still compared
+    (it.p("pkg/tests/test_outputs.py")).write_text("assert False\n")
+    assert calib.stale_prepared(P.cfg, it.dir, "glm", 1)
+    # and a package in the pipeline layout keeps the old strict comparison
+    (it.p("pkg/task.toml")).write_text('[verifier]\ntimeout_sec = 600.0\n')
+    (it.p("pkg/tests/test_outputs.py")).write_text("assert True\n")
+    assert not calib.ensure_prepared(P.cfg, it.dir, force=True)["ok"]

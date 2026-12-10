@@ -440,7 +440,12 @@ def _prepare_receipt(path: Path) -> dict:
 
 
 def _prepared_inputs(root: Path) -> dict:
-    """Contents the hook must preserve, including the effective verifier timeout."""
+    """Contents the hook must preserve, including the effective verifier timeout.
+
+    An official package (separate verifier container) has its build definitions rewritten by the sandbox-template
+    preparation itself: prepare_one points tests/Dockerfile's FROM at the envd image it registered.  Those files say
+    how to build the image, not what the task is, so they are left out of the comparison for that layout only; every
+    other tests/ file is still compared byte for byte."""
     import hashlib
     with (root / "task.toml").open("rb") as stream:
         verifier = tomllib.load(stream).get("verifier", {})
@@ -450,6 +455,7 @@ def _prepared_inputs(root: Path) -> dict:
     if timeout is not None and type(timeout) not in (int, float):
         raise ValueError("invalid [verifier].timeout_sec")
     contents = {"verifier.timeout_sec": timeout}
+    rewritten = set(official.template_rewrites(root))
     for name in ("instruction.md", "tests", "solution"):
         base = root / name
         for path in (base, *base.rglob("*")):
@@ -459,6 +465,9 @@ def _prepared_inputs(root: Path) -> dict:
             if path.is_dir():
                 contents[rel] = None
             elif path.is_file():
+                if rel.as_posix() in rewritten:
+                    contents[rel] = "<rewritten by the sandbox-template preparation>"
+                    continue
                 with path.open("rb") as stream:
                     contents[rel] = hashlib.file_digest(stream, "sha256").digest()
             elif path.exists():
