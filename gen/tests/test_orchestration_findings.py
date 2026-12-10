@@ -166,3 +166,20 @@ def test_doi_reuses_existing_item(tmp_path, historical):
     assert len(p.store.items()) == 1
     if historical:
         assert old.load().state["status"] == "done"
+
+
+def test_projected_area_cap(tmp_path):
+    import json
+    from tbsgen import diversity
+    p = pipeline(tmp_path, diversity={"enforce": True, "min_released": 20, "max_area_share": 0.25})
+    manifest = p.store.root / "release/manifest.jsonl"
+    manifest.parent.mkdir(exist_ok=True)
+    with manifest.open("w") as stream:
+        for i in range(20):
+            old = p.store.item(str(i))
+            write_json(old.p("S1_candidate.json"), {"title": "astronomy" if i < 5 else "chemistry"})
+            stream.write(json.dumps({"item_id": str(i)}) + "\n")
+    candidate = p.store.item("next")
+    write_json(candidate.p("S1_candidate.json"), {"title": "astronomy"})
+    assert diversity.admission(p, candidate, "S10").startswith("diversity:area_full:")
+    assert candidate.state["diversity"]["S10"]["share"] == pytest.approx(6/21)
