@@ -506,3 +506,36 @@ def test_lint_replay_preserves_newer_edit(tmp_path, monkeypatch, partial, edited
     p.step(it)
     assert changed.read_text() == "newer edit"
     assert it.load().state["image_retry_used"] and len(client.log) == 1
+
+
+@pytest.mark.parametrize("limiting_cap", ["item", "day", "stage"])
+def test_lint_repair_preserves_reauthor_admission(tmp_path, monkeypatch, limiting_cap):
+    from test_codeagent import _agent_item
+
+    P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S6I", authoring_max_jobs=2,
+                           dockerfile_lint_repair=True, authoring_max_usd=2)
+    it.state["attempts"] = {"S5G:job": 1}
+    it.save()
+    it.p("task/environment").mkdir(parents=True)
+    it.p("task/environment/Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
+    monkeypatch.setattr(taskimage, "build", lambda *a, **kw: taskimage.lint_failure(["unpinned"]))
+    client = FakeClient(P.ledger, P.cfg, [{"stage": "S8", "error": "network"}])
+    client.real = True
+    P._clients["repair"] = client
+    P.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
+    P.cfg["budget"]["est_usd_per_call"] = 1.5
+    if limiting_cap == "item":
+        P.cfg["budget"]["item_usd_cap"] = 2
+    elif limiting_cap == "day":
+        P.cfg["budget"]["daily_usd_total"] = 2
+    else:
+        P.cfg["budget"]["daily_usd_per_stage"]["S5G"] = 1.99
+    P.step(it)
+    assert not client.log
+    assert it.load().state["stage"] == "S5G"
+    P.step(it)
+    if limiting_cap == "stage":
+        assert it.load().state["reason"] == "budget:daily_stage"
+    else:
+        rec = read_json(it.p("S5G/run.json"))
+        assert rec["launch_attempted"] and rec["est_usd"] == 2

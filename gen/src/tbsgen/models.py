@@ -105,7 +105,7 @@ class _Base:
              effort: str | None = None, retry_thinking: bool = True, require_price: bool = False,
              on_reserved: Callable[[int], None] | None = None, cached_prefix: str = "",
              cache_user: bool = False, keep_unknown_estimate: bool = False,
-             reservation_key: str | None = None) -> ModelResult:
+             reservation_key: str | None = None, fallback_job: tuple[str, float] | None = None) -> ModelResult:
         """effort: per-call override of the teacher's reasoning effort (None: models.<alias>.effort_by_stage
         for this stage, else models.<alias>.effort).
         cached_prefix: optional static user-message prefix marked with an ephemeral prompt-cache breakpoint;
@@ -114,7 +114,8 @@ class _Base:
         if (stage == "S9P" or require_price) and self.real and not self.cfg["models"].get("prices", {}).get(self.name):
             raise ModelError("config", f"missing models.prices entry for {self.name}")
         cid = self.ledger.reserve(self.name, stage, item, self.real, _sha(system, cached_prefix, user),
-                                  reservation_key=reservation_key, send=self.real or reservation_key is not None)
+                                  reservation_key=reservation_key, send=self.real or reservation_key is not None,
+                                  **({"fallback_job": fallback_job} if fallback_job is not None else {}))
         t0 = time.time()
         kw = {"effort": effort} if effort else {}
         if cached_prefix:

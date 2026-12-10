@@ -1260,6 +1260,29 @@ def _repair_key(identity):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def _lint_fallback_job(P, it):
+    from . import codeagent
+    from .budget import item_usd_left
+
+    c = codegate.ccfg(P.cfg)
+    limit = c.get("authoring_max_usd", 20.0)
+    spent = sum(charge["usd"] for charge in (read_json(it.p("S5G/spent.json"), {}) or {}).values())
+    if it.state.get("harden_active"):
+        round_limit = P.cfg["difficulty"].get("harden_authoring_max_usd")
+        if round_limit is not None:
+            limit = round_limit
+        spent -= (it.state.get("harden_base") or {}).get("usd", 0)
+    stage_left = None if limit is None else max(0, limit - spent)
+    estimate = float(c.get("authoring_est_usd", 15.0))
+    if "S5G" in (P.cfg["budget"].get("item_usd_cap_stages") or []):
+        left = item_usd_left(P.ledger, P.cfg, it.item_id)
+        if left is not None:
+            estimate = max(0, left)  # base reserves the entire remaining allowance under an item cap
+    if stage_left is not None:
+        estimate = min(estimate, stage_left)
+    return codeagent.stage_model(P.cfg, "S5G"), estimate
+
+
 def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
     key = _repair_key(identity)
     path = it.p(f"{name}-{key}.json")
@@ -1308,9 +1331,12 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
             raise ModelError("config", f"invalid {role} repair client: {exc}") from exc
         if client is None:
             raise ModelError("config", f"missing {role} repair client")
+        fallback = {}
+        if stage == "S8" and getattr(client, "real", False) and _can_reauthor(P, it):
+            fallback["fallback_job"] = _lint_fallback_job(P, it)
         response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
                                effort="low", require_price=True, retry_thinking=False,
-                               reservation_key=ledger_key, keep_unknown_estimate=True)
+                               reservation_key=ledger_key, keep_unknown_estimate=True, **fallback)
     except (BudgetStop, ModelError) as exc:
         raise RepairUnavailable(str(exc)) from exc
     attempt["state"] = "response"
