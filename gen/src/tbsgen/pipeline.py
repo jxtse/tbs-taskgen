@@ -580,6 +580,7 @@ class Pipeline:
                     if not self.ledger.window_allows(hist[-1]):
                         continue
                     if no_model_park:
+                        it.state["S5G_rerun"] = True
                         it.state["s5g_no_model_offset"] = len(A._nostart(it, "S5G"))
                     it.state["stage"] = hist[-1].get("paused_stage", it.state["stage"])
                     it.state.setdefault("history", []).append(dict(stage=it.state["stage"], result="resume", ts=time.time()))
