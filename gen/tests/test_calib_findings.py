@@ -16,3 +16,13 @@ def test_infra_limit_drains_siblings():
     runs = [dict(_r("glm", None), wave=1) for _ in range(3)]
     runs += [dict(_r("glm", "infra"), wave=w) for w in range(1, 5)]
     assert calib.ds4_plan(runs, _cfg(infra_retries=1)) == ("wait", None, 0)
+
+
+def test_api_outage_is_infra(tmp_path):
+    for status, message, reward, outcome in [(503, "", 0, "infra"), (None, "rate limit exceeded", 0, "infra"),
+                                              (503, "", 1, "pass")]:
+        trial = _trial(tmp_path, reward=reward)
+        (trial / "agent").mkdir(exist_ok=True)
+        (trial / "agent/claude-code.txt").write_text(json.dumps(
+            dict(type="result", api_error_status=status, result=message)))
+        assert calib.classify_trial(trial)["outcome"] == outcome

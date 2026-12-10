@@ -1580,10 +1580,12 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
     if not f.exists():
         return None, None
     for line in reversed(f.read_text(errors="replace").splitlines()):
-        if '"type":"result"' in line:
+        if '"type"' in line:
             try:
                 o = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(o, dict) or o.get("type") != "result":
                 continue
             return o.get("api_error_status"), (o.get("result") or "")[:200]
     return None, None
@@ -1604,15 +1606,15 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
                        datetime.fromisoformat(a["started_at"].replace("Z", "+00:00"))).total_seconds() / 60
     except Exception:  # noqa: BLE001
         pass
+    quota = bool(msg and re.search(r"额度|quota|429|rate[ _-]?limit", msg, re.I))
     if reward is not None and float(reward) >= 1.0:
         outcome = "pass"
-    elif exc in INFRA_EXC or (status in (401, 402, 403, 429, 529)):
+    elif exc in INFRA_EXC or quota or status in (401, 402, 403, 429) or (isinstance(status, int) and 500 <= status < 600):
         outcome = "infra"
     elif reward is None:
         outcome = "infra"
     else:
         outcome = "fail"
-    quota = bool(msg and re.search(r"额度|quota|429", msg))
     deliv = delivered(trial, required=require_metrics and _s9_requires_metrics(r))
     c = trial_cost(trial, model, prices or {}, r)
     return dict(trial=trial.name, outcome=outcome, result_type=result_type(outcome, exc, deliv), delivered=deliv,
