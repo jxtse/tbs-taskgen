@@ -524,6 +524,12 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
                                         read_json(item_dir / "_spec" / "difficulty_design.json", None))
         g["targeting_leak"] = not tl
         det["targeting_leak"] = tl
+    # root-verifier safety (lessons S1-S3): no recursive walk / copy / permission change over the agent's output
+    # tree and no verifier subprocess outside its own session; the authoring agent ran the same check
+    from .lessons import verifier_lint
+    vl = verifier_lint(task / "tests")
+    g["verifier_safety"] = not vl
+    det["verifier_safety"] = vl
     return dict(attempt=attempt, probe_policy_version=PROBE_POLICY_VERSION, gates=g, details=det, **gate_policy(cfg, g))
 
 
@@ -540,7 +546,7 @@ OUTPUT_PROBES = {"coverage", "one_confident", "hidden_garbage"}
 # gates added after the 2026-11-23 colleague review: blocking even when a run config pins an older gates.blocking
 # list (otherwise a fixable failure lands in nonblocking and S7 drops the item without an S8 round)
 REVIEW_GATES = {"threshold_format", "statement_clean", "hidden_parity", "assumptions_stated",
-                "grader_robust", "separating_hidden"}
+                "grader_robust", "separating_hidden", "verifier_safety"}
 
 
 def _blocking(cfg) -> set[str]:

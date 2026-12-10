@@ -961,7 +961,16 @@ def running_jobs(P) -> list[str]:
 def _slots_full(P, own: str | None = None, who: str | None = None) -> str | None:
     """calib.max_concurrent_jobs (None = no limit): a new S9 / S9R job waits while that many are running; the
     waiting item is stepped again by the next `run` / `calib watch` (reschedulable).  own: the job being
-    admitted (not counted against itself)."""
+    admitted (not counted against itself).
+
+    With [concurrency] configured the job waits on its provider pool instead (pools.admit: one cap shared with
+    S4c / S5G across every worker); who=None asks whether any pool is at its cap."""
+    from . import pools
+    if pools.enabled(P.cfg):
+        pools.check(P)
+        if who is None:
+            return pools.any_full(P)
+        return pools.admit(P, "S9R" if who == "review" else f"S9:{who}", own_job=own)
     n = P.cfg["calib"].get("max_concurrent_jobs")
     role_cap = P.cfg["calib"].get("max_concurrent_jobs_by_who", {}).get(who)
     if n is None and role_cap is None:
@@ -980,9 +989,15 @@ def _slots_full(P, own: str | None = None, who: str | None = None) -> str | None
 def slot_lock(P):
     """Run-wide admission lock (flock on <run>/.calib-slots.lock), held only from the slot check through the
     launch (never around preparation), so concurrent `run` / `calib watch` processes cannot both take the last
-    slot.  Taken inside an item lock; nothing takes an item lock while holding it."""
+    slot.  Taken inside an item lock; nothing takes an item lock while holding it.
+
+    With [concurrency] the pool locks of the S9 / S9R routes are taken inside it (item lock -> calib slots lock
+    -> pool locks): the pool check and the runs.json write are then one critical section for every worker."""
     import fcntl
-    if P.cfg["calib"].get("max_concurrent_jobs") is None and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
+    from . import pools
+    pool_mode = pools.enabled(P.cfg)
+    if not pool_mode and P.cfg["calib"].get("max_concurrent_jobs") is None \
+            and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
         yield
         return
     p = Path(P.cfg["run"]["root"]) / ".calib-slots.lock"
@@ -990,7 +1005,8 @@ def slot_lock(P):
     with open(p, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
-            yield
+            with pools.hold(P, ("S9:glm", "S9:teacher", "S9R")):
+                yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
@@ -1946,9 +1962,10 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
     # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches)
     if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
-        act, _, k = calib.ds4_plan(runs, cfg)
+        act, who, k = calib.ds4_plan(runs, cfg)
         if act == "run" and k > 0:
-            return _slots_full(P, who=None) is None
+            # only the route the plan launches next: a full Opus pool must not hold back a DeepSeek student
+            return _slots_full(P, who=who) is None
     return False
 
 
@@ -2221,7 +2238,8 @@ def _s9r(P, it):
         return it.advance("S9R", "S10", label=label)
     # a run the model relay refused at its preflight is no attempt and uses up no retry (calib.relay_preflight_refused)
     n_infra = sum(1 for r in runs if r.get("outcome") == "infra" and not r.get("preflight_refused")
-                  and not r.get("obsolete_probe_review") and not r.get("obsolete_probe_job"))
+                  and not r.get("obsolete_probe_review") and not r.get("obsolete_probe_job")
+                  and not r.get("retry_reopened"))
     n_invalid = sum(1 for r in runs if r.get("outcome") == "invalid")
     if n_infra + n_invalid > int(rv.get("infra_retries", 2)):
         if n_invalid:

@@ -10,7 +10,7 @@ import shutil
 import re
 from pathlib import Path
 
-from . import blocklist, codegate, failclass, intake, runner, screen_jev, taskimage
+from . import blocklist, codegate, failclass, intake, pools, runner, screen_jev, taskimage
 from .budget import BudgetStop
 from .config import resolve_role
 from .models import ModelError, extract_json, parse_files  # noqa: F401
@@ -729,9 +729,10 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
             # as that allowance in the ledger too (the same bound spent.json uses), never as a smaller estimate
             est_usd = float(max_usd)
         it.state.pop("infra_backoff_until", None)
-        with _agent_slot_lock(P):
+        with _agent_slot_lock(P), pools.hold(P, [kind]):
             # admission check, job number, intent, reservation and launch under one run-level lock: two processes
-            # stepping different papers cannot both take the last slot / daily admission
+            # stepping different papers cannot both take the last slot / daily admission.  With [concurrency] the
+            # pool lock is held too, so the check and the job record are one critical section across the pool.
             checked_day = _cst_day()
             why = _agent_admission(P, it, kind)
             if why:
@@ -768,7 +769,7 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
         it.finish("waiting", reason, job=rec["job_name"])
         return None
     if rec.get("state") in ("intent", "reserved", "cancelled_unstarted"):
-        with _agent_slot_lock(P):
+        with _agent_slot_lock(P), pools.hold(P, [kind]):
             _settle_orphans(P, recp, rec, "diversity: reservation released before launch")
             started = codeagent.launch_evidence(P.cfg, rec)
             if started is None:
@@ -1403,7 +1404,8 @@ def _admission_status(why):
 def _agent_admission(P, it, kind: str) -> str | None:
     """Production throttles before a new S4c / S5G job (call under _agent_slot_lock): code.max_concurrent_agent_jobs
     (S4c + S5G records of this run in reserved / launched; "queued:" -> the item waits and is polled
-    again) and code.daily_new_runnability / daily_new_authoring (papers whose first launch intent was recorded on
+    again) -- or, when the run configures [concurrency], the shared provider pool of this stage (pools.admit) --
+    and code.daily_new_runnability / daily_new_authoring (papers whose first launch intent was recorded on
     this Asia/Shanghai day; "budget:daily_*" -> paused until the next day's `resume --reason budget:daily`).  A
     paper is recorded before starting the launcher (_agent_admit); later jobs of the same paper (re-authoring, hardening
     rounds) are not counted again."""
@@ -1412,25 +1414,41 @@ def _agent_admission(P, it, kind: str) -> str | None:
         why = diversity.admission(P, it, kind)
         if why:
             return why
+    elif kind == "S4c" and not it.p("S4c_runnability.json").exists():
+        # the official-task quota is known before the runnability job: a paper whose group is already full would
+        # only wait at S5G and be dropped later, after its runnability run was paid
+        from . import diversity
+        if P.cfg["diversity"].get("o70_enforce") and P.cfg["diversity"].get("o70_before_runnability", True):
+            q = diversity.o70_quota(P, it)
+            if q and q.get("reason"):
+                return q["reason"]
     c = codegate.ccfg(P.cfg)
-    # code.agent_job_caps {"S4c": n, ...}: a stage with its own cap counts only its own running jobs against it and
-    # is left out of the shared code.max_concurrent_agent_jobs pool (e.g. S4c on another model route)
-    own_caps = {k: v for k, v in (c.get("agent_job_caps") or {}).items() if k in ("S4c", "S5G") and v is not None}
-    if kind in own_caps:
-        cap, kinds = own_caps[kind], (kind,)
+    if pools.enabled(P.cfg):
+        # [concurrency]: one pool per model route, shared with S9 / S9R; a 'queued:' reason parks the item the same
+        # way, i.e. polled again by the next pass
+        pools.check(P)
+        full = pools.admit(P, kind, own_item=it.item_id)
+        if full:
+            return f"{kind}:queued: {full}"
     else:
-        cap, kinds = c.get("max_concurrent_agent_jobs"), tuple(k for k in ("S4c", "S5G") if k not in own_caps)
-    if cap is not None:
-        running = 0
-        for other in P.store.items():
-            if other.item_id == it.item_id:
-                continue
-            for k in kinds:
-                r = read_json(other.p(k, "run.json"), None) or {}
-                if r.get("state") in ("reserved", "launched", "remote_unknown"):
-                    running += 1
-        if running >= int(cap):
-            return f"{kind}:queued: agent slots full ({running}/{cap})"
+        # code.agent_job_caps {"S4c": n, ...}: a stage with its own cap counts only its own running jobs against it and
+        # is left out of the shared code.max_concurrent_agent_jobs pool (e.g. S4c on another model route)
+        own_caps = {k: v for k, v in (c.get("agent_job_caps") or {}).items() if k in ("S4c", "S5G") and v is not None}
+        if kind in own_caps:
+            cap, kinds = own_caps[kind], (kind,)
+        else:
+            cap, kinds = c.get("max_concurrent_agent_jobs"), tuple(k for k in ("S4c", "S5G") if k not in own_caps)
+        if cap is not None:
+            running = 0
+            for other in P.store.items():
+                if other.item_id == it.item_id:
+                    continue
+                for k in kinds:
+                    r = read_json(other.p(k, "run.json"), None) or {}
+                    if r.get("state") in ("reserved", "launched", "remote_unknown"):
+                        running += 1
+            if running >= int(cap):
+                return f"{kind}:queued: agent slots full ({running}/{cap})"
     return _daily_paper_cap(P, it, kind, _cst_day())
 
 

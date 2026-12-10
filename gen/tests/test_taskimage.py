@@ -952,20 +952,21 @@ def test_missing_image_on_separate_execution_host(tmp_path, monkeypatch):
 
 
 def test_default_authoring_contract(tmp_path, monkeypatch):
-    from tbsgen.prompts_code import LEGACY_AUTHOR
+    from tbsgen.prompts_code import LEGACY_AUTHOR, LEGACY_CODE_PROMPT_VERSION, _LESSONS
     P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G")
     assert not P.cfg["taskimage"]["enabled"]
     assert P.cfg["gen"]["max_public_mb"] == 50
     assert load_config(overrides={"taskimage": {"enabled": True}})["gen"]["max_public_mb"] == 500
     P.step(it)
     rec = read_json(it.p("S5G/run.json"))
-    assert rec["prompt_version"] == "cg-v6-2026-11-25" and "image_outputs" not in rec
+    assert rec["prompt_version"] == LEGACY_CODE_PROMPT_VERSION and "image_outputs" not in rec
     staged = Path(rec["task"])
     expected = LEGACY_AUTHOR.format(item=it.item_id, minutes=int(P.cfg["code"]["authoring_timeout_s"] // 60),
                                    forms=P.cfg["spec"]["allowed_forms"], hours_lo=2, hours_hi=6)
     assert (staged / "instruction.md").read_text() == expected
-    # Fingerprints of the submitted cg-v6 contract, including whitespace.
-    assert hashlib.sha256(LEGACY_AUTHOR.encode()).hexdigest() == "d6f90dabd0797a884cb57c121d4cf60403ec9987b932233fef5ab2dc330051f5"
+    # Fingerprints of the submitted cg-v6 contract, including whitespace (cg-v6.1 = it plus the lessons section).
+    assert LEGACY_CODE_PROMPT_VERSION == "cg-v6.1-lessons-v1" and LEGACY_AUTHOR.endswith(_LESSONS)
+    assert hashlib.sha256(LEGACY_AUTHOR[:-len(_LESSONS)].encode()).hexdigest() == "d6f90dabd0797a884cb57c121d4cf60403ec9987b932233fef5ab2dc330051f5"
     contract = staged / "environment/work/contract"
     for name, digest in {
         "S5_SPEC.txt": "23cd1d846b0ad6bbf2ffeab88a5d54cfeef0182c10c2ed45ec5ba7a4021dbb62",
