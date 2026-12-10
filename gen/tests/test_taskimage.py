@@ -1035,3 +1035,22 @@ def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enable
     from tbsgen.prompts_code import IMAGE_LINT_SECTION
     assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "02d1975e993285c50aaed41c53f7532de7c41efb2dca20ee18f6167ada203a5e"
     assert load_config()["code"]["dockerfile_lint_repair"] is False
+
+
+def test_rejected_second_deliverable_cannot_repair_previous_task(tmp_path, monkeypatch):
+    files = dict.fromkeys(codeagent.agent_output_files("S5G"), "fixture")
+    files["_spec/spec.json"] = json.dumps(dict(SPEC, image=IMAGE))
+    P, it, _ = _agent_item(tmp_path, monkeypatch, files, stage="S5G", dockerfile_lint_repair=True)
+    it.state.update(image_kind="task", attempts={"S5G:job": 1})
+    it.p("task/environment").mkdir(parents=True)
+    it.p("task/environment/Dockerfile").write_text(DF)
+    write_json(it.p("_spec/spec.json"), dict(SPEC, image=IMAGE))
+    it.save()
+    from tbsgen.models import FakeClient
+    client = FakeClient(P.ledger, P.cfg, [{"stage": "S8", "text":
+        f"=== FILE: task/environment/Dockerfile ===\n{DF}=== END ===\n"}])
+    P._clients["repair"] = client
+    P.run(max_steps=2, until="S5G")
+    assert it.load().state["status"] == "dropped"
+    assert not client.log and not it.state.get("dockerfile_lint_repaired")
+    assert it.p("task/environment/Dockerfile").read_text() == DF

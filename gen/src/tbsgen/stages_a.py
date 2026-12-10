@@ -1522,12 +1522,6 @@ def _image_failure(P, it, result):
             return it.finish("parked", "parked:infra")
         delay = (600, 1800, 3600)[min(n, 3) - 1]
         return it.finish("waiting", f"S6I:infra:{gate}", retry_at=time.time() + delay)
-    if (gate == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
-            and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
-        it.state["dockerfile_lint_repaired"] = True
-        it.save()
-        if _repair_dockerfile_lint(P, it, result):
-            return it.goto("S6I", "dockerfile lint repaired")
     why = "readymade_image" if gate == "readymade_image" else f"image_build_failed:{gate}"
     feedback = dict(why=why, finding=result["error"], action="Choose another base or drop that package."
                     if gate == "readymade_image" else "Correct the image and retest the declared pins.")
@@ -1549,6 +1543,12 @@ def s6i(P, it):
         if not result["ok"]:
             if it.state.get("image_resume_stage"):
                 raise taskimage.ImageUnavailable(f"S6I restore failed at {result['failed_gate']}: {result['error']}")
+            if (result["failed_gate"] == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
+                    and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
+                it.state["dockerfile_lint_repaired"] = True
+                it.save()
+                if _repair_dockerfile_lint(P, it, result):
+                    return it.goto("S6I", "dockerfile lint repaired")
             return _image_failure(P, it, result)
         _record_image_result(it, result)
         taskimage.record_base(taskimage.catalog_path(P.cfg), result["base"], it.item_id, result)

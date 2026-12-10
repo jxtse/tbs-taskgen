@@ -173,7 +173,7 @@ def test_s4c_setup_sh_staged_and_stop_hook_dockerfile_lint(tmp_path):
     assert r2.returncode == 0 and r2.stdout.strip() == ""
 
 
-def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path):
+def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path, monkeypatch):
     fixed_reply = (
         "=== FILE: task/environment/Dockerfile ===\n"
         "FROM python:3.11-slim\n"
@@ -197,7 +197,8 @@ def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path):
     it.save()
 
     res = taskimage.lint_failure(["pip: expected an exact version pin, got 'numpy'"])
-    stages_a._image_failure(P, it, res)
+    monkeypatch.setattr(taskimage, "build", lambda *args, **kwargs: res)
+    stages_a.s6i(P, it)
     it.load()
     assert it.state["stage"] == "S6I" and it.state["status"] == "active"
     assert it.state["dockerfile_lint_repaired"] is True
@@ -208,7 +209,7 @@ def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path):
     assert fake.log[-1]["effort"] == "low"
 
 
-def test_s6i_dockerfile_lint_repair_invalid_falls_through(tmp_path):
+def test_s6i_dockerfile_lint_repair_invalid_falls_through(tmp_path, monkeypatch):
     bad_reply = (
         "=== FILE: task/environment/Dockerfile ===\n"
         "FROM python:latest\n"
@@ -233,7 +234,8 @@ def test_s6i_dockerfile_lint_repair_invalid_falls_through(tmp_path):
     it.save()
 
     res = taskimage.lint_failure(["pip: expected an exact version pin, got 'numpy'"])
-    stages_a._image_failure(P, it, res)
+    monkeypatch.setattr(taskimage, "build", lambda *args, **kwargs: res)
+    stages_a.s6i(P, it)
     it.load()
     assert (env / "Dockerfile").read_text() == orig  # unchanged on rejected repair
     assert read_json(it.p("S6I_lint_repair.json"))["ok"] is False
