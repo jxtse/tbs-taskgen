@@ -79,7 +79,7 @@ def _active_item_dir(path: Path, obj) -> Path | None:
     item_dir = parent.parent
     if item_dir.parent.name != "items":
         return
-    return item_dir if (item_dir.parent.parent / ".pool-active").is_dir() else None
+    return item_dir
 
 
 def write_json(path: Path, obj, atomic: bool = True):
@@ -88,7 +88,7 @@ def write_json(path: Path, obj, atomic: bool = True):
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=str))
     with pool_index_lock(item.parent.parent) if item else contextlib.nullcontext():
-        if item:
+        if item and (item.parent.parent / ".pool-active").is_dir():
             mark_pool_active(item.parent.parent, item.name)
         os.replace(tmp, path) if atomic else tmp.rename(path)
 

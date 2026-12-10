@@ -317,9 +317,13 @@ def running(P) -> list[dict]:
         _prune_inactive(P, indexed, agent_active | calib_active)
         return out
     index_enabled = P.cfg["run"].get("pool_index", False)
-    if index_enabled:
-        # Start marker publication before enumerating owners (including concurrent new items).
-        _index_dir(P).mkdir(parents=True, exist_ok=True)
+    with pool_index_lock(Path(P.store.root)) if index_enabled else contextlib.nullcontext():
+        return _scan_running(P, index_enabled)
+
+
+def _scan_running(P, index_enabled):
+    from .stages_b import _occupied_slots
+    out = []
     dirs = _items(P)
     agent_active = set()
     for d in dirs:
@@ -329,7 +333,7 @@ def running(P) -> list[dict]:
                 agent_active.add(d.name)
                 out.append(dict(key=kind, job=r.get("job_name"), item=d.name))
     calib_active = set()
-    for job, who in _occupied_slots(P, active_items=calib_active):
+    for job, who in _occupied_slots(P, item_ids=[d.name for d in dirs] if index_enabled else None, active_items=calib_active):
         key = "S9R" if who == "review" else f"S9:{who}"
         out.append(dict(key=key, job=job, item=None))
     if index_enabled and len(dirs) > INDEX_MIN_ITEMS:

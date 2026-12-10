@@ -63,3 +63,19 @@ def test_unresolved_legacy_intent_stays_indexed(tmp_path, monkeypatch):
     assert [r["job"] for r in pools.running(p)] == ["late"]
     p.cfg["run"]["pool_index"] = False
     assert pools.active_item_ids(p) is None
+
+
+def test_publication_spanning_bootstrap(tmp_path, monkeypatch):
+    from tbsgen.config import load_config
+    from tbsgen.pipeline import Pipeline
+    p = Pipeline(load_config(overrides={"run": {"root": str(tmp_path), "pool_index": True}}))
+    monkeypatch.setattr(pools, "INDEX_MIN_ITEMS", 0)
+    write = Path.write_text
+    def bootstrap(path, *args, **kwargs):
+        if path.name.startswith("run.json.tmp"):
+            assert pools.running(p) == []
+            assert pools.active_item_ids(p) == []
+        return write(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "write_text", bootstrap)
+    publish(tmp_path)
+    assert pools.active_item_ids(p) == ["i"]
