@@ -873,11 +873,10 @@ def pkg(P, it):
             v = dict(v, ok=False, errors=list(v.get("errors") or []) + [f"targeting_leak: {tl[:3]}"])
     if it.state.get("prereview_pending"):
         return prereview_flow.finish_package(it, out, v)
-    official_failures = set(v.get("official_failures") or ())
-    official_only_pre = not v["ok"] and bool(v.get("errors")) and set(map(str, v["errors"])) <= official_failures
-    if it.state.get("thresholds_locked") and (v["ok"] or v.get("run_solution_timeouts", {}).get("errors")
-                                              or official_only_pre):
-        # an official-format failure must not hide a locked-revision failure: check the locked baseline too
+    official_failures = {e for e in (v.get("official_failures") or ()) if _official_format_only(e)}
+    if it.state.get("thresholds_locked"):
+        # every locked revision checks its baseline, whatever else failed: no parkable diagnostic (a verifier
+        # timeout, known or unknown, or an official format check) may hide a changed reference/hidden/truth
         why = _revision_pkg_problem(it, gate)
         if not why and locked_package and not it.state.get("locked_tree_sha"):
             why = "cannot verify the reviewed reference and hidden/truth trees"
@@ -2625,6 +2624,17 @@ def withdraw(P, item_id: str, reason: str) -> bool:
                      dict(item_id=item_id, withdrawn=True, reason=reason, ts=time.time()))
     P.store.event("release_withdrawn", item=item_id, reason=reason)
     return True
+
+
+# Official static checks whose failure is a statement / packaging-format problem a person can repair without
+# touching the task's science: parking (not dropping) a reviewed task is limited to these.  Semantic checks (reward
+# range, verifier wiring, network, resources, ...) and any check that could not run keep the normal retry/drop.
+OFFICIAL_FORMAT_CHECKS = ("check-task-absolute-path", "check-instruction-suffix", "check-task-readme", "check-canary")
+
+
+def _official_format_only(error: str) -> bool:
+    name, _, msg = str(error).partition(": ")
+    return name in OFFICIAL_FORMAT_CHECKS and not msg.startswith("could not run")
 
 
 def _revision_retry(P, it, why: str, exhausted: str = "dropped"):

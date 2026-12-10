@@ -504,3 +504,41 @@ def test_official_failure_does_not_hide_a_changed_locked_truth(tmp_path, monkeyp
     stages_b.pkg(pipeline, it)
     assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed"), it.state["reason"]
     assert any("locked reference" in e for e in read_json(it.p("PKG_check.json"))["errors"])
+
+
+def test_unknown_timeout_does_not_hide_a_changed_locked_truth(tmp_path):
+    """Codex re-review on #94: an unknown run_solution timeout is parkable, so the locked-baseline check must run with
+    it too; a changed hidden truth then drops the revision instead of parking it as a timeout problem."""
+    from tbsgen import review as review_mod
+    pipeline, it, _ = _setup(tmp_path, "run_solution(dynamic())", locked=True)
+    it.state["locked_tree_sha"] = stages_b._locked_tree_sha(it.p("pkg"))
+    it.state["revision_data_hash"] = review_mod.pkg_data_hash(it.p("pkg"))
+    it.save()
+    it.p("runs/s7-1/detA/tests/truth/sample").write_text("2")
+    stages_b.pkg(pipeline, it)
+    assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed"), it.state["reason"]
+    assert any("locked reference" in e for e in read_json(it.p("PKG_check.json"))["errors"])
+
+
+def test_only_format_checks_of_the_real_validator_are_parkable(tmp_path):
+    """Codex re-review on #94: parking is limited to statement/packaging-format checks.  With the real official
+    validator a bare file name in the statement is parkable; a grader that can write a reward of 2 is not."""
+    import test_official_layout as T
+    from tbsgen import official, official_ci
+    src = T.build_package(tmp_path / "src")
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(T.SPEC), thresholds=T.THRESHOLDS, item_id="item")
+    assert official_ci.run(out)["ok"], official_ci.run(out)["failures"]
+    ins = out / "instruction.md"
+    ins.write_text(ins.read_text().replace("\n\n", '\n\nExample: {"file": "series.csv"}\n\n', 1))
+    fails = official_ci.run(out)["failures"]
+    assert fails and all(f.startswith("check-task-absolute-path") for f in fails), fails
+    assert all(stages_b._official_format_only(f) for f in fails)
+    ins.write_text(ins.read_text().replace('Example: {"file": "series.csv"}\n\n', ""))
+    (official.tests_path(out) / "reward_hook.py").write_text(
+        f"# {official.canary(official.DEFAULTS)}\n"
+        'from pathlib import Path\nPath("/logs/verifier/reward.txt").write_text("2")\n')
+    fails = official_ci.run(out)["failures"]
+    assert fails and all(f.startswith("check-binary-reward") for f in fails), fails
+    assert not any(stages_b._official_format_only(f) for f in fails), fails
+    assert not stages_b._official_format_only("check-task-absolute-path: could not run (OSError: x)")
