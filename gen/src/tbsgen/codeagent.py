@@ -343,8 +343,7 @@ AGENT_DOCKERFILE = """FROM {image}
 # toolchains are installed by the agent while it works (allowlisted package hosts), not at build time
 WORKDIR /app
 COPY work /work
-{repo_check}
-{hook_setup}
+{repo_check}{hook_setup}
 RUN mkdir -p /app/out /logs/verifier && chmod -R a+rwX /work /app
 """
 
@@ -506,7 +505,7 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
                                                       lint_check=IMAGE_LINT_CHECK + "\n" if lint else ""))
         hook_script.chmod(0o755)
         (out / "environment" / "work" / "contract" / "claude-stop-settings.json").write_text(CLAUDE_STOP_SETTINGS)
-        hook_setup = ("RUN mkdir -p /app/.claude /root/.claude && "
+        hook_setup = ("\nRUN mkdir -p /app/.claude /root/.claude && "
                       "cp /work/contract/claude-stop-settings.json /app/.claude/settings.json && "
                       "cp /work/contract/claude-stop-settings.json /root/.claude/settings.json")
     (out / "environment" / "Dockerfile").write_text(AGENT_DOCKERFILE.format(

@@ -84,3 +84,27 @@ def test_staged_author_opt_ins(tmp_path, monkeypatch, images, enabled):
         prompts_code.CODE_PROMPT_VERSION if images else prompts_code.LEGACY_CODE_PROMPT_VERSION)
     assert rec["prompt_version"] == version
     assert version in (tree / "environment/work/contract/check_spec.py").read_text()
+
+
+def test_default_staged_task_matches_base(tmp_path):
+    import types
+
+    # Execute the pinned base task writer on identical inputs, then compare every staged file.
+    base = types.ModuleType("tbsgen.base_codeagent")
+    base.__package__ = "tbsgen"
+    source = subprocess.check_output(["git", "show", "2bc9be9:gen/src/tbsgen/codeagent.py"])
+    exec(compile(source, "base_codeagent.py", "exec"), base.__dict__)
+    item = Store(tmp_path / "run").item("example")
+    item.save()
+    item.p("fulltext.txt").write_text("paper")
+    item.p("S4c").mkdir()
+    item.p("S4c/setup.sh").write_text("diagnostic")
+    item.p("S4c/HOWTO.md").write_text("setup instructions")
+    cfg = load_config(overrides={"taskimage": {"enabled": True}})
+    def stage(module, target):
+        work = tmp_path / "inputs"
+        module.stage_inputs(cfg, item, work, with_contract=True)
+        module.build_agent_task(cfg, "S5G", item.item_id, work, target, "instruction",
+                                ["spec.json"], 30, image_outputs=True)
+        return {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    assert stage(codeagent, tmp_path / "actual") == stage(base, tmp_path / "base")
