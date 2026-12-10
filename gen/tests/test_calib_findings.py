@@ -116,7 +116,7 @@ def test_s10_refuses_easy(tmp_path):
     P.cfg["calib"]["policy"] = "ds4"
     stages_b.s10(P, it)
     assert stages_b._live_release(P, iid) is None
-    assert it.load().state["status"] == "dropped"
+    assert it.load().state["stage"] == "S9"
 
 
 def test_legacy_medium_requires_rescore(tmp_path):
@@ -247,3 +247,4 @@ def test_same_limits_require_package_identity(tmp_path, mutation):
     stages_b.s9(P, it)
     assert it.load().state["status"] == "waiting"
     assert len(_runs(P, iid)) == 8
+
