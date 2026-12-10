@@ -755,6 +755,12 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         raise ValueError("review.release_models must be a list of model names")
     if "hosts" in cfg["fulltext"]["remote"]:
         raise ValueError("fetch.remote.hosts is unsupported: configure a single remote host with remote.host")
+    calib = cfg["calib"]
+    for key in ("ds4_student_runs", "ds4_teacher_runs", "ds4_medium_min"):
+        if type(calib[key]) is not int or calib[key] < 1:
+            raise ValueError(f"calib.{key} must be a positive integer")
+    if calib["ds4_medium_min"] > calib["ds4_student_runs"]:
+        raise ValueError("calib.ds4_medium_min exceeds ds4_student_runs")
     validate_package_limits(cfg)
     return cfg
 

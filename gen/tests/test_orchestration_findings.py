@@ -1,0 +1,14 @@
+import pytest
+
+from tbsgen import cli, retry
+from tbsgen.config import load_config
+from tbsgen.pipeline import HANDLERS, STAGE_GROUPS
+from tbsgen.state import write_json
+from test_retry_policy import pipeline, item
+
+
+@pytest.mark.parametrize("key,value", [("ds4_student_runs", 0), ("ds4_teacher_runs", False),
+                                        ("ds4_medium_min", 0), ("ds4_medium_min", 5)])
+def test_ds4_config_bounds(key, value):
+    with pytest.raises(ValueError, match=key):
+        load_config(overrides={"calib": {key: value}})
