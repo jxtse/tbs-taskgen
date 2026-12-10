@@ -379,7 +379,13 @@ def logical_entries(pkg: Path, rel: str):
     if not tar.is_file():
         return
     with tarfile.open(tar) as tf:
-        members = {Path(rel) / m.name.lstrip("./"): m for m in tf.getmembers() if m.name.strip("./")}
+        members = {}
+        for m in tf.getmembers():
+            name = m.name
+            while name.startswith("./"):     # only a "./" prefix: a dotfile keeps its leading dot
+                name = name[2:]
+            if name.strip("/") not in ("", "."):
+                members[Path(rel) / name] = m
         yield Path(rel).as_posix(), None
         for path in sorted(members):
             m = members[path]

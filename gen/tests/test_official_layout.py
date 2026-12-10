@@ -772,3 +772,18 @@ def test_official_content_identity_still_detects_a_changed_truth_or_solution(tmp
     out3 = tmp_path / "tasks3" / "spike-decay-fit"
     official.convert(solved, out3, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
     assert stages_b._locked_tree_sha(out3) != base_tree
+
+
+def test_packed_dotfiles_keep_their_name_in_the_content_identity(tmp_path):
+    """A hidden dotfile next to a same-named plain file must stay distinct after packing (Codex review on #93)."""
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    (src / "tests/hidden/.answer.txt").write_text("dot\n")
+    (src / "tests/hidden/answer.txt").write_text("plain\n")
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert "hidden" in official.packed_subs(out)
+    names = [n for n, _ in official.logical_entries(out, "tests/hidden")]
+    assert "tests/hidden/.answer.txt" in names and "tests/hidden/answer.txt" in names
+    assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
+    assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
