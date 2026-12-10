@@ -574,3 +574,14 @@ def test_official_fixture_bytes(tmp_path):
     official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
     staged = official.stage_tests(out, tmp_path / "staged")
     assert (staged / "criteria/labels.txt").read_bytes() == fixture.read_bytes()
+
+
+def test_long_public_archive_member(tmp_path):
+    import tarfile
+    src = build_package(tmp_path / "src")
+    name = "x" * 101
+    (official.data_path(src) / name).write_bytes(b"sample")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    with tarfile.open(out / "tests/app_data.tar") as archive:
+        assert archive.extractfile(name).read() == b"sample"

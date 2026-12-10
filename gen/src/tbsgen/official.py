@@ -919,7 +919,7 @@ def _pack(tests: Path, sub: str) -> bool:
     members = [p for p in root.rglob("*") if p.is_file()]
     if not any(p.name == "Dockerfile" or p.suffix.lstrip(".") in CANARY_EXT for p in members):
         return False
-    with tarfile.open(tests / f"{sub}.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+    with tarfile.open(tests / f"{sub}.tar", "w", format=tarfile.PAX_FORMAT) as tf:
         for p in sorted(root.rglob("*")):
             tf.add(p, arcname=p.relative_to(root).as_posix(), recursive=False, filter=_normalized)
     shutil.rmtree(root)
@@ -949,7 +949,7 @@ def _app_data_tar(pkg: Path) -> bool:
     src = data_path(pkg)
     if not src.is_dir():
         return False
-    with tarfile.open(tests_path(pkg) / "app_data.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+    with tarfile.open(tests_path(pkg) / "app_data.tar", "w", format=tarfile.PAX_FORMAT) as tf:
         for p in sorted(src.rglob("*")):
             tf.add(p, arcname=p.relative_to(src).as_posix(), recursive=False, filter=_normalized)
     return True
