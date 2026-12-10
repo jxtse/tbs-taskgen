@@ -644,8 +644,8 @@ class Pipeline:
         by_stage = Counter((i.state["stage"], i.state["status"]) for i in items)
         ordered_stage = sorted(by_stage.items(), key=lambda kv: (registry.order_key(kv[0][0]), kv[0][1]))
         active_ids = pools.active_item_ids(self)
-        ru_items = [self.store.item(iid) for iid in active_ids if (self.store.root / "items" / iid).is_dir()] \
-            if active_ids is not None else items
+        active = set(active_ids) if active_ids is not None else None
+        ru_items = [it for it in items if active is None or it.item_id in active]
         out = dict(n=len(items), by_status=dict(Counter(i.state["status"] for i in items)),
                    by_stage={f"{registry.display(stage)}/{status}": n for (stage, status), n in ordered_stage},
                    reasons=dict(Counter(i.state.get("reason") for i in items if i.state.get("reason"))),

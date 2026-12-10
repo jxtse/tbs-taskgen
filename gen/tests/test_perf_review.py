@@ -28,6 +28,14 @@ def test_cache_rejects_link(tmp_path, monkeypatch):
     assert cache is None
 
 
+def test_status_skips_corrupt_marker(tmp_path, monkeypatch):
+    p = Pipeline(load_config(None, {"run": {"root": str(tmp_path)}}))
+    iid, = p.ingest([{"doi": "10.1/status"}])
+    p.store.item(iid).p("state.json").write_text("{")
+    monkeypatch.setattr(pools, "active_item_ids", lambda _: [iid])
+    assert p.status()["n"] == 0
+
+
 def test_released_spec_refresh(tmp_path):
     (tmp_path / "release").mkdir()
     (tmp_path / "release/manifest.jsonl").write_text('{"item_id":"x","label":"hard"}\n')
