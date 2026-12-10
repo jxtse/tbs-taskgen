@@ -10,10 +10,11 @@ from tbsgen.state import write_json
 
 
 @pytest.mark.parametrize("stage", ["S6A", "S6M", "S6C", "S8"])
+@pytest.mark.parametrize("continuations", [1, 2])
 @pytest.mark.parametrize("cache", [False, True])
-def test_stage_request(tmp_path, monkeypatch, stage, cache):
+def test_stage_request(tmp_path, monkeypatch, stage, cache, continuations):
     cfg = load_config(None, {"run": {"root": str(tmp_path)}, "budget": {"daily_usd_total": 100}, "gen": {
-        "s6a_max_tokens": 1000, "s6c_max_tokens": 1000, "prompt_cache": cache},
+        "s6a_max_tokens": 1000, "s6c_max_tokens": 1000, "continue_calls": continuations, "prompt_cache": cache},
         "models": {"teacher": {"url": "http://localhost/messages", "key_env": None}}})
     p = Pipeline(cfg)
     client = models.TeacherClient(p.ledger, cfg, "teacher")
@@ -42,8 +43,8 @@ def test_stage_request(tmp_path, monkeypatch, stage, cache):
     else:
         {"S6A": stages_a.s6a, "S6C": stages_b.s6c, "S6M": stages_a.s6m}[stage](p, item)
         assert isinstance(sent[0], str)
-        assert len(sent) == 2
-        if cache and stage == "S6C":
+        assert len(sent) == 1 + continuations
+        if cache and stage == "S6C" and continuations > 1:
             assert sent[1][0] == {"type": "text", "text": sent[0], "cache_control": {"type": "ephemeral"}}
         else:
             assert sent[1].startswith(sent[0])

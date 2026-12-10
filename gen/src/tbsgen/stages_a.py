@@ -258,7 +258,8 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
             m |= {need_prefix[0] + "*"}
         return m
 
-    for _ in range(P.cfg["gen"].get("continue_calls", 1)):
+    continuations = P.cfg["gen"].get("continue_calls", 1)
+    for _ in range(continuations):
         if not missing():
             break
         shown = "\n".join(f"=== FILE: {k} ===\n{v}" for k, v in files.items())
@@ -266,7 +267,7 @@ def chat_files(P, it, role: str, stage: str, user: str, need: set[str], max_toke
                      "repeat them):\n" + shown + "\n=== END ===\n\nNow write ONLY these missing files, consistent with the "
                      f"files above: {sorted(missing())}.  Keep code compact.  Format: === FILE: <path> === blocks, then "
                      "=== END ===")
-        cache = stage == "S6C" and P.cfg["gen"].get("prompt_cache", False)
+        cache = continuations > 1 and stage == "S6C" and P.cfg["gen"].get("prompt_cache", False)
         r = client.chat(SYSTEM, cont_tail if cache else user + cont_tail, stage=stage, item=it.item_id,
                         max_tokens=max_tokens, **({"cached_prefix": user} if cache else {}))
         save_raw(it, stage, r)
