@@ -332,6 +332,27 @@ def _budget_sentence(sentence: str) -> bool:
     return bool(re.fullmatch(r"[\s*_]*[.!?]?[\s*_]*", sentence[m.end():], re.I))
 
 
+_CLAUSE = re.compile(r"\s*(?:;|,\s*(?:and\s+|then\s+)?|\s+and\s+(?=(?:save|write|put|store|place|produce|output)\b))\s*",
+                     re.I)
+
+
+def _without_budget(sentence: str) -> str:
+    """The sentence without its agent-budget part.  A sentence that is only a budget goes; when the budget shares
+    the sentence with another requirement (\"Time budget: about 2 hours; save results in /app/output.\") only the
+    budget clause goes and the rest is kept, so no output requirement is lost with the budget."""
+    if not _budget_sentence(sentence):
+        return sentence
+    clauses = _CLAUSE.split(sentence)
+    if len(clauses) == 1:
+        return ""
+    rest = [c for c in clauses if c.strip() and not AGENT_BUDGET.search(c)]
+    if not rest or all(re.fullmatch(r"[\s*_.!?]*", c) for c in rest):
+        return ""
+    out = ", ".join(c.strip() for c in rest)
+    out = out[0].upper() + out[1:]
+    return out if re.search(r"[.!?]\**$", out) else out + "."
+
+
 def has_agent_budget(text: str) -> bool:
     """A statement still states an agent time budget (the post-condition of strip_time_budget).  The same
     per-sentence / budget-context rule is used, so a data span or the verifier's own limit is not a budget."""
@@ -394,7 +415,7 @@ def strip_time_budget(text: str) -> str:
             i = _value_after(lines, i)          # the heading itself goes, and its bare-duration body
             continue
         parts = _sentences(line)
-        kept = [x for x in parts if not _budget_sentence(x)]
+        kept = [r for r in (_without_budget(x) for x in parts) if r]
         if not kept:
             i = _value_after(lines, i)          # a bare "Time budget:" label takes its duration paragraph
             continue
