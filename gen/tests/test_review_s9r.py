@@ -3212,17 +3212,37 @@ def test_review_cap_cannot_bypass_its_stage(budget):
         load_config(overrides={"budget": budget})
 
 
-def test_review_preflight_settled_once_and_tiny_hold_refused(tmp_path):
-    from tbsgen.budget import BudgetStop
-    P, iid, _ = _env(tmp_path)
+@pytest.mark.parametrize("outcome,agent,expected", [
+    ("cancelled_unstarted", 0, 0), ("probe_migration_cancelled", 0, 0),
+    ("not_started", 0, 0.01), ("reported", 0.55, 0.56)])
+def test_review_books_only_invoked_launcher(tmp_path, outcome, agent, expected):
+    from tbsgen import calib, stages_b
+    P, iid, jobs = _env(tmp_path, stale_remote_grace_s=0)
     P.cfg["budget"]["item_review_usd_cap"] = 1
-    P.cfg["review"]["preflight_usd"] = 0.04
-    call = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="first", send=True)
-    for _ in range(2):
-        P.ledger.settle(call, 0.94)
-        assert P.ledger.settled_usd(call, iid, "S9R") == pytest.approx(0.98)
-    with pytest.raises(BudgetStop, match="item_review_usd"):
-        P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="retry", send=True)
+    if outcome in ("cancelled_unstarted", "probe_migration_cancelled"):
+        call = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="intent")
+        P.ledger.cancel_unstarted_job(iid, "S9R", "intent", call, outcome)
+    else:
+        if outcome == "not_started":
+            P.cfg["calib"]["remote_launchers"] = ["teach.sh"]
+            (tmp_path / "harbor/teach.sh").write_text(
+                "#!/bin/bash\necho 'relay preflight http=200'\necho 'image build failed'\nexit 1\n")
+        it = P.store.item(iid)
+        it.state.update(review_round=1, calib_label="hard")
+        it.goto("S9R", "calibrated")
+        stages_b.s9r(P, it)
+        [rec] = _runs(P, iid, "review")
+        call = rec["ledger_call"]
+        if outcome == "not_started":
+            assert calib.reconcile_remote(P.cfg, rec, P.ledger, lambda r: stages_b._save_review(it, r)) == "not_started"
+        else:
+            _finish(jobs, rec["job_name"], cost=agent, verdict=V("pass"))
+            ingest(P, it)
+        assert P.ledger.settled_usd(call, iid, "S9R") == pytest.approx(expected)
+        P.ledger.settle(call, agent, kind=outcome)
+    assert P.ledger.settled_usd(call, iid, "S9R") == pytest.approx(expected)
+    retry = P.ledger.reserve("opus", "S9R", iid, True, est_usd=1, reservation_key="retry")
+    assert P.ledger.review_job_allowance(iid, "S9R", retry) == pytest.approx(1 - expected)
 
 
 def test_uncapped_review_ignores_preflight():

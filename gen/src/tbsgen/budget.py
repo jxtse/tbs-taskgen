@@ -346,7 +346,6 @@ class Ledger:
                         db.execute("UPDATE calls SET status='sent' WHERE id=?", held)
                     db.commit()
                     return held[0]
-            preflight = None
             if real:
                 remaining = _review_remaining(db, b, item, stage)
                 if remaining is not None:
@@ -440,15 +439,15 @@ class Ledger:
                 if n >= int(cap_i):
                     raise BudgetStop("item_calls", f"{item} {cap_i} calls")
             if reservation_key is not None and readmit:
-                db.execute("UPDATE calls SET status='sent', est_usd=?, preflight_usd=?, usd=NULL, ended=NULL, cost_kind=NULL "
-                           "WHERE id=?", (est, preflight, held[0]))
+                db.execute("UPDATE calls SET status='sent', est_usd=?, preflight_usd=NULL, usd=NULL, ended=NULL, cost_kind=NULL "
+                           "WHERE id=?", (est, held[0]))
                 db.commit()
                 return held[0]
             cur = db.execute(
-                "INSERT INTO calls(day,started,model,real,stage,item,status,est_usd,prompt_sha,harden,variant,reservation_key,preflight_usd) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO calls(day,started,model,real,stage,item,status,est_usd,prompt_sha,harden,variant,reservation_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (day, time.time(), model, int(real), stage, item, "sent" if send else "reserved", est, prompt_sha, hk or None,
-                 vk or None, reservation_key, preflight))
+                 vk or None, reservation_key))
             db.execute("COMMIT")
             return cur.lastrowid
         except BudgetStop as exc:
@@ -516,10 +515,11 @@ class Ledger:
     def _settle(db, call_id, usd, status, note, kind, usage):
         kind = "reservation" if usd is None else (kind or "reported")
         u = usage or {}
-        db.execute("UPDATE calls SET ended=?, status=?, usd=COALESCE(? + CASE WHEN ? THEN COALESCE(preflight_usd,0) ELSE 0 END, est_usd), error=?, cost_kind=?, "
+        db.execute("UPDATE calls SET ended=?, status=?, preflight_usd=CASE WHEN status='reserved' THEN NULL ELSE preflight_usd END, "
+                   "usd=COALESCE(? + CASE WHEN status='reserved' THEN 0 ELSE COALESCE(preflight_usd,0) END, est_usd), error=?, cost_kind=?, "
                    "in_tok=COALESCE(?, in_tok), out_tok=COALESCE(?, out_tok), cache_read=COALESCE(?, cache_read), "
                    "cache_write=COALESCE(?, cache_write) WHERE id=?",
-                   (time.time(), status, usd, kind not in ("not_launched", "not_started", "expired_unsent"), note[:500], kind, u.get("input_tokens"), u.get("output_tokens"),
+                   (time.time(), status, usd, note[:500], kind, u.get("input_tokens"), u.get("output_tokens"),
                     u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"), call_id))
 
     # ------------------------------------------------------------------ breaker / reports

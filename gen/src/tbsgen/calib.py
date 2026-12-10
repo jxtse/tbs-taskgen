@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 import tomllib
 
@@ -1130,6 +1131,13 @@ def apply_review_budget(cfg, rec, ledger, call, conf):
         write_json(Path(rec["config"]), conf)
 
 
+def review_launcher_argv(cfg, rec, ledger, argv):
+    if rec["who"] != "review" or cfg["budget"].get("item_review_usd_cap") is None:
+        return argv
+    return [sys.executable, "-I", str(Path(__file__).with_name("review_preflight.py").resolve()),
+            str(ledger.path.resolve()), str(rec["ledger_call"]), str(cfg["review"].get("preflight_usd", 0.01)), *argv]
+
+
 def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
     """intent -> reserved -> launched.  `save(rec)` persists the run record; it is called after every step so a
     crash at any point is recoverable. Resume submits an unsent intent, or reconciles its launch permit."""
@@ -1227,10 +1235,8 @@ def _start_launcher(cfg, rec, ledger, save, reserve_job):
         save(rec)
         return rec
     # the launcher's exit status is written next to the log, so a launcher that dies at once is visible
-    inner = (f"cd {shlex.quote(root)} && env -u PYTHONPATH -u VIRTUAL_ENV ./{launcher} run "
-             f"{shlex.quote(rec['config'])} > {shlex.quote(str(log))} 2>&1; "
-             f"echo $? > {shlex.quote(str(log) + '.exit')}")
-    inner = permit_command(rec, Path(rec["config"]).parent, inner)
+    if not rec.get("launch_permit"):
+        rec["launch_permit"] = new_permit(Path(rec["config"]).parent)
     rec.update(log=str(log), tmux=rec.get("tmux") or rec["job_name"][-60:], launch_attempted=time.time(),
                launcher_script=launcher, launcher_root=root, remote_route=is_remote_launcher(c, launcher))
     if Path(str(log) + ".exit").exists():
@@ -1240,6 +1246,10 @@ def _start_launcher(cfg, rec, ledger, save, reserve_job):
     if call != rec.get("ledger_call"):  # an unsent reservation rolled into a new budget day
         rec["ledger_call"] = call
     save(rec)
+    argv = review_launcher_argv(cfg, rec, ledger, [f"./{launcher}", "run", rec["config"]])
+    inner = (f"cd {shlex.quote(root)} && env -u PYTHONPATH -u VIRTUAL_ENV {shlex.join(argv)} "
+             f"> {shlex.quote(str(log))} 2>&1; echo $? > {shlex.quote(str(log) + '.exit')}")
+    inner = permit_command(rec, Path(rec["config"]).parent, inner)
     try:
         r = subprocess.run([c.get("tmux_bin", "tmux"), "new-session", "-d", "-s", rec["tmux"],
                             "bash", "-lc", inner], capture_output=True, text=True, timeout=60)

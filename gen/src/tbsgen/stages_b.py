@@ -1707,6 +1707,7 @@ def manual_launch(P, it, job, attempt):
         # The wrapper records the exit even if the operator's CLI is interrupted.
         try:
             wrapper = ["sh", "-c", '"$@"; rc=$?; echo "$rc" > "$0"; exit "$rc"', str(log) + ".exit"]
+            argv = calib.review_launcher_argv(cfg, rec, P.ledger, argv)
             with log.open("w") as output:
                 process = subprocess.Popen(wrapper + argv, cwd=root if root and launcher else None,
                                            stdout=output, stderr=subprocess.STDOUT)
