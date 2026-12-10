@@ -1288,12 +1288,10 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         previous = prior["identity"]
         if (previous.get("job"), previous.get("trial")) != (identity.get("job"), identity.get("trial")):
             continue
-        if prior.get("state") == "failed_confirmed":
-            continue
         old_key = json.dumps([it.item_id, name, _repair_key(previous)])
         old_row = P.ledger.repair_call(old_key, it.item_id, stage, prior.get("call_id"))
-        if ("response" in prior or prior.get("state") in (None, "sent")
-                or old_row and old_row[1] in ("ok", "sent")):
+        if ("response" in prior or prior.get("state") != "reserved"
+                or old_row and old_row[1] in ("ok", "sent", "error")):
             _discard_repair(other)
             raise RepairInputsChanged("repair_inputs_changed:job allowance used")
     row = P.ledger.repair_call(ledger_key, it.item_id, stage, attempt.get("call_id"))
@@ -1886,8 +1884,6 @@ def s6i(P, it):
                 else:
                     it.state["dockerfile_lint_repaired"] = True
                     it.save()
-            if stale and (it.state.get("image_retry_used") or not _can_reauthor(P, it)):
-                raise stale
             return _image_failure(P, it, result)
         _record_image_result(it, result)
         taskimage.record_base(taskimage.catalog_path(P.cfg), result["base"], it.item_id, result)

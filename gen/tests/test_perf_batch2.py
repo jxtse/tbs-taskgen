@@ -411,6 +411,22 @@ def test_charged_failure_has_no_paid_retry(tmp_path, monkeypatch):
     assert len(client.log) == 1
 
 
+def test_changed_manifest_cannot_buy_second_repair(tmp_path, monkeypatch):
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    client.real = True
+    pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
+    client.script = [{"stage": "S8", "error": "stream", "usage": {"input_tokens": 300}}]
+    pipeline.step(item)
+    item.p("task/environment/requirements.txt").write_text("numpy==2.2.0")
+    # Reopen the same job as an operator would, including with fresh retry state.
+    for flag in ("image_retry_used", "dockerfile_lint_repaired"):
+        item.state.pop(flag, None)
+    item.goto("S6I", "resume")
+    pipeline.step(item)
+    assert len(client.log) == 1
+    assert item.load().state["image_retry_used"]
+
+
 def test_charged_repair_error_does_not_repurchase(tmp_path, monkeypatch):
     pipeline, item, client = _lint_item(tmp_path, monkeypatch)
     client.real = True
@@ -507,5 +523,4 @@ def test_lint_replay_preserves_newer_edit(tmp_path, monkeypatch, partial, edited
     changed.write_text("newer edit")
     p.step(it)
     assert changed.read_text() == "newer edit"
-    assert it.load().state["status"] == "paused"
-    assert not it.state.get("image_retry_used") and len(client.log) == 1
+    assert it.load().state["image_retry_used"] and len(client.log) == 1
