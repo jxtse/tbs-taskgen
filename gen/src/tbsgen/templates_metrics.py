@@ -259,18 +259,21 @@ def _unlocked(tests_root, hidden_root):
     return [p for p in paths if not os.path.islink(p) and os.lstat(p).st_mode & (stat.S_IRWXG | stat.S_IRWXO)]
 
 
+LOCAL_MEASUREMENT = False
+
+
 def _sandbox_prepare(input_dir, out):
     """v0.3: when the verifier runs as root (Harbor), run the agent program as `nobody` and make the
     answer-bearing tests/truth unreadable to it, so solution_cli.py cannot read ground truth.
-    Returns (user, group, env) for subprocess.run, or None when not root (self-hosted validator runs our own
-    reference/baselines as an unprivileged uid; nothing untrusted runs there)."""
+    Trusted local measurement can run unprivileged. Packaged verifiers require the identity transition."""
     if os.geteuid() != 0:
-        return None
+        if LOCAL_MEASUREMENT:
+            return None
+        raise PermissionError("root verifier identity required to lock tests and change uid")
     import pwd
-    try:
-        pw = pwd.getpwnam("nobody")
-    except KeyError:
-        return None
+    pw = pwd.getpwnam("nobody")
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        raise PermissionError("unprivileged verifier child identity required")
     # v2.1: lock everything under the tests root (parent of HIDDEN, i.e. /tests) except the hidden-input tree.
     # v2.3 (review of e2e-iter1): the agent workspace pass must not follow symlinks -- an agent-made
     # /app/leak -> /tests/truth used to be chmod-ed 0777 through the link -- and the lock runs AFTER it and is

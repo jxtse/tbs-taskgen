@@ -311,13 +311,16 @@ def copy_authored_tests(tests: Path, dst: Path):
         shutil.copy2(path, target, follow_symlinks=False)
 
 
-def _verifier_tests(cfg: dict, task: Path, gen: Path, dst: Path, test_file: str | None):
+def _verifier_tests(cfg: dict, task: Path, gen: Path, dst: Path, test_file: str | None, *, local_measurement=False):
     if dst.exists():
         shutil.rmtree(dst)
     copy_authored_tests(task / "tests", dst)
     shutil.copytree(gen / "tests" / "truth", dst / "truth", symlinks=True)
     shutil.copytree(gen / "tests" / "hidden", dst / "hidden", symlinks=True)
-    (dst / "_metrics.py").write_text(metrics_helper_text(cfg, task_spec(task), task.parent))
+    helper = metrics_helper_text(cfg, task_spec(task), task.parent)
+    if local_measurement:
+        helper = helper.replace("LOCAL_MEASUREMENT = False", "LOCAL_MEASUREMENT = True")
+    (dst / "_metrics.py").write_text(helper)
     (dst / "test.sh").write_text(TEST_SH)       # the packaged verifier entry point, used as is by test()
 
 
@@ -342,7 +345,7 @@ def solve(cfg: dict, task: Path, gen: Path, prog: str | None, work: Path, tag: s
 def measure(cfg: dict, task: Path, gen: Path, outd: Path, work: Path, tag: str) -> dict:
     """Run tests/measure.py (no thresholds) -> {metric: value}"""
     tests = work / f"mtests-{tag}"
-    _verifier_tests(cfg, task, gen, tests, None)
+    _verifier_tests(cfg, task, gen, tests, None, local_measurement=True)
     logs = work / f"mlogs-{tag}"
     logs.mkdir(parents=True, exist_ok=True)
     logs.chmod(0o777)

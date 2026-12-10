@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from tbsgen import runner, lessons, package
+from tbsgen import runner, templates_metrics, lessons, package
 
 
 @pytest.mark.parametrize("kind", ["directory_link", "fifo"])
@@ -44,3 +44,9 @@ def test_joined_output_and_literal_session(tmp_path):
         'out = Path("/app") / "output"\nout.rglob("*")\n'
         'subprocess.run(["python", entry], start_new_session=False)\n')
     assert {x["lesson"] for x in lessons.verifier_lint(tmp_path)} == {"S1", "S3"}
+
+
+def test_packaged_verifier_requires_uid_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1234)
+    with pytest.raises(PermissionError):
+        templates_metrics._sandbox_prepare(tmp_path, tmp_path)
