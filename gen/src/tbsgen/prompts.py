@@ -175,6 +175,9 @@ Write (generator, solution and mid/naive baselines already exist and are fixed):
 Format: === FILE: <path> === blocks, then === END ==="""
 
 S6C_TESTS += "\n" + ASSUMPTION_RULES + "\n" + GRADING_RULES
+# the grader-side lessons (verifier safety, strict output contract, per-object scoring, exploit baselines)
+from .lessons import tests_section as _tests_section  # noqa: E402
+S6C_TESTS += _tests_section().replace("{", "{{").replace("}", "}}")
 
 S8_REPAIR = """The task failed blocking gates.  Gate log:
 {gates}
@@ -187,6 +190,7 @@ gate log says they were re-derived).  Format: === FILE: <path> === blocks, then 
 
 
 S8_REPAIR += "\n" + GRADING_RULES
+S8_REPAIR += _tests_section().replace("{", "{{").replace("}", "}}")
 
 S8_EXPLOIT = """S7 found exploit baselines that did not really run, so they tested nothing (details per seed: solve_rc,
 solve_err, valid.why):

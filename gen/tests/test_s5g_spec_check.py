@@ -8,7 +8,7 @@ import pytest
 
 from tbsgen import codeagent
 from tbsgen.config import load_config
-from tbsgen.prompts_code import CODE_PROMPT_VERSION, S5G_AUTHOR
+from tbsgen.prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION, S5G_AUTHOR
 from tbsgen.spec import normalize_image_packages, prepare_authored_spec, spec_checker_script, validate_spec
 from tbsgen.state import read_json
 from test_codeagent import _agent_item
@@ -47,7 +47,7 @@ def _image_spec(**image):
 def test_checker_script_agrees_with_the_pipeline(tmp_path, images, case):
     """The agent-side checker is the pipeline's validate_spec: same verdict, same errors."""
     cfg = load_config()
-    version = CODE_PROMPT_VERSION if images else "cg-v6-2026-11-25"
+    version = CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION
     spec = _image_spec()
     if case == "pins":
         spec["image"]["packages"] = ["h5py==3.11.0", "numpy==2.1.3"]

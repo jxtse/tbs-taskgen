@@ -10,7 +10,7 @@ from pathlib import Path
 
 import shutil
 
-from . import calib, difficulty, failclass, gates, package, prereview_flow, repair, review, runner
+from . import calib, difficulty, failclass, gates, official, package, prereview_flow, repair, review, runner
 from .models import parse_files
 from .prompts import METRICS_API, S6C_TESTS, S8_EXPLOIT, S8_REPAIR, S8_REVIEW, SYSTEM
 from .stages_a import _write_files, chat_files, save_raw
@@ -596,12 +596,16 @@ def _timeout_independent_sha(pkg):
     verifier = meta.get("verifier")
     if isinstance(verifier, dict):
         verifier.pop("timeout_sec", None)
-    files = calib.pkg_sha(pkg, exclude={"provenance.json", "task.toml"})
+    # provenance and the verifier timeout are refreshed by a rebuild; everything else identifies the calibration
+    prov = official.provenance_path(pkg).relative_to(pkg).as_posix()
+    files = calib.pkg_sha(pkg, exclude={prov, "provenance.json", "task.toml"})
     return hashlib.sha256((files + json.dumps(meta, sort_keys=True, default=str)).encode()).hexdigest()
 
 
 def _locked_tree_sha(pkg):
-    """The entire reference and private input/answer trees, including filenames and empty directories."""
+    """The entire reference and private input/answer trees, including filenames and empty directories.  A
+    hidden/truth subtree the official layout ships as a .tar contributes the archive, which is a pure function of
+    the same files."""
     digest = hashlib.sha256()
     notes = set(runner.format_notes(pkg))
     for rel in ("solution", "tests/hidden", "tests/truth", "environment/data"):
@@ -615,6 +619,12 @@ def _locked_tree_sha(pkg):
                 if path.is_file():
                     with path.open("rb") as source:
                         digest.update(hashlib.file_digest(source, "sha256").digest())
+                digest.update(b"\0")
+        else:
+            for path in official.sub_sources(pkg, Path(rel).name):
+                digest.update(path.relative_to(pkg).as_posix().encode() + b"\0")
+                with path.open("rb") as source:
+                    digest.update(hashlib.file_digest(source, "sha256").digest())
                 digest.update(b"\0")
     return digest.hexdigest()
 
@@ -951,7 +961,16 @@ def running_jobs(P) -> list[str]:
 def _slots_full(P, own: str | None = None, who: str | None = None) -> str | None:
     """calib.max_concurrent_jobs (None = no limit): a new S9 / S9R job waits while that many are running; the
     waiting item is stepped again by the next `run` / `calib watch` (reschedulable).  own: the job being
-    admitted (not counted against itself)."""
+    admitted (not counted against itself).
+
+    With [concurrency] configured the job waits on its provider pool instead (pools.admit: one cap shared with
+    S4c / S5G across every worker); who=None asks whether any pool is at its cap."""
+    from . import pools
+    if pools.enabled(P.cfg):
+        pools.check(P)
+        if who is None:
+            return pools.any_full(P)
+        return pools.admit(P, "S9R" if who == "review" else f"S9:{who}", own_job=own)
     n = P.cfg["calib"].get("max_concurrent_jobs")
     role_cap = P.cfg["calib"].get("max_concurrent_jobs_by_who", {}).get(who)
     if n is None and role_cap is None:
@@ -970,9 +989,15 @@ def _slots_full(P, own: str | None = None, who: str | None = None) -> str | None
 def slot_lock(P):
     """Run-wide admission lock (flock on <run>/.calib-slots.lock), held only from the slot check through the
     launch (never around preparation), so concurrent `run` / `calib watch` processes cannot both take the last
-    slot.  Taken inside an item lock; nothing takes an item lock while holding it."""
+    slot.  Taken inside an item lock; nothing takes an item lock while holding it.
+
+    With [concurrency] the pool locks of the S9 / S9R routes are taken inside it (item lock -> calib slots lock
+    -> pool locks): the pool check and the runs.json write are then one critical section for every worker."""
     import fcntl
-    if P.cfg["calib"].get("max_concurrent_jobs") is None and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
+    from . import pools
+    pool_mode = pools.enabled(P.cfg)
+    if not pool_mode and P.cfg["calib"].get("max_concurrent_jobs") is None \
+            and not P.cfg["calib"].get("max_concurrent_jobs_by_who"):
         yield
         return
     p = Path(P.cfg["run"]["root"]) / ".calib-slots.lock"
@@ -980,7 +1005,8 @@ def slot_lock(P):
     with open(p, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
-            yield
+            with pools.hold(P, ("S9:glm", "S9:teacher", "S9R")):
+                yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
@@ -1936,9 +1962,10 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
     # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches)
     if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
-        act, _, k = calib.ds4_plan(runs, cfg)
+        act, who, k = calib.ds4_plan(runs, cfg)
         if act == "run" and k > 0:
-            return _slots_full(P, who=None) is None
+            # only the route the plan launches next: a full Opus pool must not hold back a DeepSeek student
+            return _slots_full(P, who=who) is None
     return False
 
 
@@ -2211,7 +2238,8 @@ def _s9r(P, it):
         return it.advance("S9R", "S10", label=label)
     # a run the model relay refused at its preflight is no attempt and uses up no retry (calib.relay_preflight_refused)
     n_infra = sum(1 for r in runs if r.get("outcome") == "infra" and not r.get("preflight_refused")
-                  and not r.get("obsolete_probe_review") and not r.get("obsolete_probe_job"))
+                  and not r.get("obsolete_probe_review") and not r.get("obsolete_probe_job")
+                  and not r.get("retry_reopened"))
     n_invalid = sum(1 for r in runs if r.get("outcome") == "invalid")
     if n_infra + n_invalid > int(rv.get("infra_retries", 2)):
         if n_invalid:

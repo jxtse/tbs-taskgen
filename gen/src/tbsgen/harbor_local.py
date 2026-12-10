@@ -46,6 +46,8 @@ def check(cfg: dict, run_root: Path, item_dir: Path, harbor: str | None = None, 
     if tdir.exists():
         shutil.rmtree(tdir)
     shutil.copytree(item_dir / "pkg", tdir)
+    from . import official
+    official.expand_packed(tdir / "tests")     # a packed subtree is extracted for the local verifier run
     from . import taskimage
     prov = taskimage.package_identity(item_dir)
     if prov:

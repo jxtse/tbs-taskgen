@@ -11,11 +11,13 @@ import json
 import math
 import os
 import re
+import tarfile
 import time
 import zipfile
 from decimal import Decimal
 from pathlib import Path
 
+from . import official
 from .runner import is_format_note
 
 TEXT_BYTES = 24_000
@@ -386,24 +388,38 @@ def build_packet(pkg: Path, *, generator_dir: Path | None = None) -> dict:
     if "instruction.md" not in files:
         raise ValueError("missing instruction.md")
 
-    for dirname in ("generator", "environment/data", "tests/hidden"):
-        root = pkg / dirname
-        if root.resolve() != root:
-            raise ValueError(f"linked directory outside packet scope: {dirname}")
-        paths = root.glob("*") if dirname == "generator" else root.rglob("*")
-        for path in paths:  # canonical JSON orders paths; stop on the byte limit while enumerating
-            rel = path.relative_to(pkg)
-            if dirname == "generator" and not is_format_note(path):
-                continue
-            hidden = dirname == "tests/hidden"
-            if hidden and (path.name.split(".")[0].casefold() == "readme" or is_format_note(path)):
-                continue
-            if _safe_file(pkg, rel):
-                add(rel, _data_entry(path, format_note=not hidden and path.parent == root and is_format_note(path),
-                                     hidden=hidden))
+    hidden_root = pkg / "tests/hidden"
+    hidden_tmp = None
+    if not hidden_root.is_dir() and (pkg / "tests/hidden.tar").is_file():
+        # the official layout ships the hidden inputs as an archive; the packet still lists the same files
+        import tempfile
+        hidden_tmp = tempfile.TemporaryDirectory(prefix="tbsgen-hidden-")
+        with tarfile.open(pkg / "tests/hidden.tar") as tf:
+            tf.extractall(hidden_tmp.name, filter="data")
+        hidden_root = Path(hidden_tmp.name)
+    try:
+        for dirname in ("generator", "environment/data", "tests/hidden"):
+            root = pkg / dirname if dirname != "tests/hidden" else hidden_root
+            if dirname != "tests/hidden" and root.resolve() != root:
+                raise ValueError(f"linked directory outside packet scope: {dirname}")
+            paths = root.glob("*") if dirname == "generator" else root.rglob("*")
+            for path in paths:  # canonical JSON orders paths; stop on the byte limit while enumerating
+                hidden = dirname == "tests/hidden"
+                rel = Path(dirname, *path.relative_to(root).parts) if hidden else path.relative_to(pkg)
+                if dirname == "generator" and not is_format_note(path):
+                    continue
+                if hidden and (path.name.split(".")[0].casefold() == "readme" or is_format_note(path)):
+                    continue
+                if hidden or _safe_file(pkg, rel):
+                    add(rel, _data_entry(path, format_note=not hidden and path.parent == root and is_format_note(path),
+                                         hidden=hidden))
+    finally:
+        if hidden_tmp is not None:
+            hidden_tmp.cleanup()
 
-    if _safe_file(pkg, Path("provenance.json")):
-        with (pkg / "provenance.json").open("rb") as f:
+    prov_rel = official.provenance_path(pkg).relative_to(pkg)
+    if _safe_file(pkg, prov_rel):
+        with official.provenance_path(pkg).open("rb") as f:
             thresholds = _bounded_json(f).get("thresholds", {})
         # Measured reference scores and other provenance are deliberately outside this packet.
         table = {}
