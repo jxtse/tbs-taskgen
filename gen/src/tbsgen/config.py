@@ -503,6 +503,7 @@ DEFAULTS: dict[str, Any] = {
         "tdm_verbatim_unknown": False,      # True: a full text of unknown channel is checked too
         # S7/S6A_run throughput: run independent arms/probes concurrently inside one item (1 = sequential default;
         # raise e.g. to 4 on multi-core production hosts) and skip advisory robustness probes on blocking failures.
+        "hidden_ref_cache": False,
         "parallel_workers": 1,
         "skip_advisory_on_blocking_fail": False,
     },

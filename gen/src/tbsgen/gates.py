@@ -318,7 +318,8 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
     per_set = any(requires_hidden_provenance(v) for v in versions)
     g, det = {}, {}
     # determinism
-    workers = runner._parallel_workers(cfg)
+    timed = runner.resource_gating(cfg, spec) or bool(runner.resource_metric_kinds(spec))
+    workers = 1 if timed else runner._parallel_workers(cfg)
     a, b = runner._run_parallel(min(workers, 2), [work / "detA", work / "detB"],
                                 lambda dst: runner.generate(cfg, task, seeds[0], dst))
     g["determinism"] = a["rc"] == 0 and b["rc"] == 0 and a["hash_env"] == b["hash_env"] and \
@@ -442,7 +443,7 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         arms.append(("hidden_garbage", "hidden_garbage"))
     isolated = g.get("truth_isolation", True) is not False      # never run the reference wrapper with truth readable
     hidden_cache = (runner.cache_hidden_reference(cfg, task, gen, ref_out, work, seed)
-                    if prog and reference_ok and isolated else None)
+                    if cfg["gates"].get("hidden_ref_cache", False) and not timed and prog and reference_ok and isolated else None)
     required_blocking = _blocking(cfg)
     already_blocking_failed = (
         ("determinism" in required_blocking and not g["determinism"])

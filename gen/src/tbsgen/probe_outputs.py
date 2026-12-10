@@ -309,7 +309,7 @@ def mutation_report(root, arm, identity=False):
     return files, uncertain
 
 
-def hidden_main(arm, target, identity=False):
+def hidden_main(arm, target, identity=False, *, use_cache=False):
     """Run the unprivileged reference into a temp directory. Mutate only the trial target, or exercise
     the identity transform on every set in a control run."""
     account = pwd.getpwnam("nobody")
@@ -319,7 +319,7 @@ def hidden_main(arm, target, identity=False):
     name = Path(input_dir).name
     with tempfile.TemporaryDirectory() as tmp:
         cached = Path("/probe_hidden_cache") / name
-        if cached.is_dir():
+        if use_cache and not identity and cached.is_dir():
             shutil.copytree(cached, tmp, dirs_exist_ok=True)
         else:
             subprocess.run([sys.executable, str(Path(__file__).with_name("_probe_reference.py")), input_dir, tmp],

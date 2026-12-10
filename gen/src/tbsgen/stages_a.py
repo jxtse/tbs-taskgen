@@ -341,33 +341,25 @@ def s6a_run(P, it):
             shutil.rmtree(nd)
         nd.mkdir(parents=True)
         nd.chmod(0o777)
-        workers = runner._parallel_workers(P.cfg)
+        workers = runner._probe_workers(P.cfg, task)
         progs = [(who, prog) for who, prog in
                  (("ref", "solution/solve.py"), ("mid", "baselines/mid.py"), ("naive", "baselines/naive.py"))
                  if (task / prog).exists()]
 
         def _measure_arm(entry):
-            kind = entry[0]
-            if kind == "nop":
-                return ("nop", runner.measure(P.cfg, task, gen, nd, work, f"nop{s}"))
-            if kind == "bench":
-                return ("bench", runner.speed_bench(P.cfg, task, gen, work, s))
-            who, prog = entry[1], entry[2]
+            who, prog = entry
             sv = runner.solve(P.cfg, task, gen, prog, work, f"{who}{s}")
             m = runner.measure(P.cfg, task, gen, Path(sv["outdir"]), work, f"{who}{s}")
             return (who, sv, m)
 
-        jobs = [("nop",), ("bench",)] + [("arm", who, prog) for who, prog in progs]
-        for res in runner._run_parallel(workers, jobs, _measure_arm):
-            if res[0] == "nop":
-                meas.setdefault("nop", {})[str(s)] = res[1]["values"]
-            elif res[0] == "bench":
-                meas.setdefault("speed_bench", {})[str(s)] = res[1]
-            else:
-                who, sv, m = res
-                meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
-                                                 err=(sv["err"] or m["err"])[-400:])
-                meas[who][str(s)] = m["values"]
+        nop = runner.measure(P.cfg, task, gen, nd, work, f"nop{s}")
+        meas.setdefault("nop", {})[str(s)] = nop["values"]
+        meas.setdefault("speed_bench", {})[str(s)] = runner.speed_bench(P.cfg, task, gen, work, s)
+        for res in runner._run_parallel(workers, progs, _measure_arm):
+            who, sv, m = res
+            meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
+                                             err=(sv["err"] or m["err"])[-400:])
+            meas[who][str(s)] = m["values"]
     write_json(it.p("S6A_measure.json"), meas)
     if any(meas["runs"][f"ref{s}"]["solve_rc"] != 0 for s in P.cfg["gen"]["seeds"]):
         return _to_repair(P, it, "reference_failed", meas)
