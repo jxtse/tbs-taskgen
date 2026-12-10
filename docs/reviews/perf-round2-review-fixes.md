@@ -44,7 +44,7 @@ Production source locations inspected read-only:
 | `code.context_hygiene` | false | Include versioned context-use guidance in image-author prompts. |
 | `code.spec_repair` | false | Attempt a priced, scoped repair of an invalid authored spec. |
 | `code.image_lint_contract` | false | Stage the offline Dockerfile linter, accepted setup when verified, and versioned image-author instructions. |
-| `code.dockerfile_lint_repair` | false | Attempt a priced lint-only repair before S6I requests reauthoring. |
+| `code.dockerfile_lint_repair` | false | Attempt one priced S6I lint repair when the S5G reauthoring allowance is exhausted (updated in round 8). |
 | `gen.prompt_cache` | false | Use provider cache breakpoints for eligible S6C continuations and S8 repair prefixes. |
 | `gates.hidden_ref_cache` | false | Reuse verified hidden reference outputs for eligible probes. |
 | `gates.parallel_workers` | 1 | Run independent eligible arms/probes concurrently. Resource-sensitive work stays serialized. |

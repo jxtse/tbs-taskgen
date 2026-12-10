@@ -420,7 +420,7 @@ DEFAULTS: dict[str, Any] = {
         "spec_repair": False,
         # Stage verified setup and Dockerfile lint for S5G image authors.
         "image_lint_contract": False,
-        # Lightweight single-call Dockerfile lint repair on S6I lint failures before triggering full S5G re-authoring.
+        # Try one Dockerfile lint repair to rescue an S6I item after its S5G re-authoring jobs are exhausted.
         "dockerfile_lint_repair": False,
     },
     "probe": {

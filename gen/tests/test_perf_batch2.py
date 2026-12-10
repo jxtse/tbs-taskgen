@@ -183,7 +183,7 @@ def test_s4c_setup_sh_staged_and_stop_hook_dockerfile_lint(tmp_path):
     assert r2.returncode == 0 and r2.stdout.strip() == ""
 
 
-def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path, monkeypatch):
+def test_s6i_dockerfile_lint_repair_rescues_exhausted_item(tmp_path, monkeypatch):
     fixed_reply = (
         "=== FILE: task/environment/Dockerfile ===\n"
         "FROM python:3.11-slim\n"
@@ -199,7 +199,7 @@ def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path, monkeypatch):
     fake = FakeClient(ledger, cfg, [{"stage": "S8", "text": fixed_reply}])
     P = Pipeline(cfg, clients={"teacher": fake})
     it = P.store.item("doi-lint-fix")
-    it.state.update(stage="S6I", status="active")
+    it.state.update(stage="S6I", status="active", attempts={"S5G:job": 2})
     env = it.p("task", "environment")
     env.mkdir(parents=True)
     (env / "Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
@@ -216,6 +216,7 @@ def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path, monkeypatch):
     assert "numpy==1.26.4" in (env / "Dockerfile").read_text()
     rec = read_json(it.p("S6I_lint_repair.json"))
     assert rec["ok"] is True
+    assert len(fake.log) == 1
     assert fake.log[-1]["effort"] == "low"
 
 
@@ -335,7 +336,6 @@ def _lint_item(tmp_path, monkeypatch, reply=""):
 def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
     patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
     pipeline, item, client = _lint_item(tmp_path, monkeypatch, patch)
-    pipeline.cfg["code"]["authoring_max_jobs"] = 2
     if refusal == "stopped":
         pipeline.stopped_models.add(client.name)
     elif refusal == "breaker":
@@ -343,7 +343,7 @@ def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
     elif refusal == "budget":
         pipeline.cfg["budget"]["daily_calls_per_model"][client.name] = 0
     elif refusal == "item_budget":
-        pipeline.cfg["budget"]["item_usd_cap"] = 1.25
+        pipeline.cfg["budget"]["item_usd_cap"] = 0.01
         pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
         client.real = True
     elif refusal == "no_price":
@@ -357,7 +357,7 @@ def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
     assert not item.load().state.get("dockerfile_lint_repaired")
     assert not client.log
     assert result == "ok"
-    assert item.state["stage"] == "S5G" and item.state["status"] == "active"
+    assert item.state["status"] == "dropped"
     assert item.state["image_retry_used"]
 
 
@@ -383,17 +383,16 @@ def test_lint_repair_replays_partial_install(tmp_path, monkeypatch):
     assert len(client.log) == 1 and item.load().state["stage"] == "S6I"
 
 
-def test_lost_response_keeps_estimate_and_falls_back(tmp_path, monkeypatch):
+def test_lost_response_keeps_estimate_after_reauthor_exhausted(tmp_path, monkeypatch):
     pipeline, item, client = _lint_item(tmp_path, monkeypatch)
     client.real = True
     pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
     client.script = [{"stage": "S8", "error": "network"}]
-    pipeline.cfg["code"]["authoring_max_jobs"] = 2
     pipeline.step(item)
     with pipeline.ledger._db() as db:
         [(estimate, charge)] = db.execute("SELECT est_usd, usd FROM calls").fetchall()
     assert charge == estimate and estimate > 0
-    assert item.load().state["image_retry_used"] and item.state["stage"] == "S5G"
+    assert item.load().state["image_retry_used"] and item.state["status"] == "dropped"
     item.state.pop("image_retry_used")
     item.goto("S6I", "resume same job")
     pipeline.step(item)
@@ -542,7 +541,7 @@ def test_lint_repair_preserves_reauthor_admission(tmp_path, monkeypatch, limitin
         assert rec["launch_attempted"] and rec["est_usd"] == 2
 
 
-def _repair_with_fallback(tmp_path, monkeypatch, reply, lint_error="unpinned"):
+def _repair_with_fallback(tmp_path, monkeypatch, reply):
     from test_codeagent import _agent_item
 
     p, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S6I", authoring_max_jobs=2,
@@ -551,7 +550,7 @@ def _repair_with_fallback(tmp_path, monkeypatch, reply, lint_error="unpinned"):
     it.save()
     it.p("task/environment").mkdir(parents=True)
     it.p("task/environment/Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
-    monkeypatch.setattr(taskimage, "build", lambda *a, **kw: taskimage.lint_failure([lint_error]))
+    monkeypatch.setattr(taskimage, "build", lambda *a, **kw: taskimage.lint_failure(["unpinned"]))
     client = FakeClient(p.ledger, p.cfg, [reply], name=codeagent.stage_model(p.cfg, "S5G"))
     client.real = True
     p._clients["repair"] = client
@@ -559,12 +558,24 @@ def _repair_with_fallback(tmp_path, monkeypatch, reply, lint_error="unpinned"):
     return p, it, client
 
 
-def test_repair_auth_preserves_reauthor_breaker(tmp_path, monkeypatch):
+def test_exhausted_lint_repair_auth_preserves_model_breaker(tmp_path, monkeypatch):
     p, it, client = _repair_with_fallback(tmp_path, monkeypatch, {"stage": "S8", "error": "auth"})
+    p.cfg["code"]["authoring_max_jobs"] = 1
     p.step(it)
-    assert len(client.log) == 1
+    assert len(client.log) == 1 and it.load().state["status"] == "dropped"
+    assert p.ledger.breaker(client.name) is None
+
+
+def test_exhausted_lint_repair_settles_actual_usage(tmp_path, monkeypatch):
+    usage = {"input_tokens": 80, "output_tokens": 4000}
+    p, it, client = _repair_with_fallback(tmp_path, monkeypatch, {"stage": "S8", "text": "invalid", "usage": usage})
+    p.cfg["code"]["authoring_max_jobs"] = 1
     p.step(it)
-    assert it.load().state["reason"] == "S5G:agent_running"
+    assert len(client.log) == 1 and it.load().state["status"] == "dropped"
+    with p.ledger._db() as db:
+        [(estimate, charge)] = db.execute("SELECT est_usd, usd FROM calls").fetchall()
+    assert charge == pytest.approx(0.1004)
+    assert estimate >= charge
 
 
 @pytest.mark.parametrize("role,stage,name", [("spec", "S5G", "S5G_spec_repair"),
@@ -583,20 +594,31 @@ def test_missing_repair_credential_skips_reservation(tmp_path, monkeypatch, role
         assert db.execute("SELECT count(*) FROM breaker").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("day_cap,admitted", [(3.50, False), (3.65, True)])
-def test_repair_charge_preserves_fallback(tmp_path, monkeypatch, day_cap, admitted):
-    usage = {"input_tokens": 300_000, "output_tokens": 4_000}
-    p, it, client = _repair_with_fallback(tmp_path, monkeypatch, {"stage": "S8", "text": "invalid", "usage": usage},
-                                           lint_error="x" * 300_000)
-    p.cfg["budget"].update(daily_usd_total=day_cap, est_usd_per_call=1.50)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_lint_reauthor_launches_with_sibling_hold(tmp_path, monkeypatch, enabled):
+    usage = {"input_tokens": 80, "output_tokens": 4000}
+    p, it, client = _repair_with_fallback(tmp_path, monkeypatch, {"stage": "S8", "text": "invalid", "usage": usage})
+    p.cfg["code"]["dockerfile_lint_repair"] = enabled
+    p.cfg["budget"]["daily_usd_total"] = 3.50
     p.step(it)
-    assert bool(client.log) == admitted
-    with p.ledger._db() as db:
-        rows = db.execute("SELECT est_usd, usd FROM calls").fetchall()
-    if admitted:
-        [(estimate, charge)] = rows
-        assert charge == pytest.approx(1.60) and estimate >= charge
-    else:
-        assert rows == []
+    p.ledger.reserve(client.name, "S8", "sibling", True, est_usd=1.45)
     p.step(it)
     assert it.load().state["reason"] == "S5G:agent_running"
+    assert not client.log
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_spec_repair_preserves_s5g_infra_retry(tmp_path, monkeypatch, enabled):
+    from test_codeagent import _agent_failure, _agent_item
+
+    p, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G", spec_repair=enabled)
+    client = FakeClient(p.ledger, p.cfg, [])
+    p._clients["spec"] = client
+    p.step(it)
+    _agent_failure(it, "S5G", "SyntheticApiError")
+    p.step(it.load())
+    run = read_json(it.p("S5G/run.json"))
+    assert run["retry"]
+    p.step(it.load())
+    assert read_json(it.p("S5G/run.json"))["job_name"] != run["job_name"]
+    assert not client.log
