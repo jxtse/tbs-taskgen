@@ -274,11 +274,17 @@ def test_pipeline_drops_item_on_item_review_usd_cap(tmp_path, monkeypatch):
     it.state.update(stage="S9R", status="active")
     it.save()
 
-    def boom(P_, it_):
-        raise BudgetStop("item_review_usd", "doi-rev-cap 11.00+5.00 > 10.0 USD (review)")
-
-    monkeypatch.setitem(__import__("tbsgen.pipeline", fromlist=["HANDLERS"]).HANDLERS, "S9R", boom)
+    rec = {"reservation_key": "review-retry"}
+    save = lambda row: write_json(it.p("retry.json"), row)
+    reserve = lambda: P.ledger.reserve_job(rec, save, "opus", "S9R", it.item_id, 1)
+    rec["ledger_call"] = reserve()
+    P.ledger.cancel_unstarted(rec)
+    other = P.ledger.reserve("opus", "S9R", it.item_id, True, est_usd=10)
+    P.ledger.settle(other, 10)
+    monkeypatch.setitem(__import__("tbsgen.pipeline", fromlist=["HANDLERS"]).HANDLERS,
+                        "S9R", lambda pipeline, item: reserve())
     res = P.step(it)
+    assert read_json(it.p("retry.json"))["state"] == "cancelled_unstarted"
     assert res == "ok"  # model stays available for other items
     it.load()
     assert it.state["status"] == "dropped" and it.state["reason"] == "item_review_usd_cap"
