@@ -382,6 +382,60 @@ max_concurrent_jobs_by_who = { teacher = 2 }
 恢复相应条目。`tbsgen report --run "$run_dir" --throughput --days 7` 从条目历史统计近七天各阶段按原因
 累计的等待小时、按运行中状态持续时间估算的平均并发数、每日发布数和到达各阶段的去重条目数。省略 `--days` 可查看整个 run。
 
+## Concurrency
+
+One cap per model route, shared by every stage and every worker process of a run. A *pool* counts the running
+Harbor jobs routed to it — S4c runnability, S5G authoring, S9 students (`glm`) and teachers, S9R reviews — regardless
+of which stage or process started them. That makes the real limit (the capacity of one model upstream) a single number:
+
+```toml
+[concurrency.pools.opus]              # S5G authoring + S9 teacher + S9R review: one Opus relay
+cap = 4                               # running jobs in this pool (0 = unlimited)
+reserve = { teacher = 1, review = 1 } # keep up to 1 slot for each: authoring may use cap - unused reserves
+
+[concurrency.pools.deepseek]          # S4c runnability + S9 students: effectively unlimited
+cap = 0
+
+[concurrency.routes]
+S4c = "deepseek"
+S5G = "opus"
+"S9:glm" = "deepseek"                 # role-level keys for S9 (the student)
+"S9:teacher" = "opus"
+S9R = "opus"
+```
+
+Raising Opus concurrency is changing one number: `cap = 8` above. No per-stage key has to be touched.
+
+Semantics:
+
+- **One budget.** A job is routed by `[concurrency.routes]` (`S4c`, `S5G`, `S9:<role>`, `S9R`); the pool counts every
+  running job routed to it, across all workers. Occupancy is read from the same on-disk job records the stages use
+  (`<item>/S4c/run.json`, `<item>/S5G/run.json`, `<item>/calib/runs.json`, `<item>/review/runs.json`).
+- **Reserves.** `reserve = { teacher = 1, review = 1 }` keeps those roles' unused slots out of the shared part: a
+  job may start while `used + 1 <= cap - sum(unused reserves)`, and a reserved role may always start while it is
+  below its own reserve. Reserves are a floor for the named role, never a private maximum (an idle teacher slot is
+  still available to the others), and a pool that reserves more than its `cap` logs one
+  `concurrency_pool_over_reserved` event.
+- **No preemption.** Lowering a `cap` (config or `limits.override.toml`) never stops a running job; admission simply
+  waits until occupancy falls below the new cap.
+- **One lock per pool.** Admission and the job-record write happen under one flock (`<run>/.pool-<name>.lock`), inside
+  the existing item lock, so two workers can never both take the last slot. A queued item stays `waiting` with reason
+  `queued: pool <name> full (used/cap, reserved for …)` and is retried by the next pass.
+- **Backward compatible.** Without a `[concurrency]` section the older keys (`code.max_concurrent_agent_jobs`,
+  `code.agent_job_caps`, `calib.max_concurrent_jobs`, `calib.max_concurrent_jobs_by_who`) behave exactly as before.
+  When the section is present it replaces them; a run that still sets both logs one
+  `concurrency_legacy_caps_ignored` event.
+
+`tbsgen status` prints a `pools` table (used / cap, used by role, reserves, items queued) and the daily report has a
+`## 并发池` section. `tbsgen run --loop` and `calib watch` re-read `<run>/limits.override.toml` every pass, so the cap
+can be widened for a night profile without a restart:
+
+```toml
+[concurrency.pools.opus]
+cap = 8
+reserve = { teacher = 2 }
+```
+
 ## Configuration
 
 Both packages start from built-in defaults, then apply an optional TOML file, then the environment

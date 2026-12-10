@@ -630,6 +630,19 @@ DEFAULTS: dict[str, Any] = {
         "harden_exclude": [],               # item ids never hardened
     },
     "prereview": {"mode": "off", "allowed_contexts": ["base", "review_revision"]},
+    # provider concurrency pools: `[concurrency]` in the run's TOML replaces the older caps
+    # (code.max_concurrent_agent_jobs / code.agent_job_caps and calib.max_concurrent_jobs /
+    # calib.max_concurrent_jobs_by_who) with one cap per model route shared by every stage and worker process.
+    # Left unset here (None) so a run that does not set it keeps the older behaviour exactly; the documented
+    # defaults are pools.TEMPLATE / the README "Concurrency" section:
+    #     [concurrency.pools.opus]
+    #     cap = 4
+    #     reserve = { teacher = 1, review = 1 }
+    #     [concurrency.pools.deepseek]
+    #     cap = 0                                # 0 = unlimited
+    #     [concurrency.routes]
+    #     S4c = "deepseek"; S5G = "opus"; "S9:glm" = "deepseek"; "S9:teacher" = "opus"; S9R = "opus"
+    "concurrency": None,
     "review": {
         # A Claude Code agent (fresh context, inside the task's own image, model endpoint only) audits every task
         # S9 would keep (calib.keep_labels; under ds4 hard / medium / frontier) and, as a diagnosis, the labels in
@@ -717,6 +730,10 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
             cfg["config_path"] = str(p.resolve())
     if overrides:
         cfg = _merge(cfg, overrides)
+    # [concurrency] is documented in DEFAULTS but is only *in force* when the run's TOML (or an override) sets it:
+    # without it the older per-module caps keep working exactly as before (pools.enabled()).
+    if "concurrency" not in (settings or {}) and "concurrency" not in (overrides or {}):
+        cfg.pop("concurrency", None)
     if (cfg["taskimage"]["enabled"] and "max_public_mb" not in settings.get("gen", {})
             and "max_public_mb" not in (overrides or {}).get("gen", {})):
         cfg["gen"]["max_public_mb"] = 500
