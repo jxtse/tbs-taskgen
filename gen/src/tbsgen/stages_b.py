@@ -1952,9 +1952,10 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
     # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches)
     if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
-        act, _, k = calib.ds4_plan(runs, cfg)
+        act, who, k = calib.ds4_plan(runs, cfg)
         if act == "run" and k > 0:
-            return _slots_full(P, who=None) is None
+            # only the route the plan launches next: a full Opus pool must not hold back a DeepSeek student
+            return _slots_full(P, who=who) is None
     return False
 
 

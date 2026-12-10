@@ -465,3 +465,41 @@ def test_multi_process_reserve_is_honoured_under_the_lock(tmp_path):
     usage = pools.usage(P)["opus"]
     assert usage["used"] == 1                                        # shared slots = cap - reserve = 1
     assert usage["by_role"] == {"authoring": 1}
+
+
+def test_ds4_reschedule_checks_only_the_planned_route_pool(tmp_path, monkeypatch):
+    """A ds4 item with runs still out whose plan needs another DeepSeek student is woken while the Opus pool is
+    full: only the pool of the planned route (S9:glm -> deepseek) is consulted."""
+    P, [iid], _, _ = _env(tmp_path, policy="ds4")
+    P.cfg["concurrency"] = _concurrency()
+    it = P.store.item(iid)
+    it.state.update(stage="S9", status="waiting")
+    it.save()
+    from tbsgen import calib
+    monkeypatch.setattr(calib, "pending_launcher", lambda r: True)
+    monkeypatch.setattr(calib, "preflight_wait", lambda cfg, r: None)
+    monkeypatch.setattr(stages_b, "_job_runs", lambda cfg, it, st: [dict(who="glm", state="launched",
+                                                                         launch_attempted=True)])
+    asked = []
+    monkeypatch.setattr(calib, "ds4_plan", lambda runs, cfg: ("run", "glm", 1))
+    monkeypatch.setattr(pools, "any_full", lambda P: "pool opus full (4/4)")
+    real_admit = pools.admit
+    monkeypatch.setattr(pools, "admit", lambda P, kind, own_job=None, **k: asked.append(kind) or (
+        "pool opus full" if kind.startswith("S9:teacher") or kind == "S9R" else real_admit(P, kind, own_job, **k)))
+    P.cfg["calib"]["allow_submit"] = True
+    assert stages_b.reschedulable(P.cfg, it, P) is True and asked == ["S9:glm"]
+    monkeypatch.setattr(calib, "ds4_plan", lambda runs, cfg: ("run", "teacher", 1))
+    assert stages_b.reschedulable(P.cfg, it, P) is False and asked[-1] == "S9:teacher"
+
+
+def test_live_override_works_when_pools_come_from_the_template(tmp_path):
+    """[concurrency] with routes only (pools from the template): limits.override.toml can still change a pool, and
+    a cap-only override keeps the template reserves."""
+    cfg = load_config(None, {"run": {"root": str(tmp_path / "run")}, "concurrency": {"routes": dict(ROUTES)}})
+    assert pools.config(cfg)["pools"]["opus"] == {"cap": 4, "reserve": {"teacher": 1, "review": 1}}
+    events = []
+    caps = livecaps.LiveCaps(cfg, tmp_path / "run", lambda kind, **d: events.append((kind, d)))
+    caps.apply()
+    _write(tmp_path / "run", "[concurrency.pools.opus]\ncap = 6\n")
+    assert caps.apply() is not None, events[-1]
+    assert pools.config(cfg)["pools"]["opus"] == {"cap": 6, "reserve": {"teacher": 1, "review": 1}}

@@ -96,8 +96,9 @@ def _effective(base: dict, override: dict) -> dict:
     for section, body in override.items():
         if section == "concurrency":
             for name, pool in (body.get("pools") or {}).items():
-                cur = eff.setdefault("concurrency", {}).setdefault("pools", {}).setdefault(name, {"cap": 0,
-                                                                                               "reserve": {}})
+                # only the keys the override states: pools.config() fills the rest from the run's own table or
+                # the template (an override of `cap` alone keeps the template's teacher / review reserves)
+                cur = eff.setdefault("concurrency", {}).setdefault("pools", {}).setdefault(name, {})
                 if "cap" in pool:
                     cur["cap"] = pool["cap"]
                 if "reserve" in pool:
@@ -110,6 +111,12 @@ def _effective(base: dict, override: dict) -> dict:
                 eff[section][key] = v
     return eff
 
+
+
+def _pools_enabled(cfg: dict) -> bool:
+    """The run is in pool mode ([concurrency] configured, its pools possibly all from the template defaults)."""
+    from .pools import enabled
+    return enabled(cfg)
 
 class LiveCaps:
     """Owned by one worker process; call apply() at a pass boundary (never while holding an admission lock)."""
@@ -152,7 +159,7 @@ class LiveCaps:
         if stamp != "absent":
             try:
                 override = parse(self.path.read_text())
-                if "concurrency" in override and not (self.base.get("concurrency") or {}).get("pools"):
+                if "concurrency" in override and not _pools_enabled(self.base):
                     # a pool override for a run that does not configure [concurrency]: switching the run into pool
                     # mode is a config.toml change (it replaces the old caps), never a live tweak
                     raise ValueError("concurrency.pools.* needs a [concurrency] section in config.toml")
