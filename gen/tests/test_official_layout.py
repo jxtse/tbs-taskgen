@@ -810,3 +810,51 @@ def test_canary_text_in_untouched_data_is_part_of_the_content_identity(tmp_path)
     official.convert(bare, out2, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
     assert review.pkg_data_hash(out2) != review.pkg_data_hash(out)
     assert stages_b._locked_tree_sha(out2) != stages_b._locked_tree_sha(out)
+
+
+def _repack_with(out, sub, entries):
+    """Rewrite tests/<sub>.tar of an official package with extra members (name -> ('link', target) | ('file', b''))."""
+    import tarfile
+    tar = out / "tests" / f"{sub}.tar"
+    with tarfile.open(tar) as tf:
+        keep = [(m, tf.extractfile(m).read() if m.isfile() else None) for m in tf.getmembers()]
+    with tarfile.open(tar, "w", format=tarfile.PAX_FORMAT) as tf:
+        import io
+        for m, data in keep:
+            tf.addfile(m, io.BytesIO(data) if data is not None else None)
+        for name, (kind, value) in entries.items():
+            info = tarfile.TarInfo(name)
+            if kind == "link":
+                info.type, info.linkname = tarfile.SYMTYPE, value
+                tf.addfile(info)
+            elif kind == "hard":
+                info.type, info.linkname = tarfile.LNKTYPE, value
+                tf.addfile(info)
+
+
+def test_symlink_targets_are_part_of_the_content_identity(tmp_path):
+    """Generated trees never contain links (convert() refuses them), but an official archive is extracted by the
+    verifier as is: a symlink member contributes its target, so repointing it changes the identity, and a hard link
+    or device member is refused (Codex review on #93)."""
+    import pytest
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    (src / "tests/hidden/s1/other.txt").write_text("S000 9.0 9.0\n")
+    with pytest.raises(ValueError):
+        (src / "tests/hidden/s1/bad.txt").symlink_to("trace.txt")
+        official.convert(src, tmp_path / "refused" / "spike-decay-fit", spec=dict(SPEC), thresholds=THRESHOLDS,
+                         item_id="item")
+    (src / "tests/hidden/s1/bad.txt").unlink()
+    outs = []
+    for k, target in enumerate(("s1/trace.txt", "s1/other.txt")):
+        out = tmp_path / f"tasks{k}" / "spike-decay-fit"
+        official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+        _repack_with(out, "hidden", {"s1/current.txt": ("link", target)})
+        outs.append(out)
+    names = dict(official.logical_entries(outs[0], "tests/hidden"))
+    assert names["tests/hidden/s1/current.txt"].endswith(b"s1/trace.txt")
+    assert stages_b._locked_tree_sha(outs[0]) != stages_b._locked_tree_sha(outs[1])
+    assert review.pkg_data_hash(outs[0]) != review.pkg_data_hash(outs[1])
+    _repack_with(outs[1], "hidden", {"s1/hard.txt": ("hard", "s1/trace.txt")})
+    with pytest.raises(ValueError):
+        stages_b._locked_tree_sha(outs[1])

@@ -366,6 +366,11 @@ def _canaried(pkg: Path) -> set[str]:
     return {p.relative_to(pkg).as_posix() for p in canary_scope(pkg) if canary_safe(p, p.relative_to(pkg).as_posix())}
 
 
+def _link_identity(target: str) -> bytes:
+    """What a symbolic link contributes to a content identity: its type and target (distinct from any file bytes)."""
+    return b"\0symlink\0" + os.fsencode(target)
+
+
 def logical_entries(pkg: Path, rel: str):
     """(relative name, bytes or None for a directory) of a package subtree as the pipeline layout holds it, in
     sorted Path order starting with the subtree itself: a subtree the official layout ships as `<name>.tar` is read
@@ -377,11 +382,15 @@ def logical_entries(pkg: Path, rel: str):
     if root.is_dir():
         for path in (root, *sorted(root.rglob("*"))):
             name = path.relative_to(pkg).as_posix()
-            if path.is_file():
+            if path.is_symlink():                # the link itself (type + target), never the file it points to
+                yield name, _link_identity(os.readlink(path))
+            elif path.is_file():
                 data = path.read_bytes()
                 yield name, without_canary(data) if name in canaried else data
-            else:
+            elif path.is_dir():
                 yield name, None
+            else:
+                raise ValueError(f"non-regular package entry: {name}")
         return
     tar = root.parent / f"{root.name}.tar"
     if not tar.is_file():
@@ -399,8 +408,12 @@ def logical_entries(pkg: Path, rel: str):
             m = members[path]
             if m.isfile():
                 yield path.as_posix(), tf.extractfile(m).read()   # packed before the canary pass: untouched
-            else:
+            elif m.issym():
+                yield path.as_posix(), _link_identity(m.linkname)
+            elif m.isdir():
                 yield path.as_posix(), None
+            else:                                # hard links, devices, FIFOs: the verifier would extract them
+                raise ValueError(f"non-regular archive member: {tar.name}:{m.name}")
 
 
 def content_entries(pkg: Path) -> list[tuple[str, bytes]]:
