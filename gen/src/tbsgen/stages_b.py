@@ -973,8 +973,32 @@ def _sha_file(p: Path) -> str:
 
 
 def _source_cohort(P, it, runs, ticket):
-    source = _identity_runs(runs, ticket.get("source_sha"), ticket.get("source_epoch"))
-    return calib.current_runs(source, P.cfg)
+    sha, epoch = ticket.get("source_sha"), ticket.get("source_epoch")
+    eligible = calib.current_runs(runs, P.cfg)
+    identified = _identity_runs(eligible, sha, epoch)
+    summary = read_json(it.p("calib", "summary.json"), {}) or {}
+    if (not sha or epoch is None or not isinstance(summary, dict)
+            or (summary.get("item_id"), summary.get("pkg_sha"), summary.get("epoch"), summary.get("policy"))
+            != (it.item_id, sha, epoch, calib.policy_tag(P.cfg)) or not isinstance(summary.get("runs"), list)):
+        return identified
+
+    # Before per-attempt package hashes, summary.json bound named jobs to a package and epoch.
+    keys = ("who", "n", "model", "job_dir", "policy", "epoch", "outcome")
+    named = {}
+    for row in summary["runs"]:
+        if isinstance(row, dict) and isinstance(row.get("job_name"), str):
+            named.setdefault(row["job_name"], []).append(row)
+    names = [r.get("job_name") for r in runs]
+    for run in eligible:
+        name = run.get("job_name")
+        if (not name or names.count(name) != 1 or len(named.get(name, [])) != 1
+                or any(k in run for k in ("pkg_sha", "rescored_pkg_sha"))
+                or run.get("item") != it.item_id or run.get("epoch") != epoch
+                or run.get("outcome") not in ("pass", "fail", "infra")):
+            continue
+        if all(run.get(k) is not None and run[k] == named[name][0].get(k) for k in keys):
+            identified.append(run)
+    return [run for run in eligible if run in identified]
 
 
 def _rescore_pending(P, it):

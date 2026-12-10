@@ -430,3 +430,29 @@ def test_stale_gate_drains_sibling_before_remote_hold(tmp_path, status):
     assert P.step(it.load()) == "skipped"
     assert stages_b.job_stage(it) == "S9"
 
+
+
+def test_regate_recovers_named_base_ds4_runs(tmp_path, monkeypatch):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    it = P.store.item(iid)
+    runs = [_r("glm", "pass", n=i, item=iid, model="student", epoch=0, job_name=f"student-{i}",
+               job_dir=f"/jobs/student-{i}", result_type="pass", cost_usd=1, cost_kind="reported")
+            for i in range(1, 9)]
+    # c6107c5 _write_calib_summary stored job metadata and reward, with limits only on runs.json.
+    rows = [{k: r[k] for k in ("who", "n", "model", "job_name", "outcome", "result_type", "minutes",
+                                  "cost_usd", "cost_kind", "job_dir", "policy", "epoch")} | {"reward": 1}
+            for r in runs[:-1]]
+    rows.append(rows[4].copy())
+    rows[5]["epoch"] = 1
+    runs[6]["pkg_sha"] = "different"
+    write_json(it.p("calib/summary.json"), dict(item_id=iid, epoch=0, pkg_sha="source", label="easy",
+               policy=calib.policy_tag(P.cfg), runs=rows))
+    write_json(it.p("calib/runs.json"), runs)
+    it.state["rescore_pending"] = dict(reason="regate", source_sha="source", source_epoch=0)
+    monkeypatch.setattr(stages_b.review, "rescore_item", lambda cfg, directory, cohort:
+                        dict(keep=True, checked=len(cohort), missing=[], changed=[], details=[]))
+    stages_b._rescore_pending(P, it)
+    retained = stages_b._package_runs(it, _runs(P, iid))
+    assert [r["n"] for r in retained] == [1, 2, 3, 4]
+    assert calib.ds4_plan(retained, P.cfg) == ("label", "easy", 0)
+
