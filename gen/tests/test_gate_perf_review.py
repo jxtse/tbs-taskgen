@@ -88,3 +88,16 @@ def test_verifier_compares_reference_bytes(tmp_path):
     (cache / "h/value").write_text("actual output")
     match = subprocess.run(cmd, capture_output=True, text=True, check=True)
     assert match.stderr.splitlines()[-1] == "CACHE_MATCH h"
+
+
+def test_serial_probe_control_order(tmp_path, monkeypatch):
+    calls = []
+
+    def trial(cfg, task, gen, ref, work, tag, arm, prog, kind, name, *, identity=False):
+        calls.append((name, identity))
+        return {"files": ["a.csv"], "failed_non_resource": ["quality"], "reward": "1" if identity else "0"}
+
+    monkeypatch.setattr(runner, "_probe_run", trial)
+    monkeypatch.setattr(runner, "probe_scopes", lambda *args: [("hidden:A", "A"), ("hidden:B", "B")])
+    runner.output_probe(load_config(), tmp_path, tmp_path, tmp_path, tmp_path, "hidden_garbage", True)
+    assert calls == [("A", False), ("A", True), ("B", False)]

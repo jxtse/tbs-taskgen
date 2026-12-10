@@ -753,7 +753,8 @@ def output_probe(cfg, task, gen, ref_out, work, arm, prog):
         tag = f"exploit__{arm}__{kind}{index}"
         return index, scope, name, kind, tag, _probe_run(cfg, task, gen, ref_out, work, tag, arm, prog, kind, name)
 
-    raw = _run_parallel(_probe_workers(cfg, task), scopes, _one)
+    workers = _probe_workers(cfg, task)
+    raw = map(_one, scopes) if workers == 1 else _run_parallel(workers, scopes, _one)
     per, accepted = {}, []
     control = None
     for index, scope, name, kind, tag, trial in raw:
