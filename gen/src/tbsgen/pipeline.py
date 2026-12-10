@@ -39,7 +39,7 @@ STAGE_GROUPS = {
     "code": {"S3b", "S3c"},
     "agent": set(AGENT_STAGES),
     "build": {"S6I"},
-    "sandbox": {"S6A_run", "S6B", "S6C", "S7", "S8", "PKG"},
+    "sandbox": {"S5", "S6A", "S6M", "S6A_run", "S6B", "S6C", "S7", "S8", "PKG"},
     "calib": {"S9", "S9R", "S10"},
     "harden": {"harden"},
 }

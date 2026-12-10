@@ -12,3 +12,7 @@ from test_retry_policy import pipeline, item
 def test_ds4_config_bounds(key, value):
     with pytest.raises(ValueError, match=key):
         load_config(overrides={"calib": {key: value}})
+
+
+def test_worker_groups_cover_handlers():
+    assert set(HANDLERS) <= set.union(*STAGE_GROUPS.values())
