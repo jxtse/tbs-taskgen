@@ -249,14 +249,15 @@ def test_finally_with_partial_assignment_stays_dynamic(tmp_path):
 
 def test_s7_timeout_projection_matches_packaged_sources(tmp_path):
     pipeline, it, _ = _setup(tmp_path, "run_solution(900)")
-    # The pipeline injects the metrics helper and copies the authored measure and output tests.
+    # The pipeline injects the metrics helper and ships every authored verifier module, including nested helpers.
     it.p("task/tests/_metrics.py").write_text("run_solution(3000)")
-    it.p("task/tests/scratch.py").write_text("run_solution(4000)")
+    it.p("task/tests/helpers").mkdir()
+    it.p("task/tests/helpers/scoring.py").write_text("run_solution(4000)")
     helper = package.metrics_helper_text(pipeline.cfg, {}, it.dir)
     source = package.verifier_timeout_check(it.p("task/tests"), 900, 120, packaged_helper=helper)
     out = package.package(pipeline.cfg, it.dir, it.p("runs/s7-1/detA"), {}, {})
     assert package.validate_pkg(out)["run_solution_timeouts"] == source
-    assert source["sum_sec"] == 900
+    assert source["sum_sec"] == 4900
 
 
 @pytest.mark.parametrize("interrupt", ["verifier_timeout_fixed", "partial_move", "calib_archived", "final_state"])
@@ -409,3 +410,17 @@ def test_regate_never_adopts_drifted_live_reference(tmp_path, snapshot_present):
     it.save()
     stages_b.pkg(pipeline, it)
     assert it.state["status"] == "dropped" and it.state["reason"].startswith("review:gate_failed")
+
+
+def test_pkg_regates_changed_approved_input(tmp_path):
+    from tbsgen import runner
+
+    pipeline, it, _ = _setup(tmp_path, "run_solution(20)")
+    environment = it.p("runs/s7-1/detA/environment")
+    report = it.p("gates/attempt-1.json")
+    write_json(report, dict(read_json(report), details=dict(
+        public_manifest=["sample.csv"], determinism={"a": {"hash_env": runner.tree_hash(environment)}})))
+    (environment / "data/sample.csv").write_text("changed")
+    stages_b.pkg(pipeline, it)
+    assert it.load().state["stage"] == "S7"
+    assert not it.p("pkg").exists()

@@ -108,3 +108,59 @@ def test_s6c_prompt_names_the_exact_quotes(tmp_path, monkeypatch):
     stages_b.s6c(SimpleNamespace(cfg=load_config(None)), it)
     assert "take the predicted nucleus that contains the largest number of its particles" in seen["user"]
     assert fin["finish"][1] == "s6c_missing_files"
+
+
+def test_rejected_patch_archived_as_data(tmp_path, monkeypatch):
+    target = tmp_path / "sentinel"
+    target.write_text("original")
+    patch = {str(target): "replacement"}
+    monkeypatch.setattr(stages_b, "parse_files", lambda *a, **kw: patch)
+    _run_s8(tmp_path, monkeypatch, ["oracle"])
+    assert target.read_text() == "original"
+    assert json.loads((tmp_path / "repair/round-1/rejected.json").read_text()) == patch
+
+
+def test_environment_repair_invalidates_receipt(tmp_path, monkeypatch):
+    it, saved = _item(tmp_path, ["oracle"])
+    it.state.update(image_kind="task", image_digest="old")
+    env = it.p("task", "environment")
+    env.mkdir()
+    (env / "requirements.txt").write_text("old")
+    it.p("S6I_image.json").write_text('{"ok": true}')
+    monkeypatch.setattr(stages_b, "parse_files", lambda *a, **kw: {"environment/requirements.txt": "new"})
+    monkeypatch.setattr(stages_b, "save_raw", lambda *a: None)
+    client = SimpleNamespace(chat=lambda *a, **kw: SimpleNamespace(text="", stop_reason="end_turn"))
+    stages_b.s8(SimpleNamespace(cfg=load_config(None), client=lambda role: client), it)
+    assert saved["goto"][0] == "S6I"
+    assert not it.state.get("image_digest") and not it.p("S6I_image.json").exists()
+
+
+def test_resume_accepted_environment_patch(tmp_path, monkeypatch):
+    import pytest
+    it, saved = _item(tmp_path, ["oracle"])
+    env = it.p("task/environment")
+    env.mkdir()
+    req = env / "requirements.txt"
+    req.write_text("old")
+    it.p("S6I_image.json").write_text("{}")
+    calls = []
+    def chat(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(text="", stop_reason="end_turn")
+    cfg = load_config(None)
+    cfg["gates"]["max_repair_rounds"] = 1
+    p = SimpleNamespace(cfg=cfg, client=lambda role: SimpleNamespace(chat=chat))
+    monkeypatch.setattr(stages_b, "parse_files", lambda *a, **kw: {"environment/requirements.txt": "new"})
+    monkeypatch.setattr(stages_b, "save_raw", lambda *a: None)
+    apply = stages_b.repair.apply
+    def interrupted(dest, patch):
+        if dest == it.p("task"):
+            raise InterruptedError()
+        return apply(dest, patch)
+    monkeypatch.setattr(stages_b.repair, "apply", interrupted)
+    with pytest.raises(InterruptedError):
+        stages_b.s8(p, it)
+    monkeypatch.setattr(stages_b.repair, "apply", apply)
+    stages_b.s8(p, it)
+    assert saved.get("goto", (None,))[0] == "S6I"
+    assert calls == [1] and req.read_text() == "new" and not it.p("S6I_image.json").exists()

@@ -130,6 +130,8 @@ def s8(P, it):
         return prereview_flow.revise(P, it, _request_revision_patch)
     if str(it.state.get("repair_from", "")).startswith("review:") or it.state.get("review_revision_pending"):
         return _s8_review(P, it)
+    if it.state.get("environment_repair_pending"):
+        return _apply_environment_repair(it)
     reason = str(it.state.get("repair_from", ""))
     gate_log = latest_gate_report(it.p("gates"))
     if it.state.get("repair_from") == "gates:exploit_valid":
@@ -166,17 +168,43 @@ def s8(P, it):
     rv = repair.review(task, patch, spec["depgraph"])
     d = it.p("repair", f"round-{rounds + 1}")
     d.mkdir(parents=True, exist_ok=True)
+    if rv["ok"]:
+        archive = d / "patch"
+        if any((archive / rel).resolve() != archive.absolute() / rel for rel in patch):
+            rv["ok"] = False
+            rv["reasons"].append("unsafe patch archive destination")
     write_json(d / "review.json", rv)
-    for rel, body in patch.items():
-        (d / "patch" / rel).parent.mkdir(parents=True, exist_ok=True)
-        (d / "patch" / rel).write_text(body)
+    if rv["ok"]:
+        repair.apply(archive, patch)
+    else:
+        write_json(d / "rejected.json", patch)
     it.state["repair_rounds"] = rounds + 1
+    if rv["ok"] and any(Path(rel).parts[0] == "environment" for rel in patch):
+        it.state["environment_repair_pending"] = sorted(patch)
+        it.save()
+        return _apply_environment_repair(it)
     it.save()
     if not rv["ok"] or not patch:
         return it.goto("S8", "repair_rejected:" + ";".join(rv["reasons"] or ["empty patch"]))
     repair.apply(task, patch)
     back = "S6A_run" if not str(it.state.get("repair_from", "")).startswith("gates:") else "S7"
     it.goto(back, f"repaired round {rounds + 1}")
+
+
+def _apply_environment_repair(it):
+    rnd = it.state["repair_rounds"]
+    archive = it.p("repair", f"round-{rnd}", "patch")
+    patch = {rel: (archive / rel).read_bytes().decode() for rel in it.state["environment_repair_pending"]}
+    it.p("S6I_image.json").unlink(missing_ok=True)
+    for field in ("image_digest", "image_tag", "image_manifest", "inventory", "inventory_hash", "image_resume_stage"):
+        it.state.pop(field, None)
+    repair.apply(it.p("task"), patch)
+    it.state.pop("environment_repair_pending")
+    try:
+        return it.goto("S6I", f"environment repaired round {rnd}")
+    except OSError:
+        it.load()
+        raise
 
 
 _POST_PROBE_STAGES = ("S8", "PKG", "S9", "S9R", "S10")
@@ -743,6 +771,14 @@ def pkg(P, it):
                 spec_sha=_sha_file(it.p("_spec", "spec.json")), gates=gate["gates"],
                 thresholds=read_json(it.p("thresholds.json"))["thresholds"],
                 model_cost=P.item_cost(it.item_id), packaged=time.time())
+    details = gate.get("details", {})
+    if "public_manifest" in details:
+        prov["public_manifest"] = details["public_manifest"]
+    if "public_digests" in details:
+        prov["public_digests"] = details["public_digests"]
+    expected = details.get("determinism", {}).get("a", {}).get("hash_env")
+    if expected and runner.tree_hash(gen0 / "environment") != expected:
+        return it.goto("S7", "generated public tree differs from the passing attempt")
     import hashlib
     if it.state.get("rescore_pending") and not it.state.get("pkg_statement_sha"):
         # persisted before pkg/ is overwritten, so a crash between overwrite and archive still compares correctly

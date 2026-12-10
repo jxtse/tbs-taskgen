@@ -641,3 +641,63 @@ def test_check_task_slug_uses_the_declared_slug_of_a_packaging_folder(tmp_path):
     assert official_ci.check_task_slug(pkg) == ["slug has 4 hyphen-separated tokens (max 3)"]
     (pkg / "task.toml").write_text('[task]\nname = "terminal-bench-science/tg-doi-4b8fa1e92f929e05"\n')
     assert official_ci.check_task_slug(pkg) == []
+
+def test_computed_public_dataset_path_in_verifier(tmp_path):
+    src = build_package(tmp_path / "src")
+    (src / "tests/test_outputs.py").write_text('DATA = Path("/app") / "data"\n')
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    assert (out / "tests/app_data.tar").is_file()
+    assert "ADD app_data.tar /app/data/" in (out / "tests/Dockerfile").read_text()
+
+
+@pytest.mark.parametrize("layout", ["tbsgen", "official"])
+def test_final_public_tree_matches_manifest(tmp_path, layout):
+    pkg = build_package(tmp_path / "src")
+    if layout == "official":
+        official.convert(pkg, tmp_path / "converted", spec=dict(SPEC), thresholds=THRESHOLDS)
+        pkg = tmp_path / "converted"
+    provenance = official.provenance_path(pkg)
+    record = json.loads(provenance.read_text())
+    record["public_manifest"] = ["series.csv"]
+    provenance.write_text(json.dumps(record))
+    (official.data_path(pkg) / "extra.csv").write_text("unapproved")
+    errors = package.validate_pkg(pkg)["errors"]
+    assert any("public manifest" in error for error in errors)
+
+
+def test_public_manifest_binds_bytes(tmp_path):
+    from tbsgen import runner
+    pkg = build_package(tmp_path / "src")
+    data = official.data_path(pkg)
+    provenance = official.provenance_path(pkg)
+    record = json.loads(provenance.read_text())
+    record["public_manifest"] = runner.public_manifest(data)
+    import hashlib
+    record["public_digests"] = {name: hashlib.sha256((data / name).read_bytes()).hexdigest()
+                                for name in record["public_manifest"]}
+    provenance.write_text(json.dumps(record))
+    (data / "series.csv").write_text("replacement")
+    assert any("public manifest" in err for err in package.validate_pkg(pkg)["errors"])
+
+
+def test_official_fixture_bytes(tmp_path):
+    src = build_package(tmp_path / "src")
+    fixture = src / "tests/criteria/labels.txt"
+    fixture.parent.mkdir()
+    fixture.write_bytes(b"yes\nno\n")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    staged = official.stage_tests(out, tmp_path / "staged")
+    assert (staged / "criteria/labels.txt").read_bytes() == fixture.read_bytes()
+
+
+def test_long_public_archive_member(tmp_path):
+    import tarfile
+    src = build_package(tmp_path / "src")
+    name = "x" * 101
+    (official.data_path(src) / name).write_bytes(b"sample")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    with tarfile.open(out / "tests/app_data.tar") as archive:
+        assert archive.extractfile(name).read() == b"sample"

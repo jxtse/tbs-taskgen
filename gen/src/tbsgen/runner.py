@@ -15,6 +15,7 @@ import shutil
 from pathlib import Path
 
 from . import sandbox, taskimage
+from .lessons import authored_test_files, plain_files
 from .state import read_json
 
 METRICS_HELPER = Path(__file__).with_name("templates_metrics.py")
@@ -38,13 +39,24 @@ def verifier_pre(item_dir):
     return TASK_VERIFIER_PRE if taskimage.is_task(read_json(item_dir / "state.json", {})) else VERIFIER_PRE
 
 
+def public_manifest(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in plain_files(root))
+
+
+def public_digests(root: Path) -> dict[str, str]:
+    digests = {}
+    for path in plain_files(root):
+        with path.open("rb") as stream:
+            digests[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return digests
+
+
 def tree_hash(d: Path) -> str:
     h = hashlib.sha256()
-    for p in sorted(Path(d).rglob("*")):
-        if p.is_file():
-            h.update(str(p.relative_to(d)).encode())
-            with p.open("rb") as f:
-                hashlib.file_digest(f, lambda: h)
+    for p in plain_files(d):
+        h.update(str(p.relative_to(d)).encode())
+        with p.open("rb") as f:
+            hashlib.file_digest(f, lambda: h)
     return h.hexdigest()[:16]
 
 
@@ -83,6 +95,11 @@ def generate(cfg: dict, task: Path, seed: int, out: Path) -> dict:
                     cfg["gen"]["gen_timeout"], f"tbsgen-gen-{task.parent.name}-{seed}")
     # Task source may carry edited README format notes. Apply only to existing regular
     # public documentation, before computing the hashes or running any solver/gate.
+    try:
+        plain_files(out / "environment")
+        plain_files(out / "tests")
+    except (ValueError, OSError) as exc:
+        return dict(r, rc=1, err=str(exc), hash_env=None, hash_tests=None, public_mb=0)
     bindings = format_note_bindings(task)
     if bindings:
         overrides = task.parent / "_spec/format_notes"
@@ -269,13 +286,24 @@ def task_spec(task: Path) -> dict | None:
         return None
 
 
-def _verifier_tests(cfg: dict, task: Path, gen: Path, dst: Path, test_file: str | None):
+def copy_authored_tests(tests: Path, dst: Path):
+    dst.mkdir(parents=True, exist_ok=True)
+    for path in authored_test_files(tests):
+        target = dst / path.relative_to(tests)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target, follow_symlinks=False)
+
+
+def _verifier_tests(cfg: dict, task: Path, gen: Path, dst: Path, test_file: str | None, *, local_measurement=False):
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(task / "tests", dst, ignore=shutil.ignore_patterns("truth", "hidden", "__pycache__"))
-    shutil.copytree(gen / "tests" / "truth", dst / "truth")
-    shutil.copytree(gen / "tests" / "hidden", dst / "hidden")
-    (dst / "_metrics.py").write_text(metrics_helper_text(cfg, task_spec(task), task.parent))
+    copy_authored_tests(task / "tests", dst)
+    shutil.copytree(gen / "tests" / "truth", dst / "truth", symlinks=True)
+    shutil.copytree(gen / "tests" / "hidden", dst / "hidden", symlinks=True)
+    helper = metrics_helper_text(cfg, task_spec(task), task.parent)
+    if local_measurement:
+        helper = helper.replace("LOCAL_MEASUREMENT = False", "LOCAL_MEASUREMENT = True")
+    (dst / "_metrics.py").write_text(helper)
     (dst / "test.sh").write_text(TEST_SH)       # the packaged verifier entry point, used as is by test()
 
 
@@ -300,7 +328,7 @@ def solve(cfg: dict, task: Path, gen: Path, prog: str | None, work: Path, tag: s
 def measure(cfg: dict, task: Path, gen: Path, outd: Path, work: Path, tag: str) -> dict:
     """Run tests/measure.py (no thresholds) -> {metric: value}"""
     tests = work / f"mtests-{tag}"
-    _verifier_tests(cfg, task, gen, tests, None)
+    _verifier_tests(cfg, task, gen, tests, None, local_measurement=True)
     logs = work / f"mlogs-{tag}"
     logs.mkdir(parents=True, exist_ok=True)
     logs.chmod(0o777)
