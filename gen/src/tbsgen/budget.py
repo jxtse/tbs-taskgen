@@ -252,6 +252,10 @@ class Ledger:
                 save(rec)
             raise
 
+    def review_job_allowance(self, item, stage, call):
+        with contextlib.closing(self._db()) as db:
+            return _review_remaining(db, self.cfg["budget"], item, stage, call)
+
     def window_usage(self, db=None, day=None):
         if db is None:
             with self._db() as conn:
@@ -315,6 +319,12 @@ class Ledger:
                         db.execute("UPDATE calls SET status='sent' WHERE id=?", held)
                     db.commit()
                     return held[0]
+            if real:
+                remaining = _review_remaining(db, b, item, stage)
+                if remaining is not None:
+                    if remaining <= 0:
+                        raise BudgetStop("item_review_usd", f"{item} review allowance exhausted")
+                    est = min(est, remaining)
             row = db.execute("SELECT open, reason FROM breaker WHERE model=?", (model,)).fetchone()
             if row and row[0]:
                 raise BudgetStop("breaker_open", f"{model}: {row[1]}")
@@ -388,12 +398,6 @@ class Ledger:
                 used = _item_used(db, item, st, extra)
                 if used + est > float(cap_u) + 1e-9:
                     raise BudgetStop("item_usd", f"{item} {used:.2f}+{est:.2f} > {cap_u} USD")
-            cap_rev = b.get("item_review_usd_cap")
-            rev_stages = list(b.get("item_review_usd_cap_stages") or ["S9R"])
-            if cap_rev is not None and item and stage in rev_stages:
-                used = _item_used(db, item, rev_stages, "")
-                if used + est > float(cap_rev) + 1e-9:
-                    raise BudgetStop("item_review_usd", f"{item} {used:.2f}+{est:.2f} > {cap_rev} USD (review)")
             cap_i = b.get("max_calls_per_item")
             # authoring calls only: S9 runs have their own caps; S2/S4 screening calls (Jev, ~$0.0001) do not
             # use up an item's authoring budget
@@ -522,6 +526,15 @@ def _item_used(db, item: str, stages: list[str], extra: str = "") -> float:
     q = (f"SELECT COALESCE(SUM(COALESCE(usd, est_usd)),0) FROM calls WHERE item=? AND real=1 AND "
          f"stage IN ({','.join('?' * len(stages))}) {extra}")
     return float(db.execute(q, (item, *stages)).fetchone()[0])
+
+
+def _review_remaining(db, budget, item, stage, own_call=None):
+    cap = budget.get("item_review_usd_cap")
+    stages = budget.get("item_review_usd_cap_stages") or ["S9R"]
+    if cap is None or not item or stage not in stages:
+        return None
+    extra = "" if own_call is None else f"AND id != {int(own_call)}"
+    return float(cap) - _item_used(db, item, stages, extra)
 
 
 def item_usd_left(ledger, cfg: dict, item: str, harden: int | None = None) -> float | None:

@@ -47,7 +47,9 @@ DEFAULTS: dict[str, Any] = {
         # authored harder; those stages + S7, reservations tagged calls.variant).  Independent of the hardening
         # rounds' cap, so an item whose item_harden_usd_cap is spent still gets its variant rounds
         "item_variant_usd_cap": 15.0,
-        # optional per-paper USD cap for S9R review (None = unlimited; set e.g. 30.0 in prod to stop OOM/infra loops)
+        # Per-paper review admission allowance (None = unlimited). Clamp each reservation to remaining USD.
+        # Built-in Claude Code also receives that remaining runtime budget. Custom agents without a known
+        # budget interface can exceed the cap by the last review run's actual overshoot.
         "item_review_usd_cap": None,
         "item_review_usd_cap_stages": ["S9R"],
         "run_calls_per_model": {},

@@ -1655,6 +1655,7 @@ def manual_launch(P, it, job, attempt):
                 rec["state"] = "intent"
                 save(it, rec)
             raise
+        calib.apply_review_budget(cfg, rec, P.ledger, rec["ledger_call"], conf)
         try:
             Path(permit).rename(permit + ".claimed")
         except FileNotFoundError:

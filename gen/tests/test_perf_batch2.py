@@ -256,7 +256,10 @@ def test_budget_item_review_usd_cap_and_index(tmp_path):
     # Reserve and settle $7 on S9R for item A
     c1 = ledger.reserve("claude-opus-5-5", "S9R", "itemA", True, est_usd=6.0)
     ledger.settle(c1, 7.0, status="ok")
-    # Second S9R reservation for item A with est=5.0 -> 7 + 5 > 10 -> BudgetStop("item_review_usd")
+    # The next estimate is clamped to the remaining $3. Both settled and outstanding spend count.
+    call = ledger.reserve("claude-opus-5-5", "S9R", "itemA", True, est_usd=5.0)
+    with ledger._db() as db:
+        assert db.execute("SELECT est_usd FROM calls WHERE id=?", (call,)).fetchone() == (3.0,)
     with pytest.raises(BudgetStop) as exc:
         ledger.reserve("claude-opus-5-5", "S9R", "itemA", True, est_usd=5.0)
     assert exc.value.reason == "item_review_usd"

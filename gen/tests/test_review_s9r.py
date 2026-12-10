@@ -3153,3 +3153,23 @@ def test_crash_parking_releases_only_unstarted_jobs(tmp_path, monkeypatch, stage
         assert starting["outcome"] == "infra" and starting["abandoned"] is True
         assert starting["state"] == "reserved" and starting["job_name"] == "starting"
     assert P.item_cost(iid)["calls"] == 1
+
+
+@pytest.mark.parametrize("spent,estimate", [(7, 3), (0, 20)])
+def test_review_remaining_allowance(tmp_path, spent, estimate):
+    from tbsgen import stages_b
+    P, iid, _ = _env(tmp_path, est_usd_per_run=estimate)
+    P.cfg["budget"]["item_review_usd_cap"] = 10
+    if spent:
+        P.ledger.settle(P.ledger.reserve("opus", "S9R", iid, True, est_usd=spent), spent)
+    it = P.store.item(iid)
+    it.state.update(review_round=1, calib_label="hard")
+    it.goto("S9R", "calibrated")
+    stages_b.s9r(P, it)
+    [rec] = _runs(P, iid, "review")
+    assert rec["submitted"]
+    with P.ledger._db() as db:
+        held, = db.execute("SELECT est_usd FROM calls WHERE id=?", (rec["ledger_call"],)).fetchone()
+    assert held == 10 - spent
+    agent, = read_json(Path(rec["config"]))["agents"]
+    assert float(agent["kwargs"]["max_budget_usd"]) == 10 - spent

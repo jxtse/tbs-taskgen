@@ -1109,6 +1109,17 @@ def bind_reservation(rec, ledger):
     rec["reservation_key"] = key
 
 
+def apply_review_budget(cfg, rec, ledger, call, conf):
+    if rec["who"] != "review" or cfg["budget"].get("item_review_usd_cap") is None:
+        return
+    agent, = conf["agents"]
+    if agent.get("name") == "claude-code":
+        allowance = ledger.review_job_allowance(rec["item"], rec["ledger_stage"], call)
+        if allowance is not None:
+            agent["kwargs"]["max_budget_usd"] = str(allowance)
+            write_json(Path(rec["config"]), conf)
+
+
 def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
     """intent -> reserved -> launched.  `save(rec)` persists the run record; it is called after every step so a
     crash at any point is recoverable. Resume submits an unsent intent, or reconciles its launch permit."""
@@ -1122,8 +1133,11 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
             return None
         bind_reservation(rec, ledger)
         stage = rec.get("ledger_stage", "S9")
-        return ledger.reserve_job(rec, save, rec["model"], stage, rec["item"], float(c["est_usd_per_run"]),
+        call = ledger.reserve_job(rec, save, rec["model"], stage, rec["item"], float(c["est_usd_per_run"]),
                                   send=send)
+        if send:
+            apply_review_budget(cfg, rec, ledger, call, conf)
+        return call
 
     if remote_job(rec, ledger):
         return adopt_started(cfg, rec, ledger, save)
