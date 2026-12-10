@@ -1267,7 +1267,21 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
     if "response" in attempt:
         return ModelResult(**attempt["response"])
     row = P.ledger.repair_call(ledger_key, it.item_id, stage, attempt.get("call_id"))
-    if (row and row[1] in ("ok", "sent", "error")) or (attempt and "state" not in attempt and not row):
+    def failed(cls):
+        attempt.update(identity=identity, attempt_key=key, state="failed_confirmed", error_class=cls)
+        _durable_repair_record(path, attempt)
+        reason = f"model:{cls}" if cls in ("auth", "quota", "config", "model_mismatch") else (
+            f"model_error:{it.state['stage']}:{cls}")
+        raise RepairPaused(reason)
+
+    if row and row[1] == "error" and row[2]:
+        if attempt.get("failed_call") != row[0]:
+            # The client settled the error before the journal recorded its outcome.
+            attempt.update(call_id=row[0], failed_call=row[0])
+            failed(row[2])
+        if row[3]:
+            raise RepairPaused(f"repair_charged:{key}")
+    elif (row and row[1] in ("ok", "sent", "error")) or (attempt and "state" not in attempt and not row):
         attempt.update(identity=identity, attempt_key=key, state="sent", call_id=row[0] if row else None)
         _durable_repair_record(path, attempt)
         raise RepairPaused(f"repair_uncertain:{key}")
@@ -1276,13 +1290,7 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         client = P._clients.get(role) or P._clients.get(alias)
         if alias in P.stopped_models or getattr(client, "name", alias) in P.stopped_models:
             raise SpecRepairDeferred
-    try:
-        client = P.client(role)
-    except (KeyError, ValueError) as exc:
-        raise ModelError("config", f"invalid {role} repair client: {exc}") from exc
-    if client is None:
-        raise ModelError("config", f"missing {role} repair client")
-    attempt = dict(identity=identity, attempt_key=key, state="reserved")
+    attempt.update(identity=identity, attempt_key=key, state="reserved", call_id=None)
     _durable_repair_record(path, attempt)
 
     def reserved(cid):
@@ -1290,14 +1298,22 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         _durable_repair_record(path, attempt)
 
     try:
+        try:
+            client = P.client(role)
+        except (KeyError, ValueError) as exc:
+            raise ModelError("config", f"invalid {role} repair client: {exc}") from exc
+        if client is None:
+            raise ModelError("config", f"missing {role} repair client")
         response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
                                effort="low", require_price=True, retry_thinking=False, on_reserved=reserved,
                                reservation_key=ledger_key)
-    except (BudgetStop, ModelError) as exc:
-        # A synchronous refusal/error follows the normal retry policy. Interrupted sends retain the record.
-        if not isinstance(exc, ModelError) or exc.cls not in ("network", "stream", "other"):
-            path.unlink()
+    except BudgetStop as exc:
+        # Admission refused this repair before the client sent a request.
+        exc.cancelled_unstarted = True
         raise
+    except ModelError as exc:
+        attempt["failed_call"] = attempt.get("call_id")
+        failed(exc.cls)
     attempt["state"] = "response"
     attempt["response"] = {k: getattr(response, k) for k in ("text", "model", "usage", "usd", "stop_reason")}
     _durable_repair_record(path, attempt)

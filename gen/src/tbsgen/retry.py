@@ -101,6 +101,9 @@ POLICIES: tuple[Policy, ...] = (
     _p("model_error", ("parked",), MODEL_STAGES,
        r"^model_error:(?:S5|S5G|S6I|S6A|S6M|S6C|S8):(?:server|stream|network|overload|rate|empty)$",
        REACTIVATE, (600, 1800, 7200, 21600), 4, PAID),
+    _p("model_error", ("paused",), ("S5G", "S6I"),
+       r"^model_error:(?:S5G|S6I):(?:server|stream|network|overload|rate|empty|other)$",
+       REACTIVATE, (600, 1800, 7200, 21600), 4, PAID),
     _p("repair_uncertain", ("paused",), ("S5G", "S6I"), r"^repair_uncertain:",
        RESUME, (600,), 1, FREE),
     # an agent job (S4c runnability / S5G authoring) whose launch failed: nothing ran, a fresh launch is safe

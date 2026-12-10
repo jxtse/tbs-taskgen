@@ -386,13 +386,30 @@ def test_lint_repair_replays_partial_install(tmp_path, monkeypatch):
     assert len(client.log) == 1 and item.load().state["stage"] == "S6I"
 
 
-def test_lint_provider_failure_retains_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cls", ["network", "server", "config"])
+def test_lint_provider_failure_retains_retry(tmp_path, monkeypatch, cls):
     pipeline, item, client = _lint_item(tmp_path, monkeypatch)
-    client.script = [{"stage": "S8", "error": "server"}]
-    assert pipeline.step(item) == "error"
+    client.script = [{"stage": "S8", "error": cls}]
+    assert pipeline.step(item) == "paused"
+    assert pipeline.step(item) == "skipped"
+    attempt = read_json(next(item.dir.glob("S6I_lint_repair-*.json")))
+    assert (attempt["state"], attempt["error_class"]) == ("failed_confirmed", cls)
+    assert item.state["reason"] == ("model:config" if cls == "config" else f"model_error:S6I:{cls}")
     assert not item.load().state.get("image_retry_used")
     assert not item.state.get("dockerfile_lint_repaired")
-    assert item.state["stage"] == "S6I" and item.state["status"] == "active"
+    assert item.state["stage"] == "S6I" and item.state["status"] == "paused"
+
+
+def test_charged_repair_error_does_not_repurchase(tmp_path, monkeypatch):
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    client.real = True
+    pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
+    client.script = [{"stage": "S8", "error": "stream", "usage": {"input_tokens": 300}}]
+    assert pipeline.step(item) == "paused"
+    item.goto("S6I", "reactivate after cooldown")
+    assert pipeline.step(item) == "paused"
+    assert item.state["reason"].startswith("repair_charged:")
+    assert len(client.log) == 1
 
 
 @pytest.mark.parametrize("received", [True, False])

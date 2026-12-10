@@ -161,7 +161,7 @@ class Ledger:
 
     def repair_call(self, key, item, stage, saved_id=None):
         with contextlib.closing(self._db()) as db:
-            return db.execute("SELECT id, status, error_class FROM calls WHERE item=? AND stage=? "
+            return db.execute("SELECT id, status, error_class, usd FROM calls WHERE item=? AND stage=? "
                               "AND (reservation_key=? OR id=?) ORDER BY id DESC LIMIT 1",
                               (item, stage, key, saved_id)).fetchone()
 
