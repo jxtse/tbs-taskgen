@@ -341,7 +341,8 @@ class Pipeline:
             it.finish("paused", f"task image unavailable: {e}", paused_stage=st)
             return "paused"
         except BudgetStop as e:
-            if not e.cancelled_unstarted and e.reason in ("item_usd", "item_harden_usd", "item_variant_usd"):
+            if not e.cancelled_unstarted and e.reason in ("item_usd", "item_harden_usd", "item_variant_usd",
+                                                          "item_review_usd"):
                 # this paper's authoring allowance (budget.item_usd_cap, item_harden_usd_cap in a hardening round,
                 # item_variant_usd_cap in an S9b variant round) is used up: final for the paper / the round, and
                 # the model stays available for the others

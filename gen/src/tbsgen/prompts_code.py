@@ -174,6 +174,10 @@ last edit of spec.json (and after any Dockerfile change), fix every reported err
   than printing the entire paper at once.
 - Batch related inspection or validation commands into one Bash call to minimize round-trips, and avoid single
   blocking commands longer than ~4 minutes where possible so prompt cache stays warm.
+- If `/work/setup.sh` exists (from S4c runnability), inspect and reuse its verified system/Python package versions
+  instead of rediscovering dependencies from scratch.
+- If delivering `task/environment/Dockerfile`, run `python3 /work/contract/lint_image.py /app/out/task/environment /app/out/_spec/spec.json`
+  and fix every reported error before finishing.
 """
 # what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
 _LESSONS = __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()

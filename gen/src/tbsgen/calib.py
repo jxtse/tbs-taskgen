@@ -332,7 +332,7 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
         return "label", str(e), 0
     runs = current_runs(runs, cfg)
     pend = [r for r in runs if r.get("outcome") is None]
-    ready = _ds4_ready(cnt)
+    ready = _ds4_ready(cnt, c)
     # An infra park of the current wave decides nothing when the decisive runs already fix the label: a passing
     # student among four failed launches still makes the item easy, and one live run may still change the count.
     park = None if ready else ds4_infra_park(runs, cfg)
@@ -348,17 +348,28 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     if len(cnt["tea"]) < cnt["n_t"]:
         if not c.get("teacher_available", True):
             return "label", "parked:teacher_unavailable", 0
-        k = cnt["n_t"] - len(cnt["tea"]) - sum(1 for r in pend if r.get("who") == "teacher")
+        pend_t = sum(1 for r in pend if r.get("who") == "teacher")
+        if c.get("ds4_teacher_early_stop", False):
+            # Launch one teacher run at a time; a single pass immediately fixes the label to "hard".
+            k = max(0, 1 - pend_t)
+        else:
+            k = cnt["n_t"] - len(cnt["tea"]) - pend_t
         return ("run", "teacher", k) if k > 0 else ("wait", None, 0)
     return "label", _ds4_label(cnt, c), 0
 
 
-def _ds4_ready(cnt: dict) -> bool:
-    """The decisive runs already fix the label (no further run can change it): every needed student and (unless the
-    student solved all) every needed teacher run has an outcome."""
+def _ds4_ready(cnt: dict, c: dict | None = None) -> bool:
+    """The decisive runs already fix the label (no further run can change it): every needed student and (unless
+    skipped on medium or early-stopped on a passing teacher) every needed teacher run has an outcome."""
+    c = c or {}
     if len(cnt["glm"]) < cnt["n_s"]:
         return False
     if cnt["ds_pass"] >= cnt["n_s"]:
+        return True
+    is_medium = cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2))
+    if is_medium and not c.get("ds4_teacher_on_medium", True):
+        return True
+    if not is_medium and c.get("ds4_teacher_early_stop", False) and cnt["opus_pass"] >= 1:
         return True
     return len(cnt["tea"]) >= cnt["n_t"]
 

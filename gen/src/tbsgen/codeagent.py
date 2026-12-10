@@ -397,6 +397,15 @@ def main():
         bad_dirs = [p.name for p in env.iterdir() if p.is_dir()]
         if bad_dirs:
             problems.append("Remove subdirectories from /app/out/task/environment/ before finishing: " + ", ".join(sorted(bad_dirs)))
+        linter = Path("/work/contract/lint_image.py")
+        if not bad_dirs and (env / "Dockerfile").is_file() and linter.is_file():
+            cmd = [sys.executable, str(linter), str(env)]
+            if spec.is_file():
+                cmd.append(str(spec))
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                msg = (r.stdout or r.stderr or "lint_image.py failed").strip()
+                problems.append("task/environment/Dockerfile failed /work/contract/lint_image.py:\n" + msg[:1500])
 
     self_check = Path("/work/contract/self_check.py")
     task_dir = out / "task"
@@ -1047,6 +1056,8 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         shutil.copy(it.p("S4c") / "HOWTO.md", work / "HOWTO.md")
         if (it.p("S4c") / "runnability.json").exists():
             shutil.copy(it.p("S4c") / "runnability.json", work / "runnability.json")
+    if (it.p("S4c") / "setup.sh").is_file():
+        shutil.copy(it.p("S4c") / "setup.sh", work / "setup.sh")
     if with_contract:
         _stage_difficulty(cfg, it, work)
     if with_contract:
@@ -1068,6 +1079,9 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         # the lessons' mechanical rules (verifier safety, statement limits, exploit count); S7 runs the same code
         from .lessons import self_check_script
         (work / "contract" / "self_check.py").write_text(self_check_script())
+        if images:
+            from .taskimage import dockerfile_lint_script
+            (work / "contract" / "lint_image.py").write_text(dockerfile_lint_script())
     return dict(work=str(work))
 
 

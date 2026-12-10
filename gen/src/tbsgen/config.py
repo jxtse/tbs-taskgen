@@ -47,6 +47,9 @@ DEFAULTS: dict[str, Any] = {
         # authored harder; those stages + S7, reservations tagged calls.variant).  Independent of the hardening
         # rounds' cap, so an item whose item_harden_usd_cap is spent still gets its variant rounds
         "item_variant_usd_cap": 15.0,
+        # optional per-paper USD cap for S9R review (None = unlimited; set e.g. 30.0 in prod to stop OOM/infra loops)
+        "item_review_usd_cap": None,
+        "item_review_usd_cap_stages": ["S9R"],
         "run_calls_per_model": {},
         "max_calls_per_item": 24,           # all stages, all attempts, one item
         "breaker_consecutive_errors": 4,    # N consecutive failed calls -> breaker opens for that model
@@ -406,6 +409,8 @@ DEFAULTS: dict[str, Any] = {
         # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
         # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
         "spec_repair": True,
+        # Lightweight single-call Dockerfile lint repair on S6I lint failures before triggering full S5G re-authoring.
+        "dockerfile_lint_repair": True,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup
@@ -602,6 +607,11 @@ DEFAULTS: dict[str, Any] = {
         "ds4_student_runs": 4,
         "ds4_teacher_runs": 2,
         "ds4_medium_min": 2,
+        # Cost-saving ds4 toggles (conservative defaults preserve legacy tests; in prod set false / true):
+        #   ds4_teacher_on_medium=False skips Opus teacher runs when ds_pass >= ds4_medium_min (label is already medium)
+        #   ds4_teacher_early_stop=True launches teacher runs 1 at a time on hard/frontier and stops on first pass
+        "ds4_teacher_on_medium": True,
+        "ds4_teacher_early_stop": False,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
@@ -690,6 +700,9 @@ DEFAULTS: dict[str, Any] = {
         "review_parked": ["parked:teacher_failed"],   # also reviewed (diagnosis only; never released by S9R)
         "infra_retries": 2,                 # review runs without a usable verdict (infra + invalid) before drop
         "trace_digest_kb": 150,             # per calibration run, in the review bundle
+        # True: keep full trace_digest.md only for the first passing student run and a concise pointer for duplicate
+        # passing student runs (all failing student runs, all teacher runs, and all runs.json / verifier files stay full).
+        "dedup_pass_student_traces": False,
         # `tbsgen review summary` anomaly alerts: drop rate over this (and other structural warnings)
         "summary_alerts": {"drop_rate": 0.5},
     },

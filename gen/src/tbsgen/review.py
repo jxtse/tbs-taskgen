@@ -309,7 +309,8 @@ def _formal_history(history):
         yield {k: h[k] for k in ("stage", "result", "to", "reason") if h.get(k) is not None}
 
 
-def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150) -> dict:
+def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150, *,
+                 dedup_pass_student_traces: bool = False) -> dict:
     """Everything the reviewer may read, under dest (becomes /review in the container)."""
     if dest.exists():
         shutil.rmtree(dest)
@@ -379,6 +380,7 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150) 
     cal = dest / "calibration"
     cal.mkdir()
     summary = []
+    first_pass_glm: str | None = None
     for r in runs:
         t = r.get("trial") or {}
         s = {k: r.get(k) for k in ("who", "n", "model", "job_name", "outcome", "result_type", "minutes",
@@ -392,6 +394,10 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150) 
         trials = sorted(p for p in jd.iterdir() if (p / "result.json").exists()) if jd.is_dir() else []
         if not trials:
             continue
+        is_dup_pass_glm = (dedup_pass_student_traces and r.get("who") == "glm"
+                           and r.get("outcome") == "pass" and first_pass_glm is not None)
+        if dedup_pass_student_traces and r.get("who") == "glm" and r.get("outcome") == "pass" and first_pass_glm is None:
+            first_pass_glm = r["job_name"]
         d = cal / r["job_name"]
         d.mkdir()
         for tr in trials:
@@ -404,7 +410,15 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150) 
                 agent_execution=res.get("agent_execution"), verifier=res.get("verifier")), indent=1, default=str))
             (d / f"{pre}verifier_test_stdout.txt").write_text(_tail(tr / "verifier" / "test-stdout.txt", 20000))
             (d / f"{pre}verifier_metrics.jsonl").write_text(_tail(tr / "verifier" / "metrics.jsonl", 20000))
-            (d / f"{pre}trace_digest.md").write_text(trace_digest(tr, digest_kb * 1000))
+            if is_dup_pass_glm:
+                (d / f"{pre}trace_digest.md").write_text(
+                    f"# Trace digest omitted (duplicate passing student run)\n\n"
+                    f"Outcome: pass (reward={((res.get('verifier_result') or {}).get('rewards') or {}).get('reward')}, "
+                    f"minutes={r.get('minutes')}).\n"
+                    f"See representative passing student trace in `../{first_pass_glm}/trace_digest.md` and full "
+                    f"verifier outputs in this directory.\n")
+            else:
+                (d / f"{pre}trace_digest.md").write_text(trace_digest(tr, digest_kb * 1000))
     (cal / "runs.json").write_text(json.dumps(summary, indent=1, default=str))
     return dict(calib_runs=len(runs), suspected_scopes=suspected, repro_commands=commands,
                 digests=sorted(p.name for p in cal.iterdir() if p.is_dir()))
@@ -443,7 +457,8 @@ def build_task(cfg: dict, item_dir: Path, state: dict, rnd: int, out: Path | Non
         for p in env_src.iterdir():
             (shutil.copytree if p.is_dir() else shutil.copy2)(p, out / "environment" / p.name)
         recipe = (env_src / "Dockerfile").read_text()
-    info = write_bundle(item_dir, out / "environment" / "review", state, int(r.get("trace_digest_kb") or 150))
+    info = write_bundle(item_dir, out / "environment" / "review", state, int(r.get("trace_digest_kb") or 150),
+                        dedup_pass_student_traces=bool(r.get("dedup_pass_student_traces", False)))
     helper = out / "environment/tbs-repro"
     shutil.copyfile(Path(__file__).with_name("repro.py"), helper)
     helper.chmod(0o755)

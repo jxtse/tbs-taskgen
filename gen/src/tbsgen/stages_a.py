@@ -1412,6 +1412,97 @@ def image_retry_due(it):
     return retry_at is None or retry_at <= time.time()
 
 
+def _repair_dockerfile_lint(P, it, result) -> bool:
+    """Single lightweight model call to repair S6I Dockerfile lint errors before triggering a full S5G re-author."""
+    import tempfile
+    from .budget import BudgetStop
+    from .models import ModelError, parse_files
+    env = it.p("task", "environment")
+    df_path = env / "Dockerfile"
+    if not df_path.is_file():
+        return False
+    try:
+        client = P.client("repair")
+    except (ModelError, KeyError, ValueError):
+        return False
+    if client is None:
+        return False
+    spec = read_json(it.p("_spec", "spec.json"), {}) or {}
+    context_files = sorted(p.name for p in env.iterdir() if p.is_file() and not p.is_symlink())
+    manifests = "\n".join(
+        f"=== FILE: task/environment/{name} ===\n{(env / name).read_text(errors='replace')[:8000]}"
+        for name in context_files if name != "Dockerfile"
+    )
+    prompt = (
+        "An authored task Dockerfile failed S6I static lint validation before image build.\n"
+        f"Lint error:\n{result.get('error')}\n\n"
+        f"Current spec.image: {json.dumps(spec.get('image') or {}, indent=1)}\n"
+        f"Files currently in task/environment/: {json.dumps(context_files)}\n\n"
+        f"=== FILE: task/environment/Dockerfile ===\n{df_path.read_text(errors='replace')[:12000]}\n"
+        + (f"\n{manifests}\n" if manifests else "")
+        + "\nFix ONLY the Dockerfile lint error(s) above while preserving the installed packages and behavior. "
+          "Rules: every FROM must have a specific non-latest tag or digest; spec.image.base must match the final FROM; "
+          "every pip/conda/apt install must use exact pins (pip name==ver, conda name=ver, apt pkg=ver) or a pinned "
+          "manifest file in task/environment/; curl/wget needs one literal URL, explicit -o/-O file, and a literal "
+          "sha256sum check in the same && chain; no ENTRYPOINT/CMD/EXPOSE/VOLUME/SHELL; final USER must be root; "
+          "no references to tests/solution/generator/data.\n"
+          "Return ONLY modified files in === FILE: task/environment/<name> === blocks followed by === END ===. "
+          "If spec.image.base must change to match the final FROM, also include === FILE: _spec/image_base.txt === "
+          "with the exact new base string."
+    )
+    try:
+        r = client.chat(SYSTEM, prompt, stage="S8", item=it.item_id, max_tokens=4000, effort="low")
+        save_raw(it, "S6I_lint_repair", r)
+        patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
+    except (BudgetStop, ModelError, ValueError, TypeError) as exc:
+        write_json(it.p("S6I_lint_repair.json"), dict(ok=False, orig_error=result.get("error"),
+                                                      error=f"{type(exc).__name__}: {exc}"[:300]))
+        return False
+    allowed = {"task/environment/Dockerfile", "_spec/image_base.txt"}
+    for rel in patch:
+        if rel not in allowed:
+            if rel.startswith("task/environment/") and "/" not in rel[len("task/environment/"):]:
+                name = rel[len("task/environment/"):]
+                if not taskimage.CONTEXT_FILE.fullmatch(name):
+                    write_json(it.p("S6I_lint_repair.json"), dict(ok=False, orig_error=result.get("error"),
+                                                                  error=f"disallowed file {rel}"))
+                    return False
+            else:
+                write_json(it.p("S6I_lint_repair.json"), dict(ok=False, orig_error=result.get("error"),
+                                                              error=f"disallowed file {rel}"))
+                return False
+    if not patch:
+        write_json(it.p("S6I_lint_repair.json"), dict(ok=False, orig_error=result.get("error"), error="empty patch"))
+        return False
+    cand_spec = json.loads(json.dumps(spec))
+    if "_spec/image_base.txt" in patch and isinstance(cand_spec.get("image"), dict):
+        new_base = patch["_spec/image_base.txt"].strip().splitlines()[0].strip() if patch["_spec/image_base.txt"].strip() else ""
+        if new_base:
+            cand_spec["image"]["base"] = new_base
+            cand_spec["image"].pop("base_resolved_from", None)
+    with tempfile.TemporaryDirectory(prefix="tbsgen-lint-repair-") as td:
+        tmp_env = Path(td) / "environment"
+        tmp_env.mkdir()
+        for p in env.iterdir():
+            if p.is_file() and not p.is_symlink():
+                shutil.copyfile(p, tmp_env / p.name)
+        for rel, body in patch.items():
+            if rel.startswith("task/environment/"):
+                (tmp_env / rel[len("task/environment/"):]).write_text(body)
+        errs = taskimage.lint_authored(tmp_env, cand_spec if cand_spec.get("image") else None)
+    write_json(it.p("S6I_lint_repair.json"), dict(ok=not errs, orig_error=result.get("error"),
+                                                  remaining_errors=errs, files=sorted(patch), usd=r.usd, model=r.model))
+    if errs:
+        return False
+    for rel, body in patch.items():
+        if rel.startswith("task/environment/"):
+            (env / rel[len("task/environment/"):]).write_text(body)
+    if "_spec/image_base.txt" in patch and isinstance(cand_spec.get("image"), dict):
+        write_json(it.p("_spec", "spec.json"), cand_spec)
+    P.store.event("s6i_dockerfile_lint_repaired", item=it.item_id, files=sorted(patch), usd=r.usd)
+    return True
+
+
 def _image_failure(P, it, result):
     _record_image_result(it, result)
     gate = result["failed_gate"]
@@ -1422,6 +1513,12 @@ def _image_failure(P, it, result):
             return it.finish("parked", "parked:infra")
         delay = (600, 1800, 3600)[min(n, 3) - 1]
         return it.finish("waiting", f"S6I:infra:{gate}", retry_at=time.time() + delay)
+    if (gate == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", True)
+            and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
+        it.state["dockerfile_lint_repaired"] = True
+        it.save()
+        if _repair_dockerfile_lint(P, it, result):
+            return it.goto("S6I", "dockerfile lint repaired")
     why = "readymade_image" if gate == "readymade_image" else f"image_build_failed:{gate}"
     feedback = dict(why=why, finding=result["error"], action="Choose another base or drop that package."
                     if gate == "readymade_image" else "Correct the image and retest the declared pins.")

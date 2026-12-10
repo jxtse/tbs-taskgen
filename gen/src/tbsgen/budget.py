@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS calls(
   status TEXT, est_usd REAL, usd REAL, in_tok INTEGER, out_tok INTEGER, cache_read INTEGER, cache_write INTEGER,
   error_class TEXT, error TEXT, latency REAL, resp_model TEXT, prompt_sha TEXT, harden INTEGER, variant INTEGER);
 CREATE INDEX IF NOT EXISTS calls_day ON calls(day, model);
+CREATE INDEX IF NOT EXISTS calls_item_stage ON calls(item, stage);
 CREATE TABLE IF NOT EXISTS breaker(model TEXT PRIMARY KEY, open INTEGER, reason TEXT, ts REAL, consecutive INTEGER);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, data TEXT);
 """
@@ -144,6 +145,7 @@ class Ledger:
             db.execute("DROP INDEX IF EXISTS calls_reservation")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS calls_open_reservation ON calls(reservation_key) "
                        "WHERE reservation_key IS NOT NULL AND status='reserved'")
+            db.execute("CREATE INDEX IF NOT EXISTS calls_item_stage ON calls(item, stage)")
 
     def _db(self, deadline=None):
         db = sqlite3.connect(self.path, timeout=60, isolation_level=None)
@@ -386,6 +388,12 @@ class Ledger:
                 used = _item_used(db, item, st, extra)
                 if used + est > float(cap_u) + 1e-9:
                     raise BudgetStop("item_usd", f"{item} {used:.2f}+{est:.2f} > {cap_u} USD")
+            cap_rev = b.get("item_review_usd_cap")
+            rev_stages = list(b.get("item_review_usd_cap_stages") or ["S9R"])
+            if cap_rev is not None and item and stage in rev_stages:
+                used = _item_used(db, item, rev_stages, "")
+                if used + est > float(cap_rev) + 1e-9:
+                    raise BudgetStop("item_review_usd", f"{item} {used:.2f}+{est:.2f} > {cap_rev} USD (review)")
             cap_i = b.get("max_calls_per_item")
             # authoring calls only: S9 runs have their own caps; S2/S4 screening calls (Jev, ~$0.0001) do not
             # use up an item's authoring budget

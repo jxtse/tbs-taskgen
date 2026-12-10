@@ -1,0 +1,288 @@
+"""Regression tests for Batch 2 policy & cost optimizations:
+- ds4_teacher_on_medium=False (skip Opus teacher on medium)
+- ds4_teacher_early_stop=True (sequential teacher, stop on first pass)
+- review.dedup_pass_student_traces (keep 1 representative pass student trace + all fail/teacher traces)
+- S4c/setup.sh staging + /work/contract/lint_image.py + S5G Stop hook Dockerfile lint check
+- S6I lightweight single-call Dockerfile lint repair before full S5G re-authoring
+- budget.item_review_usd_cap per-item S9R cap + calls(item, stage) SQLite index
+- S9P prereview shadow mode with deepseek-flash pricing
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tbsgen import calib, codeagent, prereview_flow, review, stages_a, taskimage
+from tbsgen.budget import BudgetStop, Ledger
+from tbsgen.config import load_config
+from tbsgen.models import FakeClient
+from tbsgen.pipeline import Pipeline
+from tbsgen.state import read_json, write_json
+
+from test_calib_ds4 import LIMITS, _cfg, _r
+
+
+def test_ds4_skip_teacher_on_medium():
+    cfg = _cfg(ds4_teacher_on_medium=False)
+    # 2/4 student passes -> immediately medium, 0 teacher runs
+    runs_2 = [_r("glm", "pass"), _r("glm", "pass"), _r("glm", "fail"), _r("glm", "fail")]
+    assert calib.ds4_plan(runs_2, cfg) == ("label", "medium", 0)
+    # 3/4 student passes -> immediately medium, 0 teacher runs
+    runs_3 = [_r("glm", "pass"), _r("glm", "pass"), _r("glm", "pass"), _r("glm", "fail")]
+    assert calib.ds4_plan(runs_3, cfg) == ("label", "medium", 0)
+    # 4/4 student passes -> still easy
+    runs_4 = [_r("glm", "pass")] * 4
+    assert calib.ds4_plan(runs_4, cfg) == ("label", "easy", 0)
+    # 1/4 student passes -> still needs teacher
+    runs_1 = [_r("glm", "pass"), _r("glm", "fail"), _r("glm", "fail"), _r("glm", "fail")]
+    assert calib.ds4_plan(runs_1, cfg) == ("run", "teacher", 2)
+
+
+def test_ds4_teacher_early_stop_sequential():
+    cfg = _cfg(ds4_teacher_on_medium=False, ds4_teacher_early_stop=True)
+    base = [_r("glm", "fail")] * 4
+    # Launches only 1 teacher run at a time
+    assert calib.ds4_plan(base, cfg) == ("run", "teacher", 1)
+    # While 1 teacher is pending, waits (does not launch 2nd)
+    pending_t1 = base + [dict(_r("teacher", None), state="launched")]
+    assert calib.ds4_plan(pending_t1, cfg) == ("wait", None, 0)
+    # Teacher #1 passes -> immediately hard (never launches Teacher #2)
+    pass_t1 = base + [_r("teacher", "pass")]
+    assert calib.ds4_plan(pass_t1, cfg) == ("label", "hard", 0)
+    # Teacher #1 fails -> launches Teacher #2 (k=1)
+    fail_t1 = base + [_r("teacher", "fail")]
+    assert calib.ds4_plan(fail_t1, cfg) == ("run", "teacher", 1)
+    # Teacher #2 passes -> hard; Teacher #2 fails -> frontier
+    assert calib.ds4_plan(fail_t1 + [_r("teacher", "pass")], cfg) == ("label", "hard", 0)
+    assert calib.ds4_plan(fail_t1 + [_r("teacher", "fail")], cfg) == ("label", "frontier", 0)
+
+
+def _mk_trial(job_dir: Path, name: str, reward: float, trace_text: str):
+    tr = job_dir / name
+    (tr / "verifier").mkdir(parents=True)
+    (tr / "agent").mkdir(parents=True)
+    (tr / "result.json").write_text(json.dumps({
+        "verifier_result": {"rewards": {"reward": reward}},
+        "agent_execution": {"started_at": "2026-12-10T00:00:00Z", "finished_at": "2026-12-10T00:05:00Z"},
+    }))
+    (tr / "verifier" / "test-stdout.txt").write_text(f"stdout {name}\n")
+    (tr / "verifier" / "metrics.jsonl").write_text(f'{{"reward": {reward}}}\n')
+    ev = {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": trace_text}]}}
+    (tr / "agent" / "claude-code.txt").write_text(json.dumps(ev) + "\n")
+    return tr
+
+
+def test_review_dedup_pass_student_traces(tmp_path):
+    item_dir = tmp_path / "item1"
+    (item_dir / "pkg").mkdir(parents=True)
+    (item_dir / "pkg" / "instruction.md").write_text("Solve task.\n")
+    (item_dir / "task").mkdir(parents=True)
+    jobs = tmp_path / "jobs"
+    runs = []
+    specs = [
+        ("glm", 1, "pass", 1.0, "STUDENT_PASS_1_BODY"),
+        ("glm", 2, "pass", 1.0, "STUDENT_PASS_2_BODY"),
+        ("glm", 3, "pass", 1.0, "STUDENT_PASS_3_BODY"),
+        ("glm", 4, "fail", 0.0, "STUDENT_FAIL_4_BODY"),
+        ("teacher", 1, "pass", 1.0, "TEACHER_PASS_1_BODY"),
+    ]
+    for who, n, out, rew, body in specs:
+        jname = f"{who}-{n}"
+        jd = jobs / jname
+        _mk_trial(jd, "t1", rew, body)
+        runs.append(dict(who=who, n=n, model="m", job_name=jname, outcome=out,
+                         result_type="pass" if out == "pass" else "fail_delivered",
+                         minutes=5.0, cost_usd=1.0, state="finished", job_dir=str(jd),
+                         trial=dict(job_dir=str(jd), reward=rew)))
+    write_json(item_dir / "calib" / "runs.json", runs)
+    state = {"calib_label": "medium", "calib_epoch": 0, "review_round": 1, "history": []}
+
+    # With dedup enabled: 1st pass glm keeps full trace, 2nd & 3rd get concise pointer, fail glm & teacher keep full
+    dest_dedup = tmp_path / "bundle_dedup"
+    review.write_bundle(item_dir, dest_dedup, state, digest_kb=60, dedup_pass_student_traces=True)
+    cal = dest_dedup / "calibration"
+    assert len(json.loads((cal / "runs.json").read_text())) == 5
+    assert "STUDENT_PASS_1_BODY" in (cal / "glm-1" / "trace_digest.md").read_text()
+    for dup in ("glm-2", "glm-3"):
+        txt = (cal / dup / "trace_digest.md").read_text()
+        assert "omitted (duplicate passing student run)" in txt
+        assert "../glm-1/trace_digest.md" in txt
+        assert "STUDENT_PASS" not in txt
+        assert (cal / dup / "verifier_test_stdout.txt").exists()
+        assert (cal / dup / "result_summary.json").exists()
+    assert "STUDENT_FAIL_4_BODY" in (cal / "glm-4" / "trace_digest.md").read_text()
+    assert "TEACHER_PASS_1_BODY" in (cal / "teacher-1" / "trace_digest.md").read_text()
+
+    # With dedup disabled (default): all 5 keep full traces
+    dest_full = tmp_path / "bundle_full"
+    review.write_bundle(item_dir, dest_full, state, digest_kb=60, dedup_pass_student_traces=False)
+    assert "STUDENT_PASS_2_BODY" in (dest_full / "calibration" / "glm-2" / "trace_digest.md").read_text()
+
+
+def test_s4c_setup_sh_staged_and_stop_hook_dockerfile_lint(tmp_path):
+    cfg = load_config(None, {
+        "run": {"root": str(tmp_path / "run")},
+        "taskimage": {"enabled": True},
+        "code": {"host": "tbs-local", "remote_root": "/tmp/code"},
+    })
+    P = Pipeline(cfg, clients={})
+    it = P.store.item("doi-setup")
+    it.dir.mkdir(parents=True, exist_ok=True)
+    it.p("fulltext.txt").write_text("paper text " * 100)
+    write_json(it.p("S1_candidate.json"), {"title": "T", "doi": "10.1/x"})
+    write_json(it.p("S3c_code.json"), {"pin": "abc", "remote_dir": "/tmp/code/r/doi-setup"})
+    it.p("S4c", "HOWTO.md").parent.mkdir(parents=True, exist_ok=True)
+    it.p("S4c", "HOWTO.md").write_text("# howto\n")
+    it.p("S4c", "setup.sh").write_text("#!/bin/bash\npip install numpy==1.26.4\n")
+    it.save()
+
+    work = it.p("S5G", "work")
+    codeagent.stage_inputs(cfg, it, work, with_contract=True)
+    assert (work / "setup.sh").is_file()
+    assert "numpy==1.26.4" in (work / "setup.sh").read_text()
+    linter = work / "contract" / "lint_image.py"
+    assert linter.is_file()
+
+    # Build a local stop_check.py bound to tmp_path and verify it blocks unpinned Dockerfile and passes once pinned
+    out_dir = tmp_path / "out"
+    env_dir = out_dir / "task" / "environment"
+    env_dir.mkdir(parents=True)
+    (out_dir / "_spec").mkdir(parents=True)
+    (out_dir / "_spec" / "spec.json").write_text(json.dumps({"image": {"base": "python:3.11-slim"}}))
+    (env_dir / "Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
+
+    hook_src = codeagent.STOP_HOOK_SCRIPT.format(need=json.dumps([]), image_outputs="True")
+    hook_src = hook_src.replace('Path("/app/out")', f'Path({str(out_dir)!r})')
+    hook_src = hook_src.replace('Path("/work/contract/lint_image.py")', f'Path({str(linter)!r})')
+    hook_src = hook_src.replace('Path("/work/contract/check_spec.py")', f'Path({str(tmp_path / "no_spec.py")!r})')
+    hook_src = hook_src.replace('Path("/work/contract/self_check.py")', f'Path({str(tmp_path / "no_self.py")!r})')
+    hook_src = hook_src.replace('Path("/tmp/.tbsgen_stop_blocks")', f'Path({str(tmp_path / ".blocks")!r})')
+    hook_py = tmp_path / "stop_check.py"
+    hook_py.write_text(hook_src)
+
+    r1 = subprocess.run([sys.executable, str(hook_py)], input="{}", capture_output=True, text=True)
+    assert r1.returncode == 0
+    decision = json.loads(r1.stdout)
+    assert decision["decision"] == "block"
+    assert "lint_image.py" in decision["reason"] and "exact version pin" in decision["reason"]
+
+    # Fix Dockerfile -> stop hook allows exit (empty stdout)
+    (env_dir / "Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install --no-cache-dir numpy==1.26.4\n")
+    r2 = subprocess.run([sys.executable, str(hook_py)], input="{}", capture_output=True, text=True)
+    assert r2.returncode == 0 and r2.stdout.strip() == ""
+
+
+def test_s6i_dockerfile_lint_repair_avoids_s5g_reauthor(tmp_path):
+    fixed_reply = (
+        "=== FILE: task/environment/Dockerfile ===\n"
+        "FROM python:3.11-slim\n"
+        "RUN pip install --no-cache-dir numpy==1.26.4\n"
+        "=== END ===\n"
+    )
+    cfg = load_config(None, {
+        "run": {"root": str(tmp_path / "run")},
+        "taskimage": {"enabled": True},
+        "code": {"dockerfile_lint_repair": True},
+    })
+    ledger = Ledger(tmp_path / "run" / "ledger.sqlite", cfg)
+    fake = FakeClient(ledger, cfg, [{"stage": "S8", "text": fixed_reply}])
+    P = Pipeline(cfg, clients={"teacher": fake})
+    it = P.store.item("doi-lint-fix")
+    it.state.update(stage="S6I", status="active")
+    env = it.p("task", "environment")
+    env.mkdir(parents=True)
+    (env / "Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
+    write_json(it.p("_spec", "spec.json"), {"image": {"base": "python:3.11-slim", "packages": ["numpy"], "notes": "py"}})
+    it.save()
+
+    res = taskimage.lint_failure(["pip: expected an exact version pin, got 'numpy'"])
+    stages_a._image_failure(P, it, res)
+    it.load()
+    assert it.state["stage"] == "S6I" and it.state["status"] == "active"
+    assert it.state["dockerfile_lint_repaired"] is True
+    assert not it.state.get("image_retry_used")
+    assert "numpy==1.26.4" in (env / "Dockerfile").read_text()
+    rec = read_json(it.p("S6I_lint_repair.json"))
+    assert rec["ok"] is True
+    assert fake.log[-1]["effort"] == "low"
+
+
+def test_s6i_dockerfile_lint_repair_invalid_falls_through(tmp_path):
+    bad_reply = (
+        "=== FILE: task/environment/Dockerfile ===\n"
+        "FROM python:latest\n"
+        "RUN pip install numpy\n"
+        "=== END ===\n"
+    )
+    cfg = load_config(None, {
+        "run": {"root": str(tmp_path / "run")},
+        "taskimage": {"enabled": True},
+        "code": {"dockerfile_lint_repair": True, "authoring_max_jobs": 1},
+    })
+    ledger = Ledger(tmp_path / "run" / "ledger.sqlite", cfg)
+    fake = FakeClient(ledger, cfg, [{"stage": "S8", "text": bad_reply}])
+    P = Pipeline(cfg, clients={"teacher": fake})
+    it = P.store.item("doi-lint-bad")
+    it.state.update(stage="S6I", status="active", attempts={"S5G:job": 1})
+    env = it.p("task", "environment")
+    env.mkdir(parents=True)
+    orig = "FROM python:3.11-slim\nRUN pip install numpy\n"
+    (env / "Dockerfile").write_text(orig)
+    write_json(it.p("_spec", "spec.json"), {"image": {"base": "python:3.11-slim", "packages": ["numpy"], "notes": "py"}})
+    it.save()
+
+    res = taskimage.lint_failure(["pip: expected an exact version pin, got 'numpy'"])
+    stages_a._image_failure(P, it, res)
+    it.load()
+    assert (env / "Dockerfile").read_text() == orig  # unchanged on rejected repair
+    assert read_json(it.p("S6I_lint_repair.json"))["ok"] is False
+    assert it.state["status"] == "dropped" and "image_build_failed:lint" in it.state["reason"]
+
+
+def test_budget_item_review_usd_cap_and_index(tmp_path):
+    cfg = load_config(None, {
+        "run": {"root": str(tmp_path / "run")},
+        "budget": {"daily_usd_total": 500.0, "item_review_usd_cap": 10.0, "item_usd_cap": 25.0},
+    })
+    ledger = Ledger(tmp_path / "run" / "ledger.sqlite", cfg)
+    # Verify calls_item_stage index was created
+    with ledger._db() as db:
+        idxs = {r[1] for r in db.execute("PRAGMA index_list(calls)")}
+    assert "calls_item_stage" in idxs
+
+    # Reserve and settle $7 on S9R for item A
+    c1 = ledger.reserve("claude-opus-5-5", "S9R", "itemA", True, est_usd=6.0)
+    ledger.settle(c1, 7.0, status="ok")
+    # Second S9R reservation for item A with est=5.0 -> 7 + 5 > 10 -> BudgetStop("item_review_usd")
+    with pytest.raises(BudgetStop) as exc:
+        ledger.reserve("claude-opus-5-5", "S9R", "itemA", True, est_usd=5.0)
+    assert exc.value.reason == "item_review_usd"
+    # Other items and non-review stages are unaffected
+    c2 = ledger.reserve("claude-opus-5-5", "S9R", "itemB", True, est_usd=6.0)
+    assert c2 > 0
+    c3 = ledger.reserve("claude-opus-5-5", "S8", "itemA", True, est_usd=2.0)
+    assert c3 > 0
+
+
+def test_pipeline_drops_item_on_item_review_usd_cap(tmp_path, monkeypatch):
+    cfg = load_config(None, {
+        "run": {"root": str(tmp_path / "run")},
+        "budget": {"daily_usd_total": 500.0, "item_review_usd_cap": 10.0},
+    })
+    P = Pipeline(cfg, clients={})
+    it = P.store.item("doi-rev-cap")
+    it.state.update(stage="S9R", status="active")
+    it.save()
+
+    def boom(P_, it_):
+        raise BudgetStop("item_review_usd", "doi-rev-cap 11.00+5.00 > 10.0 USD (review)")
+
+    monkeypatch.setitem(__import__("tbsgen.pipeline", fromlist=["HANDLERS"]).HANDLERS, "S9R", boom)
+    res = P.step(it)
+    assert res == "ok"  # model stays available for other items
+    it.load()
+    assert it.state["status"] == "dropped" and it.state["reason"] == "item_review_usd_cap"
