@@ -249,14 +249,15 @@ def test_finally_with_partial_assignment_stays_dynamic(tmp_path):
 
 def test_s7_timeout_projection_matches_packaged_sources(tmp_path):
     pipeline, it, _ = _setup(tmp_path, "run_solution(900)")
-    # The pipeline injects the metrics helper and copies the authored measure and output tests.
+    # The pipeline injects the metrics helper and ships every authored verifier module, including nested helpers.
     it.p("task/tests/_metrics.py").write_text("run_solution(3000)")
-    it.p("task/tests/scratch.py").write_text("run_solution(4000)")
+    it.p("task/tests/helpers").mkdir()
+    it.p("task/tests/helpers/scoring.py").write_text("run_solution(4000)")
     helper = package.metrics_helper_text(pipeline.cfg, {}, it.dir)
     source = package.verifier_timeout_check(it.p("task/tests"), 900, 120, packaged_helper=helper)
     out = package.package(pipeline.cfg, it.dir, it.p("runs/s7-1/detA"), {}, {})
     assert package.validate_pkg(out)["run_solution_timeouts"] == source
-    assert source["sum_sec"] == 900
+    assert source["sum_sec"] == 4900
 
 
 @pytest.mark.parametrize("interrupt", ["verifier_timeout_fixed", "partial_move", "calib_archived", "final_state"])

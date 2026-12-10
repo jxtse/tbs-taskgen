@@ -294,10 +294,27 @@ def task_spec(task: Path) -> dict | None:
         return None
 
 
+def authored_test_files(tests: Path):
+    excluded = {"hidden", "truth", "__pycache__"}
+    files = plain_files(tests) if tests.exists() else []
+    for path in files:
+        rel = path.relative_to(tests)
+        if not excluded.intersection(rel.parts) and str(rel) not in {"_metrics.py", "test.sh"}:
+            yield path
+
+
+def copy_authored_tests(tests: Path, dst: Path):
+    dst.mkdir(parents=True, exist_ok=True)
+    for path in authored_test_files(tests):
+        target = dst / path.relative_to(tests)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target, follow_symlinks=False)
+
+
 def _verifier_tests(cfg: dict, task: Path, gen: Path, dst: Path, test_file: str | None):
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(task / "tests", dst, ignore=shutil.ignore_patterns("truth", "hidden", "__pycache__"))
+    copy_authored_tests(task / "tests", dst)
     shutil.copytree(gen / "tests" / "truth", dst / "truth", symlinks=True)
     shutil.copytree(gen / "tests" / "hidden", dst / "hidden", symlinks=True)
     (dst / "_metrics.py").write_text(metrics_helper_text(cfg, task_spec(task), task.parent))

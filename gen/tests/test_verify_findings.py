@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from tbsgen import runner
+from tbsgen import runner, package
 
 
 @pytest.mark.parametrize("kind", ["directory_link", "fifo"])
@@ -17,3 +17,23 @@ def test_generated_tree_rejects_nonregular(tmp_path, kind):
         (public / "entry").symlink_to(private)
     with pytest.raises(ValueError):
         runner.tree_hash(public)
+
+
+def test_package_includes_authored_helpers(tmp_path):
+    from tbsgen.config import load_config
+
+    cfg = load_config()
+    task, gen = tmp_path / "task", tmp_path / "gen"
+    for rel in ("environment/data", "tests/truth", "tests/hidden"):
+        (gen / rel).mkdir(parents=True)
+    for rel in ("solution/solve.py", "instruction.md", "tests/test_outputs.py", "tests/conftest.py",
+                "tests/scoring.py", "tests/criteria/score.py"):
+        path = task / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {rel}\n")
+    staged = tmp_path / "s7-tests"
+    runner._verifier_tests(cfg, task, gen, staged, "test_outputs.py")
+    pkg = package.package(cfg, tmp_path, gen, {}, {})
+    for source in (task / "tests").rglob("*.py"):
+        rel = source.relative_to(task / "tests")
+        assert (pkg / "tests" / rel).read_bytes() == (staged / rel).read_bytes() == source.read_bytes()
