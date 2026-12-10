@@ -1616,6 +1616,9 @@ def _resolve_remote_agent(P, it, stage, job, synced, ended_without_result, remot
 
 def _after_ingest(P, it, rec, stage):
     calib.archive_run_marker(rec)
+    if _remote_parked(it) and any(r.get("state") == "remote_unknown" and r.get("outcome") is None
+                                  for r in _job_runs(P.cfg, it, stage)):
+        return
     finish = it.state.pop("pending_job_finish", None)
     migrating = it.state.pop("probe_migration_job_stage", None)
     parked = _remote_parked(it)
@@ -1986,20 +1989,23 @@ def poll_calibration(P, it):
                 and (read_json(Path(r["job_dir"]) / "result.json", {}) or {}).get("finished_at")]
         cur = (done[0] if done else None) or next(
             (r for r in live if r.get("state") == "remote_unknown"), None) or (live[0] if live else None)
-        if _remote_parked(it):
-            if cur and cur.get("state") == "remote_unknown":
+        if _remote_parked(it) and not done:
+            for cur in live:
+                if cur.get("state") != "remote_unknown":
+                    continue
                 save = _save_run if stage == "S9" else _save_review
                 cfg = review.review_cfg(P.cfg) if stage == "S9R" else P.cfg
                 action = calib.reconcile_remote(cfg, cur, P.ledger, lambda r: save(it, r))
                 if action == "remote_unknown":
                     if calib.remember_remote_marker(cur):
                         save(it, cur)
-                    return None
+                    continue
                 # the launcher's end is proven: unpark and let this tick attach / reschedule through the normal path
                 if action == "not_started":
                     it.state["infra_backoff_until"] = time.time() + float(P.cfg["calib"].get("infra_backoff_s") or 600)
-                it.state["status"] = "active"
-                it.state.pop("reason", None)
+                if not any(r is not cur and r.get("state") == "remote_unknown" for r in live):
+                    it.state["status"] = "active"
+                    it.state.pop("reason", None)
                 it.save()
                 P.store.event("remote_unknown_reconciled", item=it.item_id, stage=stage, job=cur["job_name"],
                               action=action)

@@ -44,3 +44,31 @@ def test_first_retry_is_available(tmp_path):
     assert retry.sweep(p, now=100, force=True)[0]["action"] == "scheduled"
     assert retry.sweep(p, now=101, force=True) == []
     assert retry.sweep(p, now=110, force=True)[0]["applied"]
+
+
+@pytest.fixture(params=["watch", "run"])
+def entry(request):
+    return request.param
+
+
+def test_parked_sibling_ingests(tmp_path):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    for rec in runs[-2:]:
+        rec.update(state="remote_unknown", remote_route=True)
+    write_json(it.p("calib", "runs.json"), runs)
+    it.finish("parked", "remote_unknown: " + runs[-1]["job_name"])
+    _finish(jobs, runs[0]["job_name"], reward=1)
+    assert stages_b.poll_calibration(P, it)["action"] == "ingest"
+    assert it.load().state["status"] == "parked"
+    assert _runs(P, iid)[0]["outcome"] == "pass"
+    P.cfg["calib"]["stale_remote_grace_s"] = 0
+    for rec, status in [(runs[-1], "parked"), (runs[-2], "active")]:
+        _finish(jobs, rec["job_name"], reward=1, cost=1)
+        Path(rec["log"] + ".exit").write_text("0")
+        assert stages_b.poll_calibration(P, it)["action"] == "reconciled_ingest"
+        assert it.load().state["status"] == status
+
+
