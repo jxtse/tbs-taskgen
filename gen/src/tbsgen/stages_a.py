@@ -369,6 +369,14 @@ def s6b(P, it):
         th["speed_bench_sec"] = sorted(bench)[len(bench) // 2]
     dec = s6b_decision(th, meas, P.cfg, it.state)
     th["decision"] = dec
+    previous = read_json(it.p("thresholds.json"), {}).get("thresholds")
+    if previous is not None:
+        def signature(rows):
+            return {name: (row["direction"], row["threshold"]) for name, row in rows.items()}
+
+        if signature(previous) != signature(th["thresholds"]):
+            it.state["regen_6c"] = True
+            it.save()  # Persist before replacing the old signature, including on interrupted remeasurement.
     write_json(it.p("thresholds.json"), th)
     log = read_json(it.p("S6B_decisions.json"), []) or []
     log.append(dict(ts=time.time(), status=th["status"], **dec))

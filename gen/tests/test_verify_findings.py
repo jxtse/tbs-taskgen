@@ -57,3 +57,19 @@ def test_nested_public_manifest_order(tmp_path):
     (tmp_path / "a/x.csv").touch()
     (tmp_path / "a.csv").touch()
     assert runner.public_manifest(tmp_path) == ["a.csv", "a/x.csv"]
+
+
+def test_remeasured_threshold_requests_verifier(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tbsgen import stages_a
+    from tbsgen.state import write_json
+    old = {"score": {"threshold": 1, "direction": "<="}}
+    new = {"score": {"threshold": 2, "direction": "<="}}
+    write_json(tmp_path / "thresholds.json", {"thresholds": old})
+    write_json(tmp_path / "S6A_measure.json", {})
+    write_json(tmp_path / "_spec/spec.json", {})
+    monkeypatch.setattr(stages_a, "set_thresholds", lambda *args: dict(thresholds=new, status="ok", separating=True))
+    monkeypatch.setattr(stages_a, "s6b_decision", lambda *args: dict(rule=None, action="S6C"))
+    it = SimpleNamespace(p=tmp_path.joinpath, state={}, advance=lambda *a, **kw: None, save=lambda: None)
+    stages_a.s6b(SimpleNamespace(cfg={}), it)
+    assert it.state.get("regen_6c")
