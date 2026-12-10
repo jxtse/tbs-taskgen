@@ -1172,10 +1172,10 @@ def pkg_data_hash(pkg: Path) -> str | None:
     if not pkg.is_dir():
         return None
     h = hashlib.sha256()
-    for rel, path in official.content_files(pkg):
+    for rel, data in official.content_entries(pkg):   # layout-independent (packed archives, canary lines)
         h.update(rel.encode())
         h.update(b"\0")
-        h.update(path.read_bytes())
+        h.update(data)
         h.update(b"\0")
     return h.hexdigest()[:16]
 
