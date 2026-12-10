@@ -261,9 +261,10 @@ def test_robust_probe_parallel_and_skip_advisory(tmp_path, monkeypatch):
 # ------------------------------------------------------------------ 7. S5G Stop hook, spec_repair & context hygiene
 def test_s5g_stop_hook_is_installed_and_blocks_invalid_spec(tmp_path, monkeypatch):
     real_run = subprocess.run
-    assert "Context and token hygiene" in S5G_AUTHOR
+    assert "Context and token hygiene" not in S5G_AUTHOR
     P, it, _ = _agent_item(tmp_path, monkeypatch, {}, stage="S5G")
     P.cfg["taskimage"]["enabled"] = True
+    P.cfg["code"]["stop_hook"] = True
     P.step(it)
     rec = read_json(it.p("S5G/run.json"))
     staged = Path(rec["task"])

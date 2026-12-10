@@ -864,7 +864,7 @@ def robust_probe(cfg: dict, task: Path, gen: Path, ref_out: Path, work: Path, pr
             per[pid] = rec
 
     _absorb(_run_parallel(workers, list(enumerate(blocking)), _run_one))
-    skip_adv = skip_advisory or (bool(accepted or unproven) and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", True)))
+    skip_adv = skip_advisory or (bool(accepted or unproven) and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", False)))
     if advisory and not skip_adv:
         _absorb(_run_parallel(workers, list(enumerate(advisory, start=len(blocking))), _run_one))
     return dict(ok=not accepted and not unproven, accepted=accepted, unproven=unproven, advisory_accepted=adv_acc,

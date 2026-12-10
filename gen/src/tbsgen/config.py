@@ -405,6 +405,8 @@ DEFAULTS: dict[str, Any] = {
         "infra_repeat_park_transient": 3,
         # S5G spec_invalid single-call fallback repair: tries one cheap schema repair before dropping a finished
         # S5G job whose spec.json has minor validation errors (only when a spec model client is configured).
+        "stop_hook": False,
+        "context_hygiene": False,
         "spec_repair": False,
     },
     "probe": {
@@ -500,7 +502,7 @@ DEFAULTS: dict[str, Any] = {
         # S7/S6A_run throughput: run independent arms/probes concurrently inside one item (1 = sequential default;
         # raise e.g. to 4 on multi-core production hosts) and skip advisory robustness probes on blocking failures.
         "parallel_workers": 1,
-        "skip_advisory_on_blocking_fail": True,
+        "skip_advisory_on_blocking_fail": False,
     },
     "diversity": {"max_area_share": 0.25, "max_per_template": 2, "min_released": 20, "enforce": False,
                   # official-task quota before S5G authoring (diversity.o70_quota); off unless an inventory is set

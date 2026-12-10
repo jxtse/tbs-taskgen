@@ -401,7 +401,7 @@ def main():
     self_check = Path("/work/contract/self_check.py")
     task_dir = out / "task"
     if task_dir.is_dir() and self_check.is_file():
-        r = subprocess.run([sys.executable, str(self_check), str(task_dir)], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([sys.executable, str(self_check), str(out)], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             msg = (r.stdout or r.stderr or "").strip()
             if msg:
@@ -488,7 +488,7 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
              f"test \"$(cat /work/repo.PIN)\" = {json.dumps(str(marker.get('pin')))} || "
              f"(echo 'authors repo not injected or pin mismatch' >&2; exit 1)") if marker else ""
     hook_setup = ""
-    if kind == "S5G" and (out / "environment" / "work" / "contract" / "check_spec.py").is_file():
+    if kind == "S5G" and image_outputs and _c(cfg).get("stop_hook", False) and (out / "environment" / "work" / "contract" / "check_spec.py").is_file():
         hook_script = out / "environment" / "work" / "contract" / "stop_check.py"
         hook_script.write_text(STOP_HOOK_SCRIPT.format(need=json.dumps(need), image_outputs=repr(bool(image_outputs))))
         hook_script.chmod(0o755)
@@ -1061,10 +1061,10 @@ def stage_inputs(cfg: dict, it, work: Path, with_contract: bool) -> dict:
         from .runner import metrics_template
         (work / "contract" / "_metrics_template.py").write_text(metrics_template(images))
         # the same spec check S5G applies to the result, runnable by the agent before it finishes
-        from .prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION
+        from .prompts_code import author_version
         from .spec import spec_checker_script
         (work / "contract" / "check_spec.py").write_text(spec_checker_script(
-            cfg["spec"]["allowed_forms"], CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION, images))
+            cfg["spec"]["allowed_forms"], author_version(cfg, images), images))
         # the lessons' mechanical rules (verifier safety, statement limits, exploit count); S7 runs the same code
         from .lessons import self_check_script
         (work / "contract" / "self_check.py").write_text(self_check_script())

@@ -449,7 +449,7 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         or ("truth_isolation" in required_blocking and g.get("truth_isolation") is False)
         or any(not v for k, v in ok.items() if k in required_blocking)
     )
-    skip_advisory = already_blocking_failed and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", True))
+    skip_advisory = already_blocking_failed and bool(cfg["gates"].get("skip_advisory_on_blocking_fail", False))
     with runner.hidden_cache_scope(hidden_cache):
         for gate, arm in arms:
             if reference_ok and isolated:

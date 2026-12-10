@@ -164,7 +164,12 @@ The pipeline runs `/work/contract/check_spec.py` (the same validation code) on y
 whole job on any error it reports.  Run `python3 /work/contract/check_spec.py /app/out/_spec/spec.json` after your
 last edit of spec.json (and after any Dockerfile change), fix every reported error, and finish only when it prints
 `OK`.  Write image.packages as bare import names (`numpy`, not `numpy==2.1.3`); versions belong in the Dockerfile.
+"""
+# what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
+_LESSONS = __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
+S5G_AUTHOR += _LESSONS
 
+CONTEXT_HYGIENE = """
 ## Context and token hygiene (keep sessions fast and concise)
 - Redirect verbose install, build, and test logs (`pip`, `apt-get`, `conda`, `R`, `pytest`, long runs) to a file
   such as `/tmp/cmd.log` and inspect only the exit code and `tail -n 50 /tmp/cmd.log`.
@@ -175,9 +180,15 @@ last edit of spec.json (and after any Dockerfile change), fix every reported err
 - Batch related inspection or validation commands into one Bash call to minimize round-trips, and avoid single
   blocking commands longer than ~4 minutes where possible so prompt cache stays warm.
 """
-# what earlier tasks got wrong, with the self-check script that tests the mechanical rules (lessons.py)
-_LESSONS = __import__("tbsgen.lessons", fromlist=["author_section"]).author_section()
-S5G_AUTHOR += _LESSONS
+
+
+def author_version(cfg, images):
+    if not images:
+        return LEGACY_CODE_PROMPT_VERSION
+    if cfg["code"].get("context_hygiene", False):
+        return "cg-v10.1-lessons-context"
+    return CODE_PROMPT_VERSION
+
 LEGACY_AUTHOR += _LESSONS          # the authoring job without task images (taskimage.enabled = false) gets them too
 
 # appended to S5G_AUTHOR when difficulty.profile_path is set (difficulty.py)

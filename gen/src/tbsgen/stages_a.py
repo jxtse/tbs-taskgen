@@ -785,8 +785,8 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
                                               kind=kind)
             extra = dict(budget=dict(timeout_s=timeout_s, max_usd=max_usd), est_usd=est_usd)
             if kind == "S5G":
-                from .prompts_code import CODE_PROMPT_VERSION, LEGACY_CODE_PROMPT_VERSION
-                extra["prompt_version"] = CODE_PROMPT_VERSION if images else LEGACY_CODE_PROMPT_VERSION
+                from .prompts_code import author_version
+                extra["prompt_version"] = author_version(P.cfg, images)
                 if images:
                     extra["image_outputs"] = True
             if rnd is not None:
@@ -1242,6 +1242,9 @@ def _s5g(P, it):
     hkind = difficulty.round_kind(it) if hround else None
     images = taskimage.author_images(P.cfg, it.state)
     prompt = S5G_AUTHOR if images else LEGACY_AUTHOR
+    if images and c.get("context_hygiene", False):
+        from .prompts_code import CONTEXT_HYGIENE
+        prompt += CONTEXT_HYGIENE
     instruction = prompt.format(item=it.item_id, minutes=int(tmo // 60), forms=P.cfg["spec"]["allowed_forms"],
                                     hours_lo=lo, hours_hi=hi)
     if images:
