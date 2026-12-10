@@ -1503,17 +1503,32 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
             if rel.startswith("task/environment/"):
                 (tmp_env / rel[len("task/environment/"):]).write_text(body)
         errs = taskimage.lint_authored(tmp_env, cand_spec if cand_spec.get("image") else None)
-    write_json(it.p("S6I_lint_repair.json"), dict(ok=not errs, orig_error=result.get("error"),
-                                                  remaining_errors=errs, files=sorted(patch), usd=r.usd, model=r.model))
+    receipt = dict(orig_error=result.get("error"), remaining_errors=errs, files=sorted(patch),
+                   usd=r.usd, model=r.model)
     if errs:
+        write_json(it.p("S6I_lint_repair.json"), dict(receipt, ok=False))
         return False
-    for rel, body in patch.items():
-        if rel.startswith("task/environment/"):
-            (env / rel[len("task/environment/"):]).write_text(body)
-    if "_spec/image_base.txt" in patch and isinstance(cand_spec.get("image"), dict):
-        write_json(it.p("_spec", "spec.json"), cand_spec)
-    P.store.event("s6i_dockerfile_lint_repaired", item=it.item_id, files=sorted(patch), usd=r.usd)
+    candidate = dict(files={Path(rel).name: body for rel, body in patch.items()
+                            if rel.startswith("task/environment/")}, receipt=receipt)
+    if "_spec/image_base.txt" in patch:
+        candidate["spec"] = cand_spec
+    write_json(it.p("S6I_lint_candidate.json"), candidate)
+    _install_lint_candidate(P, it, candidate)
     return True
+
+
+def _install_lint_candidate(P, it, candidate):
+    # The item lock covers the entire replay. Stage replacements outside the Docker build context.
+    for name, body in candidate["files"].items():
+        tmp = it.p("S6I_lint_install.tmp")
+        tmp.write_text(body)
+        tmp.replace(it.p("task", "environment", name))
+    if "spec" in candidate:
+        write_json(it.p("_spec", "spec.json"), candidate["spec"])
+    receipt = candidate["receipt"]
+    write_json(it.p("S6I_lint_repair.json"), dict(receipt, ok=True))
+    it.p("S6I_lint_candidate.json").unlink()
+    P.store.event("s6i_dockerfile_lint_repaired", item=it.item_id, files=receipt["files"], usd=receipt["usd"])
 
 
 def _image_failure(P, it, result):
@@ -1543,6 +1558,10 @@ def s6i(P, it):
         it.load()
         if it.state.get("stage") != "S6I" or (it.state["status"] != "active" and not image_retry_due(it)):
             return
+        candidate_path = it.p("S6I_lint_candidate.json")
+        if candidate_path.exists():
+            _install_lint_candidate(P, it, json.loads(candidate_path.read_text()))
+            return it.goto("S6I", "dockerfile lint repair recovered")
         result = taskimage.build(P.cfg, it.dir, state=it.state)
         if not result["ok"]:
             if it.state.get("image_resume_stage"):
