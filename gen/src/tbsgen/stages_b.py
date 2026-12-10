@@ -1664,7 +1664,14 @@ def manual_launch(P, it, job, attempt):
         if not isinstance(conf, dict):
             raise ValueError("prepared job config is missing or unreadable")
         if review_job:
-            calib.check_review_agent(cfg, rec, conf)
+            from .models import ModelError
+            try:
+                calib.check_review_agent(cfg, rec, conf)
+            except ModelError as e:
+                # same outcome as the automatic path (pipeline: model:config pause), persisted under the item lock
+                it.finish("paused", f"model:{e.cls}", paused_stage=stage)
+                P.store.event("stage_error", item=it.item_id, stage=stage, cls=e.cls, err=str(e)[:300])
+                raise ValueError(str(e)) from e
             stale = review.bind_launch_snapshot(it.dir, rec, conf)
         else:
             stale = calib.bind_launch_task(cfg, it.dir, rec, conf)

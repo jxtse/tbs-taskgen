@@ -3309,3 +3309,25 @@ def test_capped_review_rejects_multi_task_configs(extra):
     single = {"agents": [{"name": "claude-code", "kwargs": {}}], "tasks": [{"path": "a"}]}
     calib.check_review_agent(cfg, {"who": "review"}, single)                 # one explicit task is accepted
     calib.check_review_agent({"budget": {}}, {"who": "review"}, dict(single, **extra))   # uncapped: unchanged
+
+
+def test_manual_capped_review_with_dataset_pauses_item(tmp_path):
+    """Manual launch of a capped review whose config resolves to several trials pauses the item (model:config),
+    like the automatic path, and sends nothing."""
+    from tbsgen import stages_b
+    P, iid, jobs = _env(tmp_path, allow_submit=False, remote_launchers=None)
+    it = P.store.item(iid)
+    it.state.update(review_round=1, calib_label="hard")
+    it.goto("S9R", "calibrated")
+    stages_b.s9r(P, it)
+    [rec] = _runs(P, iid, "review")
+    P.cfg["budget"]["item_review_usd_cap"] = 30
+    config = Path(rec["config"])
+    conf = read_json(config)
+    conf["datasets"] = [{"path": str(tmp_path / "ds")}]
+    write_json(config, conf)
+    with pytest.raises(ValueError, match="exactly one task"):
+        stages_b.manual_launch(P, it, rec["job_name"], rec["attempt"])
+    st = it.load().state
+    assert st["status"] == "paused" and st["reason"] == "model:config"
+    assert not (jobs / rec["job_name"] / "config.json").exists()
