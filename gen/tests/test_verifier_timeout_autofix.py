@@ -424,3 +424,40 @@ def test_pkg_regates_changed_approved_input(tmp_path):
     stages_b.pkg(pipeline, it)
     assert it.load().state["stage"] == "S7"
     assert not it.p("pkg").exists()
+
+
+def test_timeout_rebinds_retained_ds4_through_s10(tmp_path, monkeypatch):
+    from test_calib_ds4 import _r
+    P, it, _ = _setup(tmp_path, "run_solution(900)", locked=True)
+    P.cfg["calib"]["policy"] = "ds4"
+    P.cfg["package"].update(agent_hours=8, task_cpus=4, task_memory_mb=8192)
+    spec = read_json(it.p("_spec/spec.json"))
+    package.package(P.cfg, it.dir, it.p("runs/s7-1/detA"), spec, {})
+    source = calib.pkg_sha(it.p("pkg"))
+    runs = [_r(role, outcome, job_name=str(i), epoch=2, pkg_sha=source)
+            for i, (role, outcome) in enumerate([("glm", "fail")] * 4 + [("teacher", "pass")] * 2)]
+    runs.append(dict(runs[0], job_name="unrelated", pkg_sha="different"))
+    write_json(it.p("calib/runs.json"), runs)
+    it.state["stage"] = "S9R"
+    it.save()
+    stages_b.regate(P, it, "timeout")
+    it.goto("PKG", "regate completed")
+    stages_b.pkg(P, it)
+    assert source != calib.pkg_sha(it.p("pkg"))
+    assert it.state["stage"] == "S9R"
+    from test_review_s9r import V
+    rnd = it.state["review_round"]
+    binding = dict(pkg_sha=calib.pkg_sha(it.p("pkg")), calib_epoch=2, model="reviewer", review_task_sha="snapshot")
+    job = dict(job_name="fresh", outcome="done", n=rnd, **binding)
+    verdict = dict(V("pass"), job="fresh", round=rnd, _normalized={"verdict": "pass"}, **binding)
+    write_json(it.p("review/runs.json"), [job])
+    write_json(it.p("review/verdict.json"), verdict)
+    write_json(it.p(f"review/r{rnd}/fresh.verdict.json"), verdict)
+    it.goto("S10", "fresh review")
+    from tbsgen import diversity
+    monkeypatch.setattr(diversity, "admission", lambda *_: None)
+    stages_b.s10(P, it)
+    assert it.load().state["status"] == "done"
+    released = stages_b._live_release(P, it.item_id)
+    assert [r["job_name"] for r in released["calib_runs"]] == [str(i) for i in range(6)]
+    assert "rescored_pkg_sha" not in read_json(it.p("calib/runs.json"))[-1]

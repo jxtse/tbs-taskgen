@@ -907,6 +907,14 @@ def pkg(P, it):
     if (repaired and pending.get("reason") == "regate" and pending.get("inputs_sha")
             and pending["inputs_sha"] == _timeout_independent_sha(out)):
         # The calibrated inputs survived this regate. The harness timeout alone needs a fresh review.
+        if calib.policy(P.cfg) == "ds4":
+            runs = read_json(it.p("calib", "runs.json"), [])
+            cohort = _source_cohort(P, it, runs, pending)
+            sha = calib.pkg_sha(out)
+            for run in cohort:
+                run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
+            if cohort:
+                write_json(it.p("calib", "runs.json"), runs)
         it.state.pop("rescore_pending", None)
     it.state.pop("locked_tree_sha", None)
     it.state.pop("thresholds_locked", None)     # a review revision's lock ends with the new package
@@ -964,6 +972,11 @@ def _sha_file(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
 
 
+def _source_cohort(P, it, runs, ticket):
+    source = _identity_runs(runs, ticket.get("source_sha"), ticket.get("source_epoch"))
+    return calib.current_runs(source, P.cfg)
+
+
 def _rescore_pending(P, it):
     """S9 entry with a pending re-score (a scoring-only review revision, or a shared-verifier regate): re-run the
     packaged verifier on every decisive run's saved deliverable (calib/deliverables/<job>/; a run that produced no
@@ -980,7 +993,7 @@ def _rescore_pending(P, it):
         return None
     cohort = runs
     if calib.policy(P.cfg) == "ds4":
-        cohort = calib.current_runs(_identity_runs(runs, pend.get("source_sha"), pend.get("source_epoch")), P.cfg)
+        cohort = _source_cohort(P, it, runs, pend)
     decisive = [r for r in cohort if r.get("outcome") in ("pass", "fail")]
     if decisive:
         try:
