@@ -2260,7 +2260,11 @@ def poll_calibration(P, it):
                 calib.bind_reservation(rec, P.ledger)
                 _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
             for rec in started:
-                calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+                try:
+                    calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+                except ValueError as exc:
+                    P.store.event("ingest_error", item=it.item_id, job=rec["job_name"], error=str(exc)[:300])
+                    return dict(item=it.item_id, action="ingest_error", job=rec["job_name"], error=str(exc)[:300])
             if surplus or started:
                 return dict(item=it.item_id, action="reconciled")
         live = [r for r in runs if calib.pending_launcher(

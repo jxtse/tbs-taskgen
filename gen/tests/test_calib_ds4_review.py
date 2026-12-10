@@ -611,3 +611,23 @@ def test_old_teacher_reservation_after_policy_change(tmp_path, medium, waiting, 
     if sibling_started:
         assert records["live"]["state"] == "launched" and records["live"]["recovered"]
     assert _settled(P, iid)[0][0] == 0
+
+
+def test_frozen_watcher_isolates_bad_teacher(tmp_path, monkeypatch):
+    P, [iid], _, jobs = _ds4_env(tmp_path, allow_submit=False)
+    P.cfg["calib"]["ds4_teacher_early_stop"] = True
+    for name in (iid, "zz-later"):
+        it = P.store.item(name)
+        job = jobs / name
+        job.mkdir()
+        rec = dict(job_name=name, item=name, job_dir=str(job), who="teacher", state="reserved",
+                   reservation_key=name, model="opus", n=1)
+        rec["ledger_call"] = P.ledger.reserve("opus", "S9", name, True, reservation_key=name)
+        write_json(it.p("calib/runs.json"), [rec])
+        it.goto("S9", "frozen")
+        it.finish("waiting", "submit disabled")
+    write_json(jobs / iid / "result.json", {"finished_at": "now"})
+    monkeypatch.setattr(P, "run", lambda **kw: None)
+    actions = watch_tick(P)["actions"]
+    assert [(a["item"], a["action"]) for a in actions] == [(iid, "ingest_error"), ("zz-later", "reconciled")]
+    assert P.ledger.reserved_call(iid)
