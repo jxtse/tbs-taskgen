@@ -524,3 +524,12 @@ def test_review_image_of_an_official_package_has_the_verifier_runner(tmp_path):
     assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
     vreq = (item / "pkg/tests/requirements-verifier.txt").read_text()
     assert "pytest==" in vreq and "pytest-json-ctrf==" in vreq
+
+
+def test_computed_public_dataset_path_in_verifier(tmp_path):
+    src = build_package(tmp_path / "src")
+    (src / "tests/test_outputs.py").write_text('DATA = Path("/app") / "data"\n')
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    assert (out / "tests/app_data.tar").is_file()
+    assert "ADD app_data.tar /app/data/" in (out / "tests/Dockerfile").read_text()

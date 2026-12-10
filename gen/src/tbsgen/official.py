@@ -910,15 +910,6 @@ def _pack(tests: Path, sub: str) -> bool:
     return True
 
 
-def reads_app_data(tests: Path) -> bool:
-    """Does the verifier read the agent's public inputs?  Then the verifier image needs its own copy."""
-    for p in sorted(Path(tests).rglob("*")):
-        if p.is_file() and p.suffix in (".py", ".sh") and p.name != "_metrics.py":
-            if "/app/data" in p.read_text(errors="ignore"):
-                return True
-    return False
-
-
 def _app_data_tar(pkg: Path) -> bool:
     src = data_path(pkg)
     if not src.is_dir():
@@ -1021,7 +1012,7 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
 
     # tests: packed answer/input subtrees first, then the separate verifier image over what remains
     notes["packed"] = [sub for sub in PACKED_SUBS if _pack(tests_path(dst), sub)]
-    notes["app_data"] = bool(reads_app_data(tests_path(dst)) and _app_data_tar(dst))
+    notes["app_data"] = _app_data_tar(dst)
     if req is not None:
         shutil.copyfile(dst / "environment/requirements.txt", dst / "tests/requirements.txt")
     for name in needed:                  # the verifier image repeats the agent's build steps in tests/
