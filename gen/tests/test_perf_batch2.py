@@ -415,8 +415,41 @@ def test_lint_repair_crash_at_response(tmp_path, monkeypatch, received):
             m.setattr(stages_a, "save_raw", crash)
         with pytest.raises(KeyboardInterrupt):
             stages_a.s6i(pipeline, item)
-    stages_a.s6i(pipeline, item)
+    pipeline.step(item)
     assert len(calls) == 1
-    assert (item.load().state["status"] == "dropped") == (not received)
+    assert item.load().state["status"] == ("active" if received else "paused")
+    if not received:
+        assert item.state["reason"].startswith("repair_uncertain:")
     if received:
         assert read_json(item.p("S6I_lint_repair.json"))["ok"]
+
+@pytest.mark.parametrize("boundary", ["before_reservation", "ledger_sent"])
+def test_lint_repair_restart_at_reservation(tmp_path, monkeypatch, boundary):
+    patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch, patch)
+    reserve = pipeline.ledger.reserve
+    def stop(*args, **kwargs):
+        if boundary == "ledger_sent":
+            reserve(*args, **kwargs)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(pipeline.ledger, "reserve", stop)
+        with pytest.raises(KeyboardInterrupt):
+            stages_a.s6i(pipeline, item)
+    pipeline.step(item)
+    if boundary == "before_reservation":
+        assert item.load().state.get("dockerfile_lint_repaired")
+        assert len(client.log) == 1
+    else:
+        assert item.load().state["reason"].startswith("repair_uncertain:")
+        from tbsgen import retry
+        now = 1_700_000_000
+        retry.sweep(pipeline, now=now, force=True)
+        assert item.load().state["status"] == "paused"
+        retry.sweep(pipeline, now=now + 601, force=True)
+        assert item.load().state["status"] == "active"
+        pipeline.step(item)
+        retry.sweep(pipeline, now=now + 1202, force=True)
+        assert item.load().state["status"] == "paused"
+        assert not client.log
+    assert not item.state.get("image_retry_used")

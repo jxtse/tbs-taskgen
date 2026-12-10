@@ -1251,16 +1251,26 @@ class SpecRepairDeferred(Exception):
     """A fresh paid spec repair must wait for the next worker pass."""
 
 
+class RepairPaused(Exception):
+    """A repair needs reconciliation before the item can advance."""
+
+
+def _repair_key(identity):
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    key = _repair_key(identity)
     path = it.p(f"{name}-{key}.json")
-    if path.exists():
-        attempt = json.loads(path.read_text())
-        if "response" in attempt:
-            return ModelResult(**attempt["response"])
-        cid = attempt.get("call_id")
-        if not (cid and P.ledger.confirmed_unsent(cid, it.item_id, stage)):
-            return None
+    ledger_key = json.dumps([it.item_id, name, key])
+    attempt = read_json(path, {}) or {}
+    if "response" in attempt:
+        return ModelResult(**attempt["response"])
+    row = P.ledger.repair_call(ledger_key, it.item_id, stage, attempt.get("call_id"))
+    if (row and row[1] in ("ok", "sent", "error")) or (attempt and "state" not in attempt and not row):
+        attempt.update(identity=identity, attempt_key=key, state="sent", call_id=row[0] if row else None)
+        _durable_repair_record(path, attempt)
+        raise RepairPaused(f"repair_uncertain:{key}")
     if stage == "S5G" and getattr(P, "stopped_models", None):
         alias = resolve_role(P.cfg, role)
         client = P._clients.get(role) or P._clients.get(alias)
@@ -1272,21 +1282,23 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         raise ModelError("config", f"invalid {role} repair client: {exc}") from exc
     if client is None:
         raise ModelError("config", f"missing {role} repair client")
-    attempt = dict(identity=identity)
+    attempt = dict(identity=identity, attempt_key=key, state="reserved")
     _durable_repair_record(path, attempt)
 
     def reserved(cid):
-        attempt["call_id"] = cid
+        attempt.update(call_id=cid, state="sent")
         _durable_repair_record(path, attempt)
 
     try:
         response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
-                               effort="low", require_price=True, retry_thinking=False, on_reserved=reserved)
+                               effort="low", require_price=True, retry_thinking=False, on_reserved=reserved,
+                               reservation_key=ledger_key)
     except (BudgetStop, ModelError) as exc:
         # A synchronous refusal/error follows the normal retry policy. Interrupted sends retain the record.
         if not isinstance(exc, ModelError) or exc.cls not in ("network", "stream", "other"):
             path.unlink()
         raise
+    attempt["state"] = "response"
     attempt["response"] = {k: getattr(response, k) for k in ("text", "model", "usage", "usd", "stop_reason")}
     _durable_repair_record(path, attempt)
     save_raw(it, name, response)

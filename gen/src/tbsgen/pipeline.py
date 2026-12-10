@@ -339,6 +339,9 @@ class Pipeline:
                     HANDLERS[st](self, it)
                 if B.harden_needs_step(it, self.cfg):
                     B.harden_step(self, it)     # a hardened version that failed to build: back to the old one
+        except A.RepairPaused as exc:
+            it.finish("paused", str(exc), paused_stage=st)
+            return "paused"
         except A.SpecRepairDeferred:
             return "skipped"
         except taskimage.ImageUnavailable as e:

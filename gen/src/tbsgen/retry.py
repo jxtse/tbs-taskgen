@@ -101,6 +101,8 @@ POLICIES: tuple[Policy, ...] = (
     _p("model_error", ("parked",), MODEL_STAGES,
        r"^model_error:(?:S5|S5G|S6I|S6A|S6M|S6C|S8):(?:server|stream|network|overload|rate|empty)$",
        REACTIVATE, (600, 1800, 7200, 21600), 4, PAID),
+    _p("repair_uncertain", ("paused",), ("S5G", "S6I"), r"^repair_uncertain:",
+       RESUME, (600,), 1, FREE),
     # an agent job (S4c runnability / S5G authoring) whose launch failed: nothing ran, a fresh launch is safe
     _p("code_launch", ("paused",), ("S4c", "S5G"), r"^code:(?:S4c|S5G):launch_failed$",
        RESUME, (600, 1800, 7200), 3, PAID),
@@ -154,7 +156,7 @@ def policies(cfg: dict | None = None) -> tuple[Policy, ...]:
 def policy_for(stage: str | None, status: str | None, reason: str | None, cfg: dict | None = None) -> Policy | None:
     reason = str(reason or "")
     repair_switch = {"S5G": "spec_repair", "S6I": "dockerfile_lint_repair"}.get(stage)
-    if repair_switch and reason.startswith("model_error:") and not ((cfg or {}).get("code") or {}).get(repair_switch, False):
+    if repair_switch and reason.startswith(("model_error:", "repair_uncertain:")) and not ((cfg or {}).get("code") or {}).get(repair_switch, False):
         return None
     for p in policies(cfg):
         if (status in p.statuses and (p.stages is None or stage in p.stages)
@@ -380,6 +382,12 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
         return None                     # a live job owns the item: never schedule, un-park or park it away
                                         # (a dry run previews exactly what an applying sweep would do)
     counter = _counter(it, policy, stage)
+    if policy.name == "repair_uncertain":
+        # A sweep may revisit the ledger once per key. Continued ambiguity stays paused.
+        if any(h.get("result") == "auto_retry" and h.get("reason") == reason for h in st.get("history", [])):
+            return None
+        if counter.get("last_reason") != reason:
+            counter = {}
     if counter.get("exhausted"):
         # the item has moved on since the park (a human re-activated it, or the stage failed anew): start over
         counter = {}
