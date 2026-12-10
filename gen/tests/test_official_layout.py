@@ -727,3 +727,132 @@ def test_public_archive_preserves_authored_tar(tmp_path):
     [bundle] = [line.split()[1] for line in recipe if line.startswith("ADD ") and line.endswith(" /app/data/")]
     with tarfile.open(out / "tests" / bundle) as archive:
         assert archive.extractfile("series.csv").read() == (src / "environment/data/series.csv").read_bytes()
+
+
+# ------------------------------------------------------------------ layout-independent content identity
+def _pipeline_with_packed_hidden(tmp_path):
+    src = build_package(tmp_path / "src")
+    # a hidden .txt forces tests/hidden into hidden.tar, a hidden .py gets a canary line, solution/ gets canaries
+    (src / "tests/hidden/s1/notes.txt").write_text("regime one\n")
+    (src / "tests/hidden/s1/helper.py").write_text("SCALE = 2.0\n")
+    (src / "tests/truth/check.py").write_text("ANSWER = 0.5\n")
+    return src
+
+
+def test_locked_tree_and_data_hash_survive_the_official_conversion(tmp_path):
+    """A task packaged in the pipeline layout before the switch keeps its locked baseline: converting the same
+    content to the official layout (canary lines in solution/ and hidden/truth .py files, hidden/truth packed as
+    .tar) must give the same locked-tree hash and data hash, or PKG drops the item as 'the revision changed the
+    locked reference solution or package data'."""
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert official.packed_subs(out), "fixture must exercise a packed subtree"
+    assert official.canary(official.DEFAULTS) in (out / "solution/solve.py").read_text()
+    assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
+    assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
+
+
+def test_official_content_identity_still_detects_a_changed_truth_or_solution(tmp_path):
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    base_tree, base_data = stages_b._locked_tree_sha(out), review.pkg_data_hash(out)
+    changed = tmp_path / "changed"
+    shutil.copytree(src, changed)
+    (changed / "tests/truth/params.csv").write_text("series_id,amp,rate\nS000,2.0,0.6\n")
+    out2 = tmp_path / "tasks2" / "spike-decay-fit"
+    official.convert(changed, out2, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert stages_b._locked_tree_sha(out2) != base_tree and review.pkg_data_hash(out2) != base_data
+    solved = tmp_path / "solved"
+    shutil.copytree(src, solved)
+    (solved / "solution/solve.py").write_text((src / "solution/solve.py").read_text() + "\n# tweak\n")
+    out3 = tmp_path / "tasks3" / "spike-decay-fit"
+    official.convert(solved, out3, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert stages_b._locked_tree_sha(out3) != base_tree
+
+
+def test_packed_dotfiles_keep_their_name_in_the_content_identity(tmp_path):
+    """A hidden dotfile next to a same-named plain file must stay distinct after packing (Codex review on #93)."""
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    (src / "tests/hidden/.answer.txt").write_text("dot\n")
+    (src / "tests/hidden/answer.txt").write_text("plain\n")
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert "hidden" in official.packed_subs(out)
+    names = [n for n, _ in official.logical_entries(out, "tests/hidden")]
+    assert "tests/hidden/.answer.txt" in names and "tests/hidden/answer.txt" in names
+    assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
+    assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
+
+
+def test_canary_text_in_untouched_data_is_part_of_the_content_identity(tmp_path):
+    """Only the canary line the conversion inserts is ignored (Codex review on #93): a public data file or a packed
+    hidden file that already carries the canary text keeps it in the hash, so adding or removing that line is a
+    change of content."""
+    from tbsgen import review, stages_b
+    line = f"# {official.canary(official.DEFAULTS)}\n"
+    src = _pipeline_with_packed_hidden(tmp_path)
+    (src / "environment/data/notes.cfg").write_text(line + "k = 1\n")
+    (src / "tests/hidden/s1/notes.txt").write_text(line + "regime one\n")
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert stages_b._locked_tree_sha(out) == stages_b._locked_tree_sha(src)
+    assert review.pkg_data_hash(out) == review.pkg_data_hash(src)
+    bare = tmp_path / "bare"
+    shutil.copytree(src, bare)
+    (bare / "environment/data/notes.cfg").write_text("k = 1\n")
+    (bare / "tests/hidden/s1/notes.txt").write_text("regime one\n")
+    out2 = tmp_path / "tasks2" / "spike-decay-fit"
+    official.convert(bare, out2, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    assert review.pkg_data_hash(out2) != review.pkg_data_hash(out)
+    assert stages_b._locked_tree_sha(out2) != stages_b._locked_tree_sha(out)
+
+
+def _repack_with(out, sub, entries):
+    """Rewrite tests/<sub>.tar of an official package with extra members (name -> ('link', target) | ('file', b''))."""
+    import tarfile
+    tar = out / "tests" / f"{sub}.tar"
+    with tarfile.open(tar) as tf:
+        keep = [(m, tf.extractfile(m).read() if m.isfile() else None) for m in tf.getmembers()]
+    with tarfile.open(tar, "w", format=tarfile.PAX_FORMAT) as tf:
+        import io
+        for m, data in keep:
+            tf.addfile(m, io.BytesIO(data) if data is not None else None)
+        for name, (kind, value) in entries.items():
+            info = tarfile.TarInfo(name)
+            if kind == "link":
+                info.type, info.linkname = tarfile.SYMTYPE, value
+                tf.addfile(info)
+            elif kind == "hard":
+                info.type, info.linkname = tarfile.LNKTYPE, value
+                tf.addfile(info)
+
+
+def test_links_and_special_members_are_refused_by_the_content_identity(tmp_path):
+    """The identity holds only regular files and directories (Codex review on #93): a symlink in the tree or a
+    symlink/hard-link member in a packed archive is refused rather than encoded, so no file payload can collide
+    with a link and no repointed link can go unnoticed.  Generated trees already refuse links before conversion."""
+    import pytest
+    from tbsgen import review, stages_b
+    src = _pipeline_with_packed_hidden(tmp_path)
+    out = tmp_path / "tasks" / "spike-decay-fit"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS, item_id="item")
+    base = stages_b._locked_tree_sha(out)
+    for k, entry in enumerate(({"s1/current.txt": ("link", "s1/trace.txt")}, {"s1/hard.txt": ("hard", "s1/trace.txt")})):
+        bad = tmp_path / f"bad{k}" / "spike-decay-fit"
+        shutil.copytree(out, bad)
+        _repack_with(bad, "hidden", entry)
+        with pytest.raises(ValueError):
+            stages_b._locked_tree_sha(bad)
+        with pytest.raises(ValueError):
+            review.pkg_data_hash(bad)
+    linked = tmp_path / "linked"
+    shutil.copytree(src, linked)
+    (linked / "solution/alias.py").symlink_to("solve.py")
+    with pytest.raises(ValueError):
+        stages_b._locked_tree_sha(linked)
+    assert stages_b._locked_tree_sha(out) == base == stages_b._locked_tree_sha(src)
