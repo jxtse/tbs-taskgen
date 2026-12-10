@@ -324,6 +324,10 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         a["hash_tests"] == b["hash_tests"]
     det["determinism"] = dict(a={k: a[k] for k in ("rc", "hash_env", "hash_tests", "err")},
                               b={k: b[k] for k in ("rc", "hash_env", "hash_tests")})
+    if a["rc"] or b["rc"]:
+        return dict(attempt=attempt, probe_policy_version=PROBE_POLICY_VERSION, gates=g, details=det,
+                    blocking=["determinism"], nonblocking=[], ok=False)
+    det["public_manifest"] = runner.public_manifest(work / "detA/environment/data")
     ok = dict(oracle=True, nop=True, naive=True, mid=True, exploit=True, exploit_valid=True, hidden_shift=True,
               oracle_margin=True, runtime_thresholds=True)
     exploits = sorted(str(p.relative_to(task)) for p in (task / "baselines").glob("exploit_*.py"))

@@ -979,6 +979,9 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
         raise ValueError(f"not a package: {src}")
     if is_official(src):
         raise ValueError(f"already in the official layout: {src}")
+    from .runner import plain_files
+    for tree in ("environment", "tests"):
+        plain_files(src / tree)
     st = settings(cfg)
     spec = spec or {}
     thresholds = thresholds if thresholds is not None else (spec.get("_thresholds") or {})

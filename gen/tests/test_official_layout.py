@@ -533,3 +533,18 @@ def test_computed_public_dataset_path_in_verifier(tmp_path):
     official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
     assert (out / "tests/app_data.tar").is_file()
     assert "ADD app_data.tar /app/data/" in (out / "tests/Dockerfile").read_text()
+
+
+@pytest.mark.parametrize("layout", ["tbsgen", "official"])
+def test_final_public_tree_matches_manifest(tmp_path, layout):
+    pkg = build_package(tmp_path / "src")
+    if layout == "official":
+        official.convert(pkg, tmp_path / "converted", spec=dict(SPEC), thresholds=THRESHOLDS)
+        pkg = tmp_path / "converted"
+    provenance = official.provenance_path(pkg)
+    record = json.loads(provenance.read_text())
+    record["public_manifest"] = ["series.csv"]
+    provenance.write_text(json.dumps(record))
+    (official.data_path(pkg) / "extra.csv").write_text("unapproved")
+    errors = package.validate_pkg(pkg)["errors"]
+    assert any("public manifest" in error for error in errors)

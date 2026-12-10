@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
 import shlex
 import shutil
 from pathlib import Path
@@ -38,13 +39,32 @@ def verifier_pre(item_dir):
     return TASK_VERIFIER_PRE if taskimage.is_task(read_json(item_dir / "state.json", {})) else VERIFIER_PRE
 
 
+def plain_files(root: Path) -> list[Path]:
+    """Inventory without following links. Validate the entire tree before opening any file."""
+    files = []
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            pending.extend(path.iterdir())
+        elif path != root and stat.S_ISREG(mode):
+            files.append(path)
+        else:
+            raise ValueError(f"unexpected file type in generated tree: {path}")
+    return sorted(files)
+
+
+def public_manifest(root: Path) -> list[str]:
+    return [str(p.relative_to(root)) for p in plain_files(root)]
+
+
 def tree_hash(d: Path) -> str:
     h = hashlib.sha256()
-    for p in sorted(Path(d).rglob("*")):
-        if p.is_file():
-            h.update(str(p.relative_to(d)).encode())
-            with p.open("rb") as f:
-                hashlib.file_digest(f, lambda: h)
+    for p in plain_files(d):
+        h.update(str(p.relative_to(d)).encode())
+        with p.open("rb") as f:
+            hashlib.file_digest(f, lambda: h)
     return h.hexdigest()[:16]
 
 
@@ -83,6 +103,11 @@ def generate(cfg: dict, task: Path, seed: int, out: Path) -> dict:
                     cfg["gen"]["gen_timeout"], f"tbsgen-gen-{task.parent.name}-{seed}")
     # Task source may carry edited README format notes. Apply only to existing regular
     # public documentation, before computing the hashes or running any solver/gate.
+    try:
+        plain_files(out / "environment")
+        plain_files(out / "tests")
+    except (ValueError, OSError) as exc:
+        return dict(r, rc=1, err=str(exc), hash_env=None, hash_tests=None, public_mb=0)
     bindings = format_note_bindings(task)
     if bindings:
         overrides = task.parent / "_spec/format_notes"
@@ -273,8 +298,8 @@ def _verifier_tests(cfg: dict, task: Path, gen: Path, dst: Path, test_file: str 
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(task / "tests", dst, ignore=shutil.ignore_patterns("truth", "hidden", "__pycache__"))
-    shutil.copytree(gen / "tests" / "truth", dst / "truth")
-    shutil.copytree(gen / "tests" / "hidden", dst / "hidden")
+    shutil.copytree(gen / "tests" / "truth", dst / "truth", symlinks=True)
+    shutil.copytree(gen / "tests" / "hidden", dst / "hidden", symlinks=True)
     (dst / "_metrics.py").write_text(metrics_helper_text(cfg, task_spec(task), task.parent))
     (dst / "test.sh").write_text(TEST_SH)       # the packaged verifier entry point, used as is by test()
 
