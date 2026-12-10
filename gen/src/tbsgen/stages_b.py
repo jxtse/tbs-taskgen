@@ -10,7 +10,7 @@ from pathlib import Path
 
 import shutil
 
-from . import calib, difficulty, failclass, gates, package, prereview_flow, repair, review, runner
+from . import calib, difficulty, failclass, gates, official, package, prereview_flow, repair, review, runner
 from .models import parse_files
 from .prompts import METRICS_API, S6C_TESTS, S8_EXPLOIT, S8_REPAIR, S8_REVIEW, SYSTEM
 from .stages_a import _write_files, chat_files, save_raw
@@ -596,12 +596,16 @@ def _timeout_independent_sha(pkg):
     verifier = meta.get("verifier")
     if isinstance(verifier, dict):
         verifier.pop("timeout_sec", None)
-    files = calib.pkg_sha(pkg, exclude={"provenance.json", "task.toml"})
+    # provenance and the verifier timeout are refreshed by a rebuild; everything else identifies the calibration
+    prov = official.provenance_path(pkg).relative_to(pkg).as_posix()
+    files = calib.pkg_sha(pkg, exclude={prov, "provenance.json", "task.toml"})
     return hashlib.sha256((files + json.dumps(meta, sort_keys=True, default=str)).encode()).hexdigest()
 
 
 def _locked_tree_sha(pkg):
-    """The entire reference and private input/answer trees, including filenames and empty directories."""
+    """The entire reference and private input/answer trees, including filenames and empty directories.  A
+    hidden/truth subtree the official layout ships as a .tar contributes the archive, which is a pure function of
+    the same files."""
     digest = hashlib.sha256()
     notes = set(runner.format_notes(pkg))
     for rel in ("solution", "tests/hidden", "tests/truth", "environment/data"):
@@ -615,6 +619,12 @@ def _locked_tree_sha(pkg):
                 if path.is_file():
                     with path.open("rb") as source:
                         digest.update(hashlib.file_digest(source, "sha256").digest())
+                digest.update(b"\0")
+        else:
+            for path in official.sub_sources(pkg, Path(rel).name):
+                digest.update(path.relative_to(pkg).as_posix().encode() + b"\0")
+                with path.open("rb") as source:
+                    digest.update(hashlib.file_digest(source, "sha256").digest())
                 digest.update(b"\0")
     return digest.hexdigest()
 

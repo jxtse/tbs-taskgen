@@ -121,6 +121,10 @@ python /solution/solve.py
 
 REQUIRED = ["task.toml", "instruction.md", "environment/Dockerfile", "tests/test.sh", "tests/test_outputs.py",
             "tests/_metrics.py", "solution/solve.sh", "solution/solve.py"]
+# The official layout states the verifier image and the task README, and moves provenance under authoring/.
+OFFICIAL_REQUIRED = ["task.toml", "instruction.md", "README.md", "environment/Dockerfile", "tests/Dockerfile",
+                     "tests/test.sh", "tests/test_outputs.py", "tests/_metrics.py", "solution/solve.sh",
+                     "solution/solve.py", "authoring/provenance/provenance.json"]
 
 
 def _q(s) -> str:
@@ -129,8 +133,46 @@ def _q(s) -> str:
 
 def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
             *, out: Path | None = None) -> Path:
+    """Build items/<id>/pkg/.  package.layout selects the layout: "tbsgen" writes the pipeline's own layout (Harbor
+    accepts it as is), "official" assembles that layout in a scratch directory and converts it into the released
+    Terminal-Bench-Science layout (official.py), so no second conversion is needed downstream."""
+    from . import official
+    target = out or item_dir / "pkg"
+    if (cfg.get("package") or {}).get("layout") == "official":
+        staging = item_dir / ".pkg-assemble"
+        thresholds = (read_json(item_dir / "thresholds.json", {}) or {}).get("thresholds") or {}
+        source = _source_image(item_dir, spec)
+        try:
+            _assemble(cfg, item_dir, gen0, spec, provenance, staging)
+            official.convert(staging, target, spec=spec, thresholds=thresholds, item_id=item_dir.name,
+                             cfg=cfg, **source)
+            return target
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    return _assemble(cfg, item_dir, gen0, spec, provenance, target)
+
+
+def _source_image(item_dir: Path, spec: dict) -> dict:
+    """What an official conversion needs beyond the package itself: the public base image, the pinned stack and the
+    install steps of the item's own source task.  A task image is published from `task/environment/`, so that
+    recipe (and its `requirements.txt`) is what rebuilds the same scientific stack around a public base."""
     from . import taskimage
-    from .state import read_json
+    state = read_json(item_dir / "state.json", {})
+    env = Path(item_dir) / "task" / "environment"
+    recipe = env / "Dockerfile"
+    empty = dict(base=None, requirements=None, task_recipe=None, assets=None)
+    if not (taskimage.is_task(state) or taskimage.is_task(spec)) or not recipe.is_file():
+        return empty
+    req = env / "requirements.txt"
+    assets = {p.relative_to(env).as_posix(): p.read_bytes() for p in sorted(env.rglob("*"))
+              if p.is_file() and p.name not in ("Dockerfile", "requirements.txt") and "data" not in p.relative_to(env).parts}
+    return dict(base=read_json(item_dir / "S6I_image.json", {}).get("base"),
+                requirements=req.read_text() if req.is_file() else None,
+                task_recipe=recipe.read_text(), assets=assets)
+
+
+def _assemble(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict, out: Path) -> Path:
+    from . import taskimage
     state = read_json(item_dir / "state.json", {})
     if taskimage.is_task(state) or taskimage.is_task(spec):
         receipt = read_json(item_dir / "S6I_image.json", {})
@@ -144,7 +186,6 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
     else:
         recipe = dockerfile(cfg, extra_pip=spec.get("extra_pip", []))
     task = item_dir / "task"
-    out = out or item_dir / "pkg"
     if out.exists():
         shutil.rmtree(out)
     (out / "environment").mkdir(parents=True)
@@ -168,7 +209,7 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
         keywords=json.dumps(spec.get("competencies", [])[:8], ensure_ascii=False),
         domain=_q(spec.get("domain", "")), field=_q(spec.get("field", "")), form=_q(spec.get("form", "")),
         expert_h=float(spec.get("expert_time_hours", 2.0)), verifier_sec=source_verifier_timeout(cfg, spec, task),
-        agent_sec=float(pk["agent_hours"] * 3600), cpus=task_cpus(cfg), memory_mb=task_memory_mb(cfg),
+        agent_sec=float(agent_hours(cfg) * 3600), cpus=task_cpus(cfg), memory_mb=task_memory_mb(cfg),
         **network_policy(cfg)))
     provenance = dict(provenance, extra_pip=spec.get("extra_pip", []),
                       verifier_overhead_sec=pk.get("verifier_overhead_sec", 120))
@@ -227,11 +268,27 @@ def thread_env(cfg: dict | None) -> str:
 
 
 def task_cpus(cfg: dict | None) -> int:
+    """[environment].cpus of the packaged task: the official standard in the official layout (the released boxes
+    are fixed), else package.task_cpus."""
+    if ((cfg or {}).get("package") or {}).get("layout") == "official":
+        from .official import settings
+        return int(settings(cfg)["task_cpus"])
     return int(((cfg or {}).get("package") or {}).get("task_cpus") or TASK_CPUS)
 
 
 def task_memory_mb(cfg: dict | None) -> int:
+    if ((cfg or {}).get("package") or {}).get("layout") == "official":
+        from .official import settings
+        return int(settings(cfg)["task_memory_mb"])
     return int(((cfg or {}).get("package") or {}).get("task_memory_mb") or 4096)
+
+
+def agent_hours(cfg: dict | None) -> float:
+    """[agent].timeout_sec of the packaged task, in hours (the official standard in the official layout)."""
+    if ((cfg or {}).get("package") or {}).get("layout") == "official":
+        from .official import settings
+        return float(settings(cfg)["agent_hours"])
+    return float(((cfg or {}).get("package") or {}).get("agent_hours") or 2)
 
 
 # Agent time budgets a statement must not carry when package.no_time_budget is on (the agent's limit is the
@@ -867,6 +924,41 @@ def set_verifier_timeout(path: Path, seconds: float):
             tmp.unlink(missing_ok=True)
 
 
+def _validate_official(pkg: Path, cfg: dict | None = None) -> dict:
+    """Structural and static validation of a package in the official layout: the repository's own static checks
+    (official_ci), the official file set, the verifier time budget and the answer-keeping rules."""
+    from . import official, official_ci
+    errs: list[str] = []
+    warnings: list[str] = []
+    missing = [r for r in OFFICIAL_REQUIRED if not (Path(pkg) / r).exists()]
+    errs.extend(f"missing {r}" for r in missing)
+    ci = official_ci.run(pkg)
+    errs.extend(ci["failures"])
+    check = {}
+    try:
+        t = tomllib.loads((Path(pkg) / "task.toml").read_text())
+        if (t.get("environment") or {}).get("network_mode") != "public":
+            errs.append('[environment].network_mode must be "public" (agent setup; closed again in [agent])')
+        if (t.get("agent") or {}).get("network_mode") not in ("allowlist", "no-network"):
+            errs.append("[agent].network_mode must be allowlist or no-network")
+        overhead = float(((cfg or {}).get("package") or {}).get("verifier_overhead_sec", 120))
+        check = verifier_timeout_check(official.tests_path(pkg), float(t["verifier"]["timeout_sec"]), overhead)
+        errs.extend(check["errors"])
+        errs.extend(check["unknown"])
+        errs.extend(check["invalid"])
+    except Exception as e:  # noqa: BLE001
+        errs.append(f"task.toml: {e}")
+    leaked = [str(p.relative_to(pkg)) for p in (Path(pkg) / "environment").rglob("*")
+              if p.is_file() and any(s in p.parts for s in ("tests", "truth", "hidden", "generator", "solution"))]
+    if leaked:
+        errs.append(f"answer-bearing files under environment/: {leaked[:5]}")
+    for gen_only in ("generator", "baselines", "_spec"):
+        if (Path(pkg) / gen_only).exists():
+            errs.append(f"{gen_only}/ must not be packaged")
+    return dict(ok=not missing and not errs, missing=missing, errors=errs, warnings=warnings,
+                run_solution_timeouts=check, checks=ci["checks"], layout="official")
+
+
 def network_errors(t: dict, mode: str) -> tuple[list, list]:
     errors, warnings = [], []
     if t.get("verifier", {}).get("network_mode") != "no-network":
@@ -900,6 +992,9 @@ def sandbox_pin_errors(cfg: dict, pins: list, image: str | None = None) -> list[
 
 
 def validate_pkg(pkg: Path, cfg: dict | None = None) -> dict:
+    from . import official, official_ci
+    if official.is_official(pkg):
+        return _validate_official(pkg, cfg)
     provenance = read_json(pkg / "provenance.json", {})
     missing = [r for r in REQUIRED if not (pkg / r).exists()]
     errs, warnings = [], []

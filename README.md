@@ -881,6 +881,61 @@ CRAN `package=<name>` and `/web/packages/<name>`, and shipped source, archive an
 suffixes. It does not promise to find an implementation that was renamed, vendored under another name,
 obfuscated, or fetched at run time some other way; calibration and human review cover those.
 
+### Official task layout
+
+`package.layout` picks the layout PKG writes into `items/<id>/pkg/`:
+
+| value | what PKG writes |
+|---|---|
+| `"tbsgen"` (default) | this tool's own layout: `task.toml`, `instruction.md`, `environment/` (+ `data`), `tests/` (+ `truth`, `hidden`), `solution/`, `provenance.json`. Harbor loads it as is; nothing changes for existing runs. |
+| `"official"` | the released Terminal-Bench-Science layout, produced directly at PKG so no second format conversion is needed downstream. |
+
+With `package.layout = "official"` the package contains:
+
+- `task.toml` — the official fields: author block (`author_name`/`email`/`organization`/`profile`),
+  `domain`/`field`/`subfield` from the closed 5-domain / 20-field taxonomy, `tags`, `expert_time_estimate_hours`,
+  `relevant_experience`, `conflicts_of_interest`, `schema_version = "1.4"`, top-level `artifacts`,
+  `[verifier] environment_mode = "separate"` with a `no-network` verifier environment, 4 CPU / 8 GB / 4096 MB,
+  and an 8 h agent budget.
+- `instruction.md` — the canary comment first, the official closing sentence last, `<!-- tbsgen:… -->` markers
+  removed, and relative mentions of packaged inputs named as `/app/data/...`.
+- `environment/` — a Dockerfile on the public base the task image was built from (test tooling removed), the
+  pinned `requirements.txt`, and `data/`.
+- `tests/` — `Dockerfile` (the separate verifier image: agent stack + canonical `pytest==8.4.1` /
+  `pytest-json-ctrf==0.3.5`, tests baked into `/tests`), `requirements.txt` (byte-identical to the agent stack),
+  `requirements-verifier.txt`, `test.sh` writing `/logs/verifier/ctrf.json` and a binary reward, `app_data.tar`
+  when the grader reads `/app/data`, and `hidden`/`truth` packed as `<dir>.tar` when they hold text files a
+  canary comment would corrupt (the verifier image extracts them in place).
+- `README.md` — the managed header rendered from `task.toml` plus `## Difficulty`, `## Reference solution` and
+  `## Verification`, drafted from `spec.json` (`why_naive_fails`, `hidden_shift`, the key depgraph steps), the
+  reference implementation and `thresholds.json`.
+- `authoring/provenance/provenance.json` — the provenance record, out of the task root.
+
+`package.validate_pkg` validates that layout instead of the pipeline one: the required official file set, the
+verifier time budget, and the repository's own static task checks, which are re-implemented in
+`gen/src/tbsgen/official_ci.py` for the subset that needs no Docker (all 26: canary, instruction suffix,
+absolute paths, task fields, structure, timeout, resources, network policy, separate verifier, pip pinning,
+pytest version, binary reward, test.sh sanity, README sections, Dockerfile sanity/platform/references, test
+file references, slug, nproc, verifier tooling baked, trial-time fetches, compose binds, GPU declarations, task
+path). The constants — canary GUID, author block, closing sentence, resources, taxonomy overrides — live under
+`[package.official]`, with the current values as defaults:
+
+```toml
+[package]
+layout = "official"
+
+[package.official]
+agent_hours = 8
+task_cpus = 4
+task_memory_mb = 8192
+# domain/field the keyword rule cannot decide, keyed by item id or by "<spec domain>/<spec field>"
+taxonomy = { "doi-1b2c" = { domain = "life-sciences", field = "biology" } }
+```
+
+`tests/test_official_layout.py` runs the converter and the Python checks on the fixture package; with
+`TBS_UPSTREAM_CI=<upstream checkout>` and `TBS_UPSTREAM_CI_RUNNER=<run_static.sh>` it also runs the real shell
+checks and requires all 26 to pass.
+
 ### Environment variables
 
 | Variable | Used by | Purpose |
