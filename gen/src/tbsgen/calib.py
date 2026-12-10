@@ -40,7 +40,7 @@ from . import official, taskimage
 from .package import agent_hours, task_cpus, task_memory_mb
 from .runner import public_digests
 from .state import item_lock, read_json, write_json
-from .taskhash import pkg_sha
+from .taskhash import context_sha256, pkg_sha
 
 INFRA_EXC = {"NetworkConnectionError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError", "CancelledError",
              "UnknownApiError", "RateLimitError", "AgentInstallError"}
@@ -728,7 +728,12 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
                outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
     if rec["policy"] == "ds4":
-        rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
+        copied = Path(rec["task"]).resolve() != (item_dir / "pkg").resolve()
+        why = stale_prepared(cfg, item_dir, who, epoch) if copied else None
+        if why:
+            rec["blocked"] = why
+        else:
+            rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     if cfg.get("config_path"):
         rec["config_path"] = cfg["config_path"]
     if _unprepared(cfg, who, rec["task"]):
@@ -770,6 +775,13 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
     prev = _prepare_receipt(recp)
     if (not epoch and not image and not cfg["calib"].get("prepare_command") and not recp.exists()
             and not read_json(item_dir / "state.json", {}).get("require_prepared_receipt")):
+        if policy(cfg) == "ds4":
+            try:
+                matches = (out / "task.toml").is_file() and context_sha256(pkg) == context_sha256(out)
+            except (ValueError, OSError) as exc:
+                return f"cannot verify manual prepared DS4 task: {exc}"
+            if not matches:
+                return "manual prepared DS4 task differs from the current package"
         return None
     if image and not _push_matches(item_dir, prev):
         return "prepared task has no matching verified OCI digest; run calib prepare"
@@ -795,6 +807,8 @@ def bind_launch_task(cfg, item_dir, rec, conf):
         tasks[0]["path"] = str(current)
         write_json(Path(rec["config"]), conf)
     rec["task"] = str(current)
+    if rec.get("policy") == "ds4" and not rec.get("pkg_sha"):
+        rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     return None
 
 

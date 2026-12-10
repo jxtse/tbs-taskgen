@@ -20,6 +20,31 @@ def pkg_sha(pkg: Path, *, exclude=()) -> str:
     return h.hexdigest()[:16]
 
 
+def context_sha256(root: Path, *, official_build=False) -> str:
+    """Hash relative paths, types, permissions and bytes of an unlinked build context.
+
+    prep-official.sh sets directories to 755 and files to a+rX,go-w before building.
+    """
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix().encode()
+        if path.is_symlink():
+            raise ValueError(f"linked input: {name!r}")
+        mode = path.stat().st_mode & 0o7777
+        if path.is_dir():
+            mode = 0o755 if official_build else mode
+            digest.update(name + f"\0D{mode:o}\0".encode())
+        elif path.is_file():
+            if official_build:
+                mode = (mode | 0o444 | (0o111 if mode & 0o111 else 0)) & ~0o022
+            digest.update(name + f"\0F{mode:o}\0".encode())
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        else:
+            raise ValueError(f"non-regular input: {name!r}")
+    return digest.hexdigest()
+
+
 def verified_review_hash(config: Path) -> str:
     conf = json.loads(config.read_text())
     task, = conf["tasks"]
