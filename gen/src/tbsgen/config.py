@@ -688,7 +688,7 @@ DEFAULTS: dict[str, Any] = {
         # released Terminal-Bench-Science layout: separate verifier image, canary in every code file, official
         # task.toml metadata, README, answer material under authoring/; see official.py).  The official layout is
         # written directly, so no second format conversion is needed downstream.
-        "layout": "tbsgen",
+        "layout": "pipeline",
         # package.layout = "official" only: overrides of official.DEFAULTS (canary GUID, author block, closing
         # sentence, resources, taxonomy by item id or "<domain>/<field>", ...).
         "official": {},
@@ -760,6 +760,14 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
             raise ValueError(f"calib.{key} must be a positive integer")
     if calib["ds4_medium_min"] > calib["ds4_student_runs"]:
         raise ValueError("calib.ds4_medium_min exceeds ds4_student_runs")
+    from . import pools
+    if cfg["package"]["layout"] not in ("pipeline", "official"):
+        raise ValueError("package.layout must be pipeline or official")
+    concurrency = pools.config(cfg)
+    if concurrency:
+        for route, pool in concurrency["routes"].items():
+            if not isinstance(pool, str) or pool not in concurrency["pools"]:
+                raise ValueError(f"concurrency route {route} names unknown pool {pool!r}")
     validate_package_limits(cfg)
     return cfg
 

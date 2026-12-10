@@ -22,3 +22,10 @@ def test_worker_groups_cover_handlers():
 def test_missing_explicit_config(tmp_path, command):
     with pytest.raises(FileNotFoundError):
         cli.main([*command, "--run", str(tmp_path), "--config", str(tmp_path / "missing.toml")])
+
+
+@pytest.mark.parametrize("settings", [{"package": {"layout": "offical"}},
+                                      {"concurrency": {"routes": {"S5G": "opuss"}}}])
+def test_layout_and_route_validation(settings):
+    with pytest.raises(ValueError, match="layout|S5G"):
+        load_config(overrides=settings)
