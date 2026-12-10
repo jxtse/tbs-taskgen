@@ -622,3 +622,30 @@ def test_spec_repair_preserves_s5g_infra_retry(tmp_path, monkeypatch, enabled):
     p.step(it.load())
     assert read_json(it.p("S5G/run.json"))["job_name"] != run["job_name"]
     assert not client.log
+
+
+def test_one_repair_per_job_across_stages_despite_trial_spelling(tmp_path, monkeypatch):
+    """A spec-repair journal for the same authoring job (trial path spelled with a trailing slash) consumes the
+    job's single repair purchase: the S6I lint repair must not send a second request."""
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    trial = str(item.p("S5G", "trial"))
+    write_json(item.p("S5G/run.json"), {"trial": trial})
+    write_json(item.p("S5G_result.json"), {"job": None})
+    write_json(item.p("S5G_spec_repair-prior.json"), {
+        "identity": {"job": None, "trial": trial + "/"}, "state": "response", "call_id": None})
+    item.save()
+    pipeline.step(item)
+    assert client.log == []
+    assert item.load().state["image_retry_used"]
+
+
+def test_one_repair_per_named_job_across_stages(tmp_path, monkeypatch):
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    write_json(item.p("S5G/run.json"), {"trial": str(item.p("S5G", "trial"))})
+    write_json(item.p("S5G_result.json"), {"job": "tbsgen-repair-s5g1"})
+    write_json(item.p("S5G_spec_repair-prior.json"), {
+        "identity": {"job": "tbsgen-repair-s5g1", "trial": "/elsewhere/trial-x/"}, "state": "response",
+        "call_id": None})
+    item.save()
+    pipeline.step(item)
+    assert client.log == []

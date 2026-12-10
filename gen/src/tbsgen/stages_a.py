@@ -1277,7 +1277,16 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
             return ModelResult(**attempt["response"])
         except (KeyError, TypeError) as exc:
             raise RepairUnavailable("invalid saved response") from exc
-    # Both stages share one send per job/trial. A reserved journal alone is
+    def job_key(ident):
+        # the authoring job name when known; otherwise the normalized trial path (the two stages' writers can
+        # spell the same trial path differently, e.g. with a trailing slash)
+        if ident.get("job"):
+            return ("job", str(ident["job"]))
+        if ident.get("trial"):
+            return ("trial", os.path.normpath(str(ident["trial"])))
+        return ("unnamed",)          # no job record: every unnamed attempt of this item counts as the same job
+    
+    # Both stages share one send per job. A reserved journal alone is
     # only intent: the process may have stopped before ledger admission.
     for journal, ledger_stage in (("S5G_spec_repair", "S5G"), ("S6I_lint_repair", "S8")):
         for other in it.dir.glob(f"{journal}-*.json"):
@@ -1285,7 +1294,17 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
             if not isinstance(prior, dict) or not isinstance(prior.get("identity"), dict):
                 raise RepairUnavailable("unreadable repair journal")
             previous = prior["identity"]
-            if (previous.get("job"), previous.get("trial")) != (identity.get("job"), identity.get("trial")):
+            # one purchase per authoring job across both stages; a name on only one side is treated as the same
+            # job when the normalized trial paths agree, and an unnamed record matches any record of this item
+            a, b = job_key(previous), job_key(identity)
+            if a[0] == "unnamed" or b[0] == "unnamed":
+                same = True
+            elif previous.get("job") and identity.get("job"):
+                same = previous["job"] == identity["job"]
+            else:
+                same = (bool(previous.get("trial") and identity.get("trial")) and
+                        os.path.normpath(str(previous["trial"])) == os.path.normpath(str(identity["trial"])))
+            if not same:
                 continue
             old_key = json.dumps([it.item_id, journal, _repair_key(previous)])
             if (P.ledger.repair_was_sent(old_key, it.item_id, ledger_stage, prior.get("call_id"))
