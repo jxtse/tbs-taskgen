@@ -150,3 +150,19 @@ def test_recovery_rechecks_worker_scope_under_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(codeagent, "read_agent_run", lambda *args: reads.append(args[-1]))
     p.run(stages={"S5G"})
     assert not reads
+
+
+@pytest.mark.parametrize("historical", [None, "10.1/ABC", "https://doi.org/10.1/ABC", "doi: 10.1/ABC"])
+def test_doi_reuses_existing_item(tmp_path, historical):
+    import hashlib
+    p = pipeline(tmp_path)
+    expected = "doi-" + hashlib.sha256((historical or "10.1/abc").lower().encode()).hexdigest()[:16]
+    if historical:
+        old = p.store.item(expected)
+        write_json(old.p("S1_candidate.json"), {"doi": historical})
+        old.finish("done", "released")
+    for doi in ("DOI:10.1/abc", "https://doi.org/10.1/ABC", "10.1/ABC"):
+        assert p.ingest([{"doi": doi}]) == [expected]
+    assert len(p.store.items()) == 1
+    if historical:
+        assert old.load().state["status"] == "done"

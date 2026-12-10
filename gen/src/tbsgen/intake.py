@@ -46,7 +46,8 @@ def doi_key(doi: str) -> str:
 
 
 def item_id_for(c: dict) -> str:
-    ident = (c.get("doi") or c.get("arxiv") or c.get("openalex") or c.get("title") or "").lower()
+    from .fulltext import norm_doi
+    ident = (norm_doi(c.get("doi")).strip() or c.get("arxiv") or c.get("openalex") or c.get("title") or "").lower()
     return "doi-" + hashlib.sha256(ident.encode()).hexdigest()[:16]
 
 

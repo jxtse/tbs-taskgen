@@ -188,8 +188,17 @@ class Pipeline:
     # ------------------------------------------------------------------ intake
     def ingest(self, candidates: list[dict]) -> list[str]:
         ids = []
+        existing = {}
+        if any(c.get("doi") for c in candidates):
+            for path in sorted((self.store.root / "items").glob("*/S1_candidate.json")):
+                candidate = read_json(path, {})
+                if candidate.get("doi"):
+                    canonical = intake.item_id_for(candidate)
+                    if canonical not in existing or path.parent.name == canonical:
+                        existing[canonical] = path.parent.name
         for c in candidates:
-            iid = intake.item_id_for(c)
+            canonical = intake.item_id_for(c)
+            iid = existing.get(canonical, canonical) if c.get("doi") else canonical
             it = self.store.item(iid)
             if not it.p("S1_candidate.json").exists() or not it.p("state.json").exists():
                 with it.operator_lock():
