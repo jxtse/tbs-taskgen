@@ -217,6 +217,10 @@ def _remote_parked(it):
 def legacy_report_id(it):
     if _remote_parked(it):
         return None
+    if (it.state.get("stage") == "S8" and it.p("pkg/task.toml").is_file()
+            and str(it.state.get("repair_from", "")).startswith("review:")
+            and not it.state.get("review_revision_pending")):
+        return None  # S8 owns this revision, including retry of a failed locked measurement.
     if it.state.get("stage") not in _POST_PROBE_STAGES or it.state.get("status") in ("done", "dropped"):
         return None
     attempt = passed_gate_attempt(it.state)
@@ -267,6 +271,7 @@ def migrate_probe_report(P, it):
         stage = it.state["stage"]
         if stage == "S8" and it.state.get("review_revision_pending"):
             _finish_revision(P, it, it.state["review_revision_pending"])
+            return True
         if stage in ("S9", "S9R"):
             records = _job_runs(P.cfg, it, stage)
             save = _save_review if stage == "S9R" else _save_run
@@ -2837,7 +2842,7 @@ def _s8_review_locked_(P, it):
         return it.finish("parked", f"review:error (no routed revise verdict for r{rnd} and the current package)")
     issues = [i for i in norm["issues"] if i["severity"] == "blocking"] + \
              [i for i in norm["issues"] if i["severity"] == "minor"]
-    feedback = it.state.pop("revision_feedback", None)
+    feedback = it.state.get("revision_feedback")
     if feedback:
         issues = [dict(id="IF", category="c", severity="blocking", fix_kind="local", title="the last revision failed",
                        evidence=[feedback], fix="fix the failure it caused (see the S6B/S7/PKG records)")] + issues
@@ -2893,12 +2898,14 @@ def _s8_review_locked_(P, it):
     pend = dict(n=n + 1, dir=str(d), round=rnd, epoch=int(it.state.get("calib_epoch", 0)) + 1, data_hash=data,
                 locked_tree_sha=lock,
                 archive=not rescore, files=sorted(patch))
+    it.state.pop("revision_feedback", None)
     it.state["review_revision_pending"] = pend
     it.save()
     return _finish_revision(P, it, pend)
 
 
 def _finish_revision(P, it, pend: dict):
+    report_id = legacy_report_id(it)
     d = Path(pend["dir"])
     patch = read_json(d / "patch.json", {}) or {}
     gating = patch.pop(review.GATING_PATH, None)
@@ -2927,6 +2934,8 @@ def _finish_revision(P, it, pend: dict):
     it.state.pop("review_revision_pending", None)
     P.store.event("review_revision_applied", item=it.item_id, round=pend["round"], files=sorted(patch),
                   calib_epoch=it.state.get("calib_epoch", 0), scoring_only=not pend.get("archive", True))
+    if report_id:
+        return _regate(P, it, "probe_policy_migration", False, report_id)
     it.goto("S6A_run", f"review revision {pend['n']} (r{pend['round']})")      # one atomic save
 
 
