@@ -1049,6 +1049,15 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
     st = settings(cfg)
     spec = spec or {}
     thresholds = thresholds if thresholds is not None else (spec.get("_thresholds") or {})
+    source_recipe = (src / "environment/Dockerfile").read_text()
+    for text in (source_recipe, task_recipe or ""):
+        instructions = _instructions(text)
+        cross_stage_copy = any(
+            op == "COPY" and re.match(r"\s*COPY\s+(?:--\S+\s+)*--from(?:=|\s)", stmt.replace("\\\n", " "), re.I)
+            for op, stmt in instructions
+        )
+        if sum(op == "FROM" for op, _ in instructions) > 1 or cross_stage_copy:
+            raise ValueError("multi-stage task recipe is not supported by the official converter")
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(src, dst, symlinks=True)
@@ -1058,7 +1067,7 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
     notes: dict = {"packed": [], "app_data": False}
 
     # environment: public base, no test tooling, pinned stack stated separately
-    recipe = public_base((dst / "environment/Dockerfile").read_text(), base)
+    recipe = public_base(source_recipe, base)
     req = requirements
     if req is None and (dst / "environment/requirements.txt").is_file():
         req = (dst / "environment/requirements.txt").read_text()

@@ -615,3 +615,19 @@ def test_official_review_uses_authored_package_environment(authored_official_ite
     assert f"FROM {taskimage.harbor_tag(item, state['image_digest'])}" not in recipe
     assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
     assert "ADD review/pkg/tests/hidden.tar /tests/hidden/" in recipe
+
+
+@pytest.mark.parametrize("location", ["environment", "task_recipe"])
+@pytest.mark.parametrize("step", ["FROM python:3.11-slim", "COPY --chown=0 --from=builder /wheel /wheel"])
+def test_convert_rejects_multi_stage_recipe(tmp_path, location, step):
+    src = build_package(tmp_path / "src")
+    recipe = f"FROM python:3.11-slim AS builder\n{step}\nRUN true\n"
+    task_recipe = None
+    if location == "environment":
+        (src / "environment/Dockerfile").write_text(recipe)
+    else:
+        task_recipe = recipe
+    dst = tmp_path / "out"
+    with pytest.raises(ValueError, match="^multi-stage task recipe is not supported by the official converter$"):
+        official.convert(src, dst, task_recipe=task_recipe)
+    assert not dst.exists()
