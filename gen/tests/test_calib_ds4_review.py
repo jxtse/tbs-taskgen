@@ -559,3 +559,15 @@ def test_route_review_never_drops_an_item_with_a_pass_verdict(tmp_path, monkeypa
     monkeypatch.setattr(stages_b, "_route_review", lambda *a: (_ for _ in ()).throw(AssertionError("dropped")))
     watch_tick(P, only=[iid])
     assert P.store.item(iid).state["status"] != "dropped"
+
+
+@pytest.mark.parametrize("text,keep", [
+    ("Time budget: about 2 hours; save results in /app/output.", "Save results in /app/output."),
+    ("You have 2 hours to solve this, and write results to /app/output/res.csv.", "Write results to /app/output/res.csv."),
+    ("Time budget: 2 hours, results go to /app/output/a.csv.", "Results go to /app/output/a.csv."),
+])
+def test_strip_time_budget_keeps_a_requirement_in_the_budget_sentence(text, keep):
+    from tbsgen import package
+    out = package.strip_time_budget(text + "\nNext line.\n")
+    assert keep in out and "Next line." in out
+    assert not package.has_agent_budget(out)
