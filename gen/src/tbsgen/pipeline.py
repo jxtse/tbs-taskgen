@@ -209,7 +209,7 @@ class Pipeline:
                 return "skipped"
             if B.legacy_report_id(it):
                 return self._step_with_budget(it)
-            if B.paused_jobs(self, it):
+            if B.paused_jobs(self, it) or (B._remote_parked(it) and B.job_stage(it) in ("S9", "S9R")):
                 action = B.poll_calibration(self, it)
                 return "ok" if action and action["action"] != "ingest_error" else "skipped"
             if it.state["status"] not in ("active", "waiting") and not B.harden_needs_step(it, self.cfg):
@@ -467,7 +467,7 @@ class Pipeline:
                 return it.item_id not in polled and not A.relay_waiting(self.cfg, it)
             # S9 waiting with nothing running (prepared while allow_submit was off, or blocked): once per run
             return it.item_id not in rewoken and (B.paused_jobs(self, it) or B.reschedulable(self.cfg, it, self) or
-                    (poll_calib and B.job_stage(it) in ("S9", "S9R") and it.state["status"] == "waiting"))
+                    (poll_calib and B.job_stage(it) in ("S9", "S9R") and (it.state["status"] == "waiting" or B._remote_parked(it))))
 
         while progress and steps < max_steps:
             progress = False
@@ -489,7 +489,7 @@ class Pipeline:
                     polled.add(it.item_id)
                 elif it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                     polled.add(it.item_id)
-                elif it.state["status"] in ("waiting", "paused") and not B.legacy_report_id(it):
+                elif (it.state["status"] in ("waiting", "paused") or B._remote_parked(it)) and not B.legacy_report_id(it):
                     rewoken.add(it.item_id)
                 before = (it.state["stage"], it.state["status"], it.state.get("reason"))
                 r = self.step(it)

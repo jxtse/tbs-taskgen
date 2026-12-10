@@ -102,3 +102,15 @@ def test_paid_retry_crash_recovery(tmp_path, monkeypatch, after_save):
     retry.sweep(restarted, now=901, only=[first.item_id])
     assert first.load().state["status"] == "active"
     assert retry._book(p.store.root)["paid_count"] == 1
+
+
+@pytest.mark.parametrize("stage", ["S9", "S9R"])
+def test_worker_polls_remote_park(tmp_path, monkeypatch, stage):
+    from tbsgen import stages_b
+    p = pipeline(tmp_path)
+    it = item(p, stage, "parked", "remote_unknown: job")
+    polls = []
+    monkeypatch.setattr(stages_b, "poll_calibration",
+                        lambda pipe, current: polls.append(current.item_id) or {"action": "ingest"})
+    p.run(stages=STAGE_GROUPS["calib"])
+    assert polls == [it.item_id]
