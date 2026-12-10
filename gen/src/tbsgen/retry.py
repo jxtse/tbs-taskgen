@@ -294,14 +294,24 @@ def _counter(it, policy: Policy, stage: str | None) -> dict:
     c = (it.state.get("auto_retry") or {}).get(policy.name) or {}
     if c.get("stage") and c.get("stage") != stage:
         return {}                       # the item reached another stage: this class starts over
+    if _progressed_since(it.state.get("history") or [], c.get("hist_len")):
+        return {}                       # it left the stage and came back (e.g. a re-measure loop): a new cycle
     return c
 
 
+def _progressed_since(hist: list, mark) -> bool:
+    """Did the item complete or leave a stage after history entry `mark` (recorded at the last retry)?  Active
+    states are not swept, so a stage that finished and was re-entered later looks unchanged by stage alone."""
+    if not isinstance(mark, int):
+        return False
+    return any(h.get("result") in ("ok", "goto") for h in hist[mark:] if isinstance(h, dict))
+
+
 def _entry(policy: Policy, counter: dict, attempt: int, now: float, reason: str, norm: str, same: int,
-           stage: str | None) -> dict:
+           stage: str | None, hist_len: int | None = None) -> dict:
     return dict(n=attempt, first_at=counter.get("first_at") or now, last_at=now if attempt else None,
                 next_at=now + policy.delay(attempt) if attempt < policy.max_attempts else counter.get("next_at"),
-                last_reason=reason, last_norm=norm, same=same, stage=stage)
+                last_reason=reason, last_norm=norm, same=same, stage=stage, hist_len=hist_len)
 
 
 def _park_exhausted(P, it, policy: Policy, reason: str, attempt: int, now: float, dry_run: bool) -> dict:
@@ -344,7 +354,7 @@ def _apply(P, it, policy: Policy, now: float, reason: str, attempt: int, norm: s
     st.setdefault("history", []).append(dict(stage=stage, result="auto_retry", cls=policy.name,
                                              action=policy.action, reason=reason, ts=now))
     st.setdefault("auto_retry", {})[policy.name] = _entry(
-        policy, counter, attempt, now, reason, norm, same, stage)
+        policy, counter, attempt, now, reason, norm, same, stage, len(st["history"]))
     it.save()
     P.store.event("auto_retry", item=it.item_id, **{"class": policy.name, "attempt": attempt,
                   "action": policy.action, "reason": reason[:300]}, moved=moved)
@@ -381,7 +391,8 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
         entry = dict(item=it.item_id, cls=policy.name, action="scheduled", attempt=0, reason=reason,
                      applied=False, next_at=now + policy.delay(0))
         if not dry_run:
-            st.setdefault("auto_retry", {})[policy.name] = _entry(policy, {}, 0, now, reason, norm, 0, stage)
+            st.setdefault("auto_retry", {})[policy.name] = _entry(policy, {}, 0, now, reason, norm, 0, stage,
+                                                                  len(st.get("history") or []))
             it.save()
         return entry
     if now < next_at:

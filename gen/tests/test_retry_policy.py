@@ -496,3 +496,33 @@ def test_run_sweeps_before_stepping(tmp_path, monkeypatch):
     p.run(max_steps=1)
     assert calls == [it.item_id]                              # the sweep re-activated it, the run stepped it
     assert read_json(it.p("state.json"))["auto_retry"]["model_error"]["n"] == 1
+
+
+def test_resume_command_reactivates_an_exhausted_item(tmp_path):
+    """The documented recovery (`tbsgen resume --reason auto_retry_exhausted:`) really re-activates the parked item."""
+    p = pipeline(tmp_path, retry=dict(classes={"model_error": dict(max_attempts=1, backoff=[10])}))
+    it = item(p, "S8", "parked", "model_error:S8:server")
+    t = 1_700_000_000.0
+    retry.sweep(p, now=t, force=True)
+    assert retry.sweep(p, now=t + 10, force=True)[0]["action"] == "exhausted"
+    assert p.store.item(it.item_id).state["reason"].startswith("auto_retry_exhausted:")
+    assert p.resume(("auto_retry_exhausted:",)) == [it.item_id]
+    st = p.store.item(it.item_id).state
+    assert st["status"] == "active" and st["stage"] == "S8" and "reason" not in st
+
+
+def test_counter_resets_when_the_stage_is_left_and_re_entered(tmp_path):
+    """S6A -> S6A_run/S6B -> S6A (a reference rewrite): the second S6A cycle gets a fresh retry budget even though
+    the sweep never saw the item outside S6A (active items are not swept)."""
+    p = pipeline(tmp_path, retry=dict(classes={"model_error": dict(max_attempts=2, backoff=[10])}))
+    it = item(p, "S6A", "parked", "model_error:S6A:server")
+    t = 1_700_000_000.0
+    retry.sweep(p, now=t, force=True)
+    assert retry.sweep(p, now=t + 10, force=True)[0]["attempt"] == 1
+    it = p.store.item(it.item_id)
+    it.advance("S6A", "S6A_run")
+    it.advance("S6A_run", "S6B")
+    it.goto("S6A", "rewrite reference")
+    it.finish("parked", "model_error:S6A:server")
+    [again] = retry.sweep(p, now=t + 100, force=True)
+    assert again["action"] == "scheduled" and again["attempt"] == 0

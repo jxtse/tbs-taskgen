@@ -512,6 +512,9 @@ class Pipeline:
                     continue
                 probe_park = (it.state["status"] == "parked" and it.state.get("reason") == "parked:probe_unreviewed"
                               and (self.cfg.get("review") or {}).get("enabled"))
+                # an item the retry sweep gave up on: a human re-activates it at its stage (the class starts over)
+                probe_park = probe_park or (it.state["status"] == "parked"
+                                            and str(it.state.get("reason", "")).startswith("auto_retry_exhausted:"))
                 if (it.state["status"] == "paused" or probe_park) and str(it.state.get("reason", "")).startswith(reasons_prefix):
                     if not self.ledger.window_allows(hist[-1]):
                         continue
