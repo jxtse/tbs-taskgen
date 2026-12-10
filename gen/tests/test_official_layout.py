@@ -563,3 +563,14 @@ def test_public_manifest_binds_bytes(tmp_path):
     provenance.write_text(json.dumps(record))
     (data / "series.csv").write_text("replacement")
     assert any("public manifest" in err for err in package.validate_pkg(pkg)["errors"])
+
+
+def test_official_fixture_bytes(tmp_path):
+    src = build_package(tmp_path / "src")
+    fixture = src / "tests/criteria/labels.txt"
+    fixture.parent.mkdir()
+    fixture.write_bytes(b"yes\nno\n")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    staged = official.stage_tests(out, tmp_path / "staged")
+    assert (staged / "criteria/labels.txt").read_bytes() == fixture.read_bytes()

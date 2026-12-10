@@ -237,6 +237,15 @@ def packed_subs(pkg: Path) -> list[str]:
     return [s for s in PACKED_SUBS if (Path(pkg) / "tests" / f"{s}.tar").is_file()]
 
 
+def _fixture_bundle(tests: Path) -> str | None:
+    recipe = tests / "Dockerfile"
+    if recipe.is_file():
+        match = re.search(r"^ADD (verifier_fixtures_*\.tar) /tests/$", recipe.read_text(), re.M)
+        if match:
+            return match[1]
+    return None
+
+
 def expand_packed(tests: Path) -> list[str]:
     """Extract `<sub>.tar` next to the tests so a host-side runner sees `tests/<sub>/` as the container does."""
     out = []
@@ -246,6 +255,10 @@ def expand_packed(tests: Path) -> list[str]:
             with tarfile.open(tar) as tf:
                 tf.extractall(Path(tests) / sub, filter="data")
             out.append(sub)
+    bundle = _fixture_bundle(Path(tests))
+    if bundle:
+        with tarfile.open(Path(tests) / bundle) as tf:
+            tf.extractall(tests, filter="data")
     return out
 
 
@@ -281,6 +294,9 @@ def unpack_steps(pkg: Path, prefix: str = "tests") -> str:
     for sub in PACKED_SUBS:
         if (Path(pkg) / "tests" / f"{sub}.tar").is_file():
             lines.append(f"ADD {prefix}/{sub}.tar /tests/{sub}/")
+    bundle = _fixture_bundle(Path(pkg) / "tests")
+    if bundle:
+        lines.append(f"ADD {prefix}/{bundle} /tests/")
     return "".join(line + "\n" for line in lines)
 
 
@@ -910,6 +926,25 @@ def _pack(tests: Path, sub: str) -> bool:
     return True
 
 
+def _pack_fixtures(tests: Path) -> str | None:
+    # Opaque authored inputs may have a canary-scoped extension such as .txt or .yaml.
+    files = [p for p in sorted(tests.rglob("*")) if p.is_file()
+             and p.relative_to(tests).parts[0] not in PACKED_SUBS
+             and p != tests / "test.sh" and p.suffix != ".py"
+             and (p.name == "Dockerfile" or p.suffix.lstrip(".") in CANARY_EXT)]
+    if not files:
+        return None
+    stem = "verifier_fixtures"
+    while (tests / f"{stem}.tar").exists():
+        stem += "_"
+    bundle = f"{stem}.tar"
+    with tarfile.open(tests / bundle, "w", format=tarfile.PAX_FORMAT) as tf:
+        for path in files:
+            tf.add(path, arcname=path.relative_to(tests).as_posix(), filter=_normalized)
+            path.unlink()
+    return bundle
+
+
 def _app_data_tar(pkg: Path) -> bool:
     src = data_path(pkg)
     if not src.is_dir():
@@ -1015,6 +1050,7 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
 
     # tests: packed answer/input subtrees first, then the separate verifier image over what remains
     notes["packed"] = [sub for sub in PACKED_SUBS if _pack(tests_path(dst), sub)]
+    fixtures = _pack_fixtures(tests_path(dst))
     notes["app_data"] = _app_data_tar(dst)
     if req is not None:
         shutil.copyfile(dst / "environment/requirements.txt", dst / "tests/requirements.txt")
@@ -1022,6 +1058,8 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
         (dst / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(dst / "environment" / name, dst / "tests" / name)
     v_df, v_req = verifier_files(agent, req, st, notes["app_data"], notes["packed"])
+    if fixtures:
+        v_df += f"ADD {fixtures} /tests/\n"
     (dst / "tests/Dockerfile").write_text(v_df)
     (dst / "tests/requirements-verifier.txt").write_text(v_req)
     sh = tests_path(dst) / "test.sh"
