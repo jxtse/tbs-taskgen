@@ -525,7 +525,9 @@ class Pipeline:
                 offset = next((i + 1 for i, it in enumerate(ordered) if it.item_id == cursor), 0)
                 ordered = ordered[offset:] + ordered[:offset]
             # Poll live running jobs before queued/new launches so finished jobs free pool slots immediately.
-            ordered = [i for i in ordered if _is_live_job_poll(i)] + [i for i in ordered if not _is_live_job_poll(i)]
+            prioritize = self.cfg["run"].get("prioritize_live_polls", False)
+            if prioritize and len(ordered) <= max_steps - steps:
+                ordered.sort(key=lambda it: not _is_live_job_poll(it))
             for it in ordered:
                 if stopping and stopping():
                     break
@@ -534,7 +536,7 @@ class Pipeline:
                 if self.live_caps is not None and self.live_caps.apply() is not None:
                     full_routes.clear()         # a stat per step: a raised cap admits waiting items immediately
                 # Skip remaining queued items for an agent stage whose pool is already full this pass.
-                if _is_queued_waiting(it) and it.state.get("stage") in full_routes:
+                if prioritize and _is_queued_waiting(it) and it.state.get("stage") in full_routes:
                     polled.add(it.item_id)
                     continue
                 if B.harden_needs_step(it, self.cfg):

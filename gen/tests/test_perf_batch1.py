@@ -80,6 +80,7 @@ def test_pipeline_short_circuits_queued_s5g_and_polls_live_jobs_first(tmp_path, 
     })
     P = Pipeline(cfg)
     ids = P.ingest([dict(doi=f"10.1/q-{i}", title=f"Paper {i}") for i in range(12)])
+    P.cfg["run"]["prioritize_live_polls"] = True
     # Item 0 is actively running a job; items 1..11 are queued waiting for an opus slot.
     live_id = ids[0]
     it0 = P.store.item(live_id)
