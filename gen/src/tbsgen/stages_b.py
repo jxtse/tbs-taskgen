@@ -328,7 +328,9 @@ def _reconcile_remote(P, it, rec, save):
         # launcher ended and no Harbor job ran: zero-model job settled, the stage schedules the next attempt
         if (rec.get("ledger_stage") or "S9") not in ("S4c", "S5G"):
             it.state["infra_backoff_until"] = time.time() + float(cfg["calib"].get("infra_backoff_s") or 600)
-        if it.state.get("status") != "paused":
+        if it.state.get("probe_migration_job_stage") == stage:
+            _after_ingest(P, it, rec, stage)
+        elif it.state.get("status") != "paused":
             it.state["status"] = "active"
             it.state.pop("reason", None)
         it.save()
@@ -1703,6 +1705,13 @@ def _after_ingest(P, it, rec, stage):
     if _remote_parked(it) and any(r.get("state") == "remote_unknown" and r.get("outcome") is None
                                   for r in _job_runs(P.cfg, it, stage)):
         return
+    if it.state.get("probe_migration_job_stage") == stage and any(
+            r.get("outcome") is None for r in _job_runs(P.cfg, it, stage)):
+        if it.state["status"] != "paused":
+            it.state["status"] = "waiting"
+            it.state.pop("reason", None)
+        it.save()
+        return
     finish = it.state.pop("pending_job_finish", None)
     migrating = it.state.pop("probe_migration_job_stage", None)
     parked = _remote_parked(it)
@@ -2135,6 +2144,8 @@ def poll_calibration(P, it):
                                     outcome=t.get("outcome"), result_type=t.get("result_type"))
                     except ValueError as e:
                         return dict(item=it.item_id, action="ingest_error", job=cur["job_name"], error=str(e)[:300])
+                if it.state.get("probe_migration_job_stage") == stage:
+                    _after_ingest(P, it, cur, stage)
                 return dict(item=it.item_id, action="reconciled", job=cur["job_name"], result=action)
             cur = next((r for r in live if not calib.remote_job(r, P.ledger)), None)
             if not paused or cur is None:

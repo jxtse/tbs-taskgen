@@ -386,3 +386,29 @@ def test_unpublished_regate_preserves_s8_repair(tmp_path, monkeypatch):
         stages_b.s8(P, it)
     assert it.state["repair_rounds"] == 1
 
+
+
+def _stale_gate(it):
+    write_json(it.p("thresholds.json"), {"thresholds": {}})
+    write_json(it.p("gates/attempt-1.json"), {"attempt": 1})
+    it.state["gates_attempt"] = 1
+    it.save()
+
+
+def test_regate_drains_entire_student_wave(tmp_path):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    _stale_gate(it)
+    assert P.step(it) == "ok"
+    for index, rec in enumerate(runs):
+        assert stages_b.job_stage(it) == "S9"
+        assert it.state["status"] == "waiting"
+        assert set(stages_b.running_jobs(P)) == {r["job_name"] for r in runs[index:]}
+        _finish(jobs, rec["job_name"], reward=1, cost=1)
+        assert P.step(it) == "ok"
+        it.load()
+    assert (it.state["stage"], it.state["status"]) == ("S6A_run", "active")
+    assert not stages_b.running_jobs(P)
+
