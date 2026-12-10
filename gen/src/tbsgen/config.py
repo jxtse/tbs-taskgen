@@ -400,6 +400,7 @@ DEFAULTS: dict[str, Any] = {
         # use up the stage infra retries and is retried after infra_backoff_s; the same error signature this
         # many consecutive times parks it as infra_repeat:<signature> instead of retrying forever.
         "infra_backoff_s": 600,
+        "no_model_retry_limit": 6,
         "infra_repeat_park": 2,
         "infra_repeat_park_transient": 3,
     },

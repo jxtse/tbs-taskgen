@@ -653,6 +653,9 @@ def _agent_stage(P, it, kind: str, instruction: str, need: list[str], timeout_s:
     if rec is not None and rec.get("state") == "finished" and rec.get("retry"):
         _account_refusal(P, it, kind, rec)      # idempotent: completes a refusal's accounting cut short by a crash
     if rec is None or (rec.get("state") == "finished" and rec.get("retry")):
+        if _no_model_limit(P, it, kind):
+            it.finish("parked", "s5g_no_model_retry_limit")
+            return None
         until = float(it.state.get("infra_backoff_until") or 0)
         if until > time.time():
             reason = f"{kind}:infra_backoff"
@@ -982,6 +985,10 @@ def _record_infra_signature(P, it, stage, rec):
     return None
 
 
+def _no_model_limit(P, it, stage):
+    return stage == "S5G" and len(_nostart(it, stage)) >= int(P.cfg["code"].get("no_model_retry_limit", 6))
+
+
 def _retry_agent_infra(P, it, stage, rec):
     """Retry a stage job whose agent or launcher failed before it delivered: at most twice for transient agent errors
     (API, timeout, non-zero exit), once for launcher_failed / no_result. A job that delivered complete outputs is used
@@ -998,17 +1005,19 @@ def _retry_agent_infra(P, it, stage, rec):
     rec["failure_class"], rec["error_signature"] = verdict.kind, verdict.signature
     rec["error_signature_short"] = verdict.short
     write_json(it.p(stage, "run.json"), rec)
+    if verdict.kind == failclass.NO_MODEL_CALL:
+        _record_nostart(it, stage, rec.get("job_name"))
     parked = _record_infra_signature(P, it, stage, rec)
     if parked:
         return "park", parked
     counter = f"{stage}:infra"
     if verdict.kind == failclass.NO_MODEL_CALL:
-        # zero-spend infra failure: no stage infra attempt, plain retry after a backoff (the lifetime of the
-        # failure is bounded by the repeat-signature rule above, not by the dropped-paper rule)
+        if _no_model_limit(P, it, stage):
+            return "park", "s5g_no_model_retry_limit"
+        # A pre-model failure uses no paid attempt. Bound retries separately and back off before relaunch.
         backoff = float(P.cfg["code"].get("infra_backoff_s") or 600)
         it.state["infra_backoff_until"] = time.time() + backoff
         it.state.pop("last_agent_infra_job", None)
-        _record_nostart(it, stage, rec.get("job_name"), save=False)   # nor an authoring_max_jobs job
     else:
         # A resumed step can see the same finished job after the counter was saved.
         if it.state.get("last_agent_infra_job") != rec["job_name"]:

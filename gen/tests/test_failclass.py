@@ -307,3 +307,14 @@ def test_pre_agent_text_counts_only_at_the_end_of_the_log(tmp_path):
     assert v.kind == failclass.MODEL_FAILED, v
     v = failclass.classify(tmp_path / "absent", {"job_dir": str(tmp_path / "absent")}, log_text=run + early)
     assert v.kind == failclass.NO_MODEL_CALL, v
+
+
+def test_s5g_alternating_no_model_limit(tmp_path, monkeypatch):
+    P, it = _item(tmp_path, monkeypatch, lambda *a, **kw: None)
+    for i in range(6):
+        signature = f"failure-{i % 2}"
+        verdict = failclass.Verdict(failclass.NO_MODEL_CALL, signature, signature)
+        monkeypatch.setattr(failclass, "classify", lambda *args: verdict)
+        rec = dict(outcome="agent_error", job_name=f"j{i}")
+        action, _ = stages_a._retry_agent_infra(P, it.load(), "S5G", rec)
+        assert action == ("park" if i == 5 else "retry")
