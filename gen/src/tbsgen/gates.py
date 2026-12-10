@@ -39,7 +39,7 @@ from .state import read_json
 from .statement import FILE_TOKEN, assumptions_stated, output_relative_path, statement_clean, threshold_format
 
 
-PROBE_POLICY_VERSION = "s7-probes-v2"   # v2 (2026-12-03): + grader_robust, separating_hidden
+PROBE_POLICY_VERSION = "s7-probes-v3"   # Runtime threshold identity and digest-bound public inputs.
 
 
 def current_probe_report(report):
@@ -324,8 +324,13 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         a["hash_tests"] == b["hash_tests"]
     det["determinism"] = dict(a={k: a[k] for k in ("rc", "hash_env", "hash_tests", "err")},
                               b={k: b[k] for k in ("rc", "hash_env", "hash_tests")})
+    if a["rc"] or b["rc"]:
+        return dict(attempt=attempt, probe_policy_version=PROBE_POLICY_VERSION, gates=g, details=det,
+                    blocking=["determinism"], nonblocking=[], ok=False)
+    det["public_digests"] = runner.public_digests(work / "detA/environment/data")
+    det["public_manifest"] = sorted(det["public_digests"])
     ok = dict(oracle=True, nop=True, naive=True, mid=True, exploit=True, exploit_valid=True, hidden_shift=True,
-              oracle_margin=True)
+              oracle_margin=True, runtime_thresholds=True)
     exploits = sorted(str(p.relative_to(task)) for p in (task / "baselines").glob("exploit_*.py"))
     hidden_names = {m["name"] for m in spec.get("metrics", []) if m.get("on") == "hidden"}
     if spec.get("form") == "PROG":
@@ -334,6 +339,7 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
     det["oracle_margin"] = {}
     det["seeds"] = {}
     mid_hidden_fail = None
+    expected = {(name, row.get("direction"), row["threshold"]) for name, row in thresholds.items()}
     for s in seeds:
         gen = work / "detA" if s == seeds[0] else work / f"gen{s}"
         if s != seeds[0]:
@@ -359,6 +365,13 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
             if s == seeds[0] and tag == "ref":
                 sd[tag]["verifier"] = {k: t[k] for k in ("out", "err", "metrics") if k in t}
         ref = sd["ref"]
+        for tag, arm in sd.items():
+            observed = {(m.get("name"), m.get("direction"), m.get("threshold"))
+                        for m in arm["metrics"] if not m.get("aux")}
+            if not observed <= expected or (tag == "ref" and observed != expected):
+                ok["runtime_thresholds"] = False
+                det.setdefault("runtime_thresholds", {}).setdefault(s, {})[tag] = dict(
+                    expected=sorted(expected, key=str), observed=sorted(observed, key=str))
         ok["oracle"] &= ref["passed"] and ref["solve_rc"] == 0
         ok["nop"] &= not sd["nop"]["passed"]
         ok["naive"] &= (not sd["naive"]["passed"]) and sd["naive"]["n_failed"] >= cfg["gates"]["naive_fail_min"]
@@ -553,4 +566,4 @@ def _blocking(cfg) -> set[str]:
     b = (set(cfg["gates"]["blocking"]) - OUTPUT_PROBES) | REVIEW_GATES
     if "oracle" in b:
         b.add("oracle_margin")
-    return b | {"nop", "naive", "mid", "exploit", "exploit_valid", "targeting_leak"}
+    return b | {"runtime_thresholds", "nop", "naive", "mid", "exploit", "exploit_valid", "targeting_leak"}

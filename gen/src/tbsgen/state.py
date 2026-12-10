@@ -23,8 +23,10 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -125,8 +127,14 @@ class Item:
                 yield
 
     def load(self) -> "Item":
-        self.state = read_json(self.p("state.json"))
-        if not self.state:
+        path = self.p("state.json")
+        try:
+            self.state = json.loads(path.read_text())
+            if not isinstance(self.state, dict) or not all(self.state.get(k) for k in ("stage", "status")):
+                raise ValueError("missing stage or status")
+        except ValueError as exc:
+            raise ValueError(f"invalid item state in {path}: {exc}") from exc
+        except FileNotFoundError:
             candidate = self.p("S1_candidate.json")
             self.state = dict(item_id=self.item_id, stage="S1", status="active", history=[], attempts={},
                               created=candidate.stat().st_mtime if candidate.exists() else 0.0)
@@ -207,9 +215,17 @@ class Store:
     def item(self, item_id: str) -> Item:
         return Item(self.root, item_id).load()
 
-    def items(self) -> list[Item]:
-        return [Item(self.root, d.name).load() for d in sorted((self.root / "items").iterdir())
-                if (d / "state.json").exists() or (d / "S1_candidate.json").exists()]
+    def items(self, *, invalid: list[Item] | None = None) -> list[Item]:
+        items = []
+        for directory in sorted((self.root / "items").iterdir()):
+            if (directory / "state.json").exists() or (directory / "S1_candidate.json").exists():
+                try:
+                    items.append(self.item(directory.name))
+                except ValueError as exc:
+                    if invalid is not None:
+                        invalid.append(Item(self.root, directory.name))
+                    logging.getLogger(__name__).warning("Skipping item %s: %s", directory.name, exc)
+        return items
 
     def event(self, kind: str, **data):
         with (self.root / "events.jsonl").open("a") as f:
@@ -217,4 +233,13 @@ class Store:
 
     def events(self) -> list[dict]:
         p = self.root / "events.jsonl"
-        return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+        events = []
+        if p.exists():
+            with p.open("rb") as stream:
+                for number, line in enumerate(stream, 1):
+                    if line.strip():
+                        try:
+                            events.append(json.loads(line))
+                        except (ValueError, UnicodeError) as exc:
+                            warnings.warn(f"{p}:{number}: {exc}", RuntimeWarning)
+        return events

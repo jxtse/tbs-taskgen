@@ -97,7 +97,7 @@ def test_ds4_medium_is_kept_with_review_off(tmp_path):
 
 
 # ------------------------------------------------------------------ 2 slot / ledger leak on a terminal finish
-def test_dropped_item_settles_its_launched_runs_and_frees_its_slots(tmp_path):
+def test_dropped_item_settles_its_launched_runs_and_frees_its_slots(tmp_path, monkeypatch):
     """A ds4 item dropped (item_usd_cap) while runs are out: every unsettled run is settled as abandoned, its
     job is stopped, and _occupied_slots no longer counts the item."""
     from tbsgen import stages_b
@@ -107,6 +107,7 @@ def test_dropped_item_settles_its_launched_runs_and_frees_its_slots(tmp_path):
     runs = _runs(P, iid)
     assert len(runs) == 4 and len(stages_b.running_jobs(P)) == 4
     assert all(r["state"] == "launched" and r["outcome"] is None for r in runs)
+    monkeypatch.setattr(calib, "session_alive", lambda *_: False)
     stages_b.finish_job_stage(P, P.store.item(iid).load(), "dropped", "item_usd_cap")
     it = P.store.item(iid)
     assert it.state["status"] == "dropped"
@@ -116,7 +117,7 @@ def test_dropped_item_settles_its_launched_runs_and_frees_its_slots(tmp_path):
     assert stages_b.running_jobs(P) == [] and stages_b._occupied_slots(P) == []
     assert _settled(P, iid) and all(st == "error" for _, st, _ in _settled(P, iid))
     kinds = {k for _, _, k in _settled(P, iid)}
-    assert kinds == {"abandoned"}
+    assert kinds == {"reservation"}
 
 
 def test_budget_pause_keeps_live_runs_and_the_watcher_drains_them(tmp_path):

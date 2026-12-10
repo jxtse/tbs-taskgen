@@ -25,7 +25,8 @@ from pathlib import Path
 from . import sandbox
 from .spec import valid_pins
 from .state import read_json
-from .runner import TEST_SH, metrics_helper_text, timing_budget
+from .runner import (TEST_SH, authored_test_files, copy_authored_tests, metrics_helper_text, plain_files,
+                     public_digests, timing_budget)
 
 TASK_TOML = """schema_version = "1.0"
 
@@ -138,6 +139,16 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
     Terminal-Bench-Science layout (official.py), so no second conversion is needed downstream."""
     from . import official
     target = out or item_dir / "pkg"
+    plain_files(gen0 / "environment")
+    plain_files(gen0 / "tests")
+    data = gen0 / "environment/data"
+    digests = public_digests(data)
+    generated = sorted(digests)
+    approved = sorted(provenance.get("public_manifest", generated))
+    approved_digests = provenance.get("public_digests", digests)
+    provenance = dict(provenance, public_manifest=approved, public_digests=approved_digests)
+    if generated != approved or digests != approved_digests:
+        raise ValueError("generated public files differ from the S7 manifest")
     if (cfg.get("package") or {}).get("layout") == "official":
         staging = item_dir / ".pkg-assemble"
         thresholds = (read_json(item_dir / "thresholds.json", {}) or {}).get("thresholds") or {}
@@ -146,10 +157,14 @@ def package(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dict,
             _assemble(cfg, item_dir, gen0, spec, provenance, staging)
             official.convert(staging, target, spec=spec, thresholds=thresholds, item_id=item_dir.name,
                              cfg=cfg, **source)
-            return target
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-    return _assemble(cfg, item_dir, gen0, spec, provenance, target)
+    else:
+        _assemble(cfg, item_dir, gen0, spec, provenance, target)
+    packaged = target / "environment/data"
+    if public_digests(packaged) != approved_digests:
+        raise ValueError("packaged public files differ from the approved manifest")
+    return target
 
 
 def _source_image(item_dir: Path, spec: dict) -> dict:
@@ -189,13 +204,12 @@ def _assemble(cfg: dict, item_dir: Path, gen0: Path, spec: dict, provenance: dic
     if out.exists():
         shutil.rmtree(out)
     (out / "environment").mkdir(parents=True)
-    shutil.copytree(gen0 / "environment" / "data", out / "environment" / "data")
+    shutil.copytree(gen0 / "environment" / "data", out / "environment" / "data", symlinks=True)
     (out / "tests").mkdir()
-    for path in _authored_test_files(task / "tests"):
-        shutil.copy(path, out / "tests" / path.name)
-    shutil.copytree(gen0 / "tests" / "truth", out / "tests" / "truth")
+    copy_authored_tests(task / "tests", out / "tests")
+    shutil.copytree(gen0 / "tests" / "truth", out / "tests" / "truth", symlinks=True)
     if any((gen0 / "tests" / "hidden").rglob("*")):
-        shutil.copytree(gen0 / "tests" / "hidden", out / "tests" / "hidden")
+        shutil.copytree(gen0 / "tests" / "hidden", out / "tests" / "hidden", symlinks=True)
     (out / "tests" / "_metrics.py").write_text(metrics_helper_text(cfg, spec, item_dir))
     (out / "tests" / "test.sh").write_text(TEST_SH)
     (out / "solution").mkdir()
@@ -471,12 +485,6 @@ def instruction_text(cfg: dict, spec: dict, text: str) -> str:
             "their own allowance). A run still going when the time is used up is stopped and scored as a failed run "
             "(missing or partial outputs). Make sure your program finishes well within this limit.\n" + TIME_NOTE_END
             + "\n")
-
-
-def _authored_test_files(tests: Path):
-    yield tests / "test_outputs.py"
-    if (tests / "measure.py").exists():
-        yield tests / "measure.py"
 
 
 def _timeout_calls(src: str) -> tuple[list, list[str]]:
@@ -864,8 +872,9 @@ def verifier_timeout_check(tests: Path, current: float, overhead: float, *, pack
     total = 0.0
     budget = current - overhead
     errors, unknown, invalid = [], [], []
-    paths = tests.glob("*.py") if packaged_helper is None else _authored_test_files(tests)
-    sources = ((p.name, p.read_text()) for p in sorted(paths) if p.is_file())
+    sources = ((str(p.relative_to(tests)), p.read_text()) for p in authored_test_files(tests) if p.suffix == ".py")
+    if packaged_helper is None and (tests / "_metrics.py").is_file():
+        packaged_helper = (tests / "_metrics.py").read_text()
     if packaged_helper is not None:
         sources = chain(sources, [("_metrics.py", packaged_helper)])
     for name, source in sources:
@@ -993,6 +1002,16 @@ def sandbox_pin_errors(cfg: dict, pins: list, image: str | None = None) -> list[
 
 def validate_pkg(pkg: Path, cfg: dict | None = None) -> dict:
     from . import official, official_ci
+    provenance = read_json(official.provenance_path(pkg), {})
+    approved = provenance.get("public_manifest")
+    if approved is not None:
+        try:
+            plain_files(pkg / "environment")
+            digests = public_digests(official.data_path(pkg))
+            if sorted(digests) != sorted(approved) or digests != provenance.get("public_digests", digests):
+                raise ValueError("files differ from the approved public manifest")
+        except (OSError, ValueError) as exc:
+            return dict(ok=False, missing=[], errors=[f"public manifest: {exc}"], warnings=[])
     if official.is_official(pkg):
         return _validate_official(pkg, cfg)
     provenance = read_json(pkg / "provenance.json", {})

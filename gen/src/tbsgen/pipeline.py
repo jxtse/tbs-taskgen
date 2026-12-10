@@ -24,7 +24,7 @@ from .state import STAGES, Store, read_json, write_json
 
 HANDLERS = {"S1": A.s1, "S2a": A.s2a, "S3b": A.s3b, "S3c": A.s3c, "S4c": A.s4c, "S5G": A.s5g, "S2": A.s2, "S3": A.s3, "S4": A.s4, "S5": A.s5, "S6I": A.s6i, "S6A": A.s6a, "S6A_run": A.s6a_run, "S6M": A.s6m,
             "S6B": A.s6b, "S6C": B.s6c, "S7": B.s7, "S8": B.s8, "PKG": B.pkg, "S9": B.s9, "S9R": B.s9r, "S10": B.s10}
-DEFAULT_RESUME_REASONS = ("budget:", "model:", "parked:probe_unreviewed", *B.FORMAL_REVIEW_REASONS)
+DEFAULT_RESUME_REASONS = ("budget:", "model:", "parked:probe_unreviewed", "s5g_no_model_retry_limit", *B.FORMAL_REVIEW_REASONS)
 AGENT_STAGES = ("S4c", "S5G")     # code-grounded Harbor agent jobs: the item waits while its job runs
 MODEL_STAGES = {"S5": "spec", "S6A": "gen", "S6M": "gen", "S6C": "tests", "S8": "repair"}
 # sub-stages that are not in state.STAGES (for `run --until`): S6A_run is part of S6A; S6M (a model call) comes
@@ -39,7 +39,7 @@ STAGE_GROUPS = {
     "code": {"S3b", "S3c"},
     "agent": set(AGENT_STAGES),
     "build": {"S6I"},
-    "sandbox": {"S6A_run", "S6B", "S6C", "S7", "S8", "PKG"},
+    "sandbox": {"S5", "S6A", "S6M", "S6A_run", "S6B", "S6C", "S7", "S8", "PKG"},
     "calib": {"S9", "S9R", "S10"},
     "harden": {"harden"},
 }
@@ -94,6 +94,8 @@ def stage_name_ids(value: str) -> list[str]:
         if not _known(name):
             raise ValueError(f"unknown stage or module: {name!r}")
         out.extend(sorted(registry.ids_of(name), key=registry.order_key))
+    if not out:
+        raise ValueError("empty stage filter")
     return out
 
 
@@ -186,8 +188,17 @@ class Pipeline:
     # ------------------------------------------------------------------ intake
     def ingest(self, candidates: list[dict]) -> list[str]:
         ids = []
+        existing = {}
+        if any(c.get("doi") for c in candidates):
+            for path in sorted((self.store.root / "items").glob("*/S1_candidate.json")):
+                candidate = read_json(path, {})
+                if candidate.get("doi"):
+                    canonical = intake.item_id_for(candidate)
+                    if canonical not in existing or path.parent.name == canonical:
+                        existing[canonical] = path.parent.name
         for c in candidates:
-            iid = intake.item_id_for(c)
+            canonical = intake.item_id_for(c)
+            iid = existing.get(canonical, canonical) if c.get("doi") else canonical
             it = self.store.item(iid)
             if not it.p("S1_candidate.json").exists() or not it.p("state.json").exists():
                 with it.operator_lock():
@@ -207,6 +218,9 @@ class Pipeline:
                 return "skipped"
             if B.legacy_report_id(it):
                 return self._step_with_budget(it)
+            if B.paused_jobs(self, it) or (B._remote_parked(it) and B.job_stage(it) in ("S9", "S9R")):
+                action = B.poll_calibration(self, it)
+                return "ok" if action and action["action"] != "ingest_error" else "skipped"
             if it.state["status"] not in ("active", "waiting") and not B.harden_needs_step(it, self.cfg):
                 return "skipped"
             if (it.state["status"] == "waiting" and B.job_stage(it) in ("S9", "S9R")
@@ -247,7 +261,10 @@ class Pipeline:
 
     def _migrate_probe_report(self, it):
         try:
-            return "ok" if B.migrate_probe_report(self, it) else None
+            result = B.migrate_probe_report(self, it)
+            if result == "skipped":
+                return "skipped"
+            return "ok" if result else None
         except Exception as exc:
             with B.item_lock(it):
                 it.load()
@@ -291,7 +308,8 @@ class Pipeline:
         if migrated:
             return migrated
         st = it.state["stage"]
-        role = MODEL_STAGES.get(st)
+        replay_repair = st == "S8" and it.state.get("environment_repair_pending")
+        role = None if replay_repair else MODEL_STAGES.get(st)
         alias = resolve_role(self.cfg, role) if role else None
         advisory = bool(it.state.get("prereview_pending")) and st in {"S7", "S8", "PKG"}
         stopped = False
@@ -309,7 +327,7 @@ class Pipeline:
                 prereview_flow.reject(it, "S8 repair model unavailable")
             elif B.harden_needs_step(it, self.cfg):
                 B.harden_step(self, it)         # finish an interrupted hardening start / revert first
-            elif not self._restore_task_image(it, st):
+            elif replay_repair or not self._restore_task_image(it, st):
                 if advisory:
                     try:
                         HANDLERS[st](self, it)
@@ -407,8 +425,14 @@ class Pipeline:
         if until is not None and until not in registry.ORDER:
             raise ValueError(f"unknown stage {until!r}")
         poll_calib = poll_calib or stages is not None
-        retry.sweep(self, only=only, stages=stages)   # re-activate whatever transient class is due
         last = _stage_pos(until) if until else None
+
+        def in_scope(it):
+            stage = it.state["stage"]
+            return ((not only or it.item_id in only) and (last is None or _stage_pos(stage) <= last)
+                    and (stages is None or stage in stages or ("harden" in stages and B._in_hardening(it))))
+
+        retry.sweep(self, only=only, stages=stages, selected=in_scope, until=until)
         steps = 0
         progress = True
         made_progress = False
@@ -429,13 +453,13 @@ class Pipeline:
         # A remote_unknown agent item is parked, so the loop would never look at it again.  Reconcile the ones
         # whose launcher has demonstrably ended before filtering (failclass / calib.remote_end_evidence).
         for it in self.store.items():
-            if only and it.item_id not in only:
+            if not in_scope(it):
                 continue
             if not (it.state.get("status") == "parked" and it.state.get("stage") in AGENT_STAGES
                     and str(it.state.get("reason") or "").startswith("remote_unknown: ")):
                 continue
             try:
-                made_progress |= bool(A.reconcile_parked_agent(self, it))
+                made_progress |= bool(A.reconcile_parked_agent(self, it, in_scope))
             except Exception as exc:  # noqa: BLE001 - a bad job dir must not stop the run
                 self.store.event("remote_unknown_reconcile_error", item=it.item_id,
                                  err=f"{type(exc).__name__}: {exc}")
@@ -443,12 +467,7 @@ class Pipeline:
         def runnable(it) -> bool:
             if it.item_id in skipped:
                 return False
-            if stages is not None and it.state["stage"] not in stages and not (
-                    "harden" in stages and B._in_hardening(it)):
-                return False
-            if only and it.item_id not in only:
-                return False
-            if last is not None and _stage_pos(it.state["stage"]) > last:
+            if not in_scope(it):
                 return False
             if it.state["status"] == "active" or B.legacy_report_id(it):
                 return True
@@ -461,8 +480,8 @@ class Pipeline:
             if it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                 return it.item_id not in polled and not A.relay_waiting(self.cfg, it)
             # S9 waiting with nothing running (prepared while allow_submit was off, or blocked): once per run
-            return it.item_id not in rewoken and (B.reschedulable(self.cfg, it, self) or
-                    (poll_calib and B.job_stage(it) in ("S9", "S9R") and it.state["status"] == "waiting"))
+            return it.item_id not in rewoken and (B.paused_jobs(self, it) or B.reschedulable(self.cfg, it, self) or
+                    (poll_calib and B.job_stage(it) in ("S9", "S9R") and (it.state["status"] == "waiting" or B._remote_parked(it))))
 
         while progress and steps < max_steps:
             progress = False
@@ -484,7 +503,7 @@ class Pipeline:
                     polled.add(it.item_id)
                 elif it.state["status"] == "waiting" and it.state["stage"] in AGENT_STAGES:
                     polled.add(it.item_id)
-                elif it.state["status"] == "waiting" and not B.legacy_report_id(it):
+                elif (it.state["status"] in ("waiting", "paused") or B._remote_parked(it)) and not B.legacy_report_id(it):
                     rewoken.add(it.item_id)
                 before = (it.state["stage"], it.state["status"], it.state.get("reason"))
                 r = self.step(it)
@@ -556,9 +575,13 @@ class Pipeline:
                 # an item the retry sweep gave up on: a human re-activates it at its stage (the class starts over)
                 probe_park = probe_park or (it.state["status"] == "parked"
                                             and str(it.state.get("reason", "")).startswith("auto_retry_exhausted:"))
-                if (it.state["status"] == "paused" or probe_park) and str(it.state.get("reason", "")).startswith(reasons_prefix):
+                no_model_park = it.state["status"] == "parked" and it.state.get("reason") == "s5g_no_model_retry_limit"
+                if (it.state["status"] == "paused" or probe_park or no_model_park) and str(it.state.get("reason", "")).startswith(reasons_prefix):
                     if not self.ledger.window_allows(hist[-1]):
                         continue
+                    if no_model_park:
+                        it.state["S5G_rerun"] = True
+                        it.state["s5g_no_model_offset"] = len(A._nostart(it, "S5G"))
                     it.state["stage"] = hist[-1].get("paused_stage", it.state["stage"])
                     it.state.setdefault("history", []).append(dict(stage=it.state["stage"], result="resume", ts=time.time()))
                     it.state.pop("reason", None)

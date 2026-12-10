@@ -400,6 +400,7 @@ DEFAULTS: dict[str, Any] = {
         # use up the stage infra retries and is retried after infra_backoff_s; the same error signature this
         # many consecutive times parks it as infra_repeat:<signature> instead of retrying forever.
         "infra_backoff_s": 600,
+        "no_model_retry_limit": 6,
         "infra_repeat_park": 2,
         "infra_repeat_park_transient": 3,
     },
@@ -688,7 +689,7 @@ DEFAULTS: dict[str, Any] = {
         # released Terminal-Bench-Science layout: separate verifier image, canary in every code file, official
         # task.toml metadata, README, answer material under authoring/; see official.py).  The official layout is
         # written directly, so no second format conversion is needed downstream.
-        "layout": "tbsgen",
+        "layout": "pipeline",
         # package.layout = "official" only: overrides of official.DEFAULTS (canary GUID, author block, closing
         # sentence, resources, taxonomy by item id or "<domain>/<field>", ...).
         "official": {},
@@ -732,12 +733,11 @@ def _merge(a: dict, b: dict) -> dict:
 def load_config(path: str | Path | None = None, overrides: dict | None = None) -> dict:
     cfg = copy.deepcopy(DEFAULTS)
     settings = {}
-    if path:
+    if path is not None:
         p = Path(path)
-        if p.exists():
-            settings = tomllib.loads(p.read_text())
-            cfg = _merge(cfg, settings)
-            cfg["config_path"] = str(p.resolve())
+        settings = tomllib.loads(p.read_text())
+        cfg = _merge(cfg, settings)
+        cfg["config_path"] = str(p.resolve())
     if overrides:
         cfg = _merge(cfg, overrides)
     # [concurrency] is documented in DEFAULTS but is only *in force* when the run's TOML (or an override) sets it:
@@ -755,6 +755,20 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         raise ValueError("review.release_models must be a list of model names")
     if "hosts" in cfg["fulltext"]["remote"]:
         raise ValueError("fetch.remote.hosts is unsupported: configure a single remote host with remote.host")
+    calib = cfg["calib"]
+    for key in ("ds4_student_runs", "ds4_teacher_runs", "ds4_medium_min"):
+        if type(calib[key]) is not int or calib[key] < 1:
+            raise ValueError(f"calib.{key} must be a positive integer")
+    if calib["ds4_medium_min"] > calib["ds4_student_runs"]:
+        raise ValueError("calib.ds4_medium_min exceeds ds4_student_runs")
+    from . import pools
+    if cfg["package"]["layout"] not in ("pipeline", "official"):
+        raise ValueError("package.layout must be pipeline or official")
+    concurrency = pools.config(cfg)
+    if concurrency:
+        for route, pool in concurrency["routes"].items():
+            if not isinstance(pool, str) or pool not in concurrency["pools"]:
+                raise ValueError(f"concurrency route {route} names unknown pool {pool!r}")
     validate_package_limits(cfg)
     return cfg
 

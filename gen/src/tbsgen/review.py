@@ -432,7 +432,7 @@ def build_task(cfg: dict, item_dir: Path, state: dict, rnd: int, out: Path | Non
     (out / "environment").mkdir(parents=True)
     env_src = official.data_path(pkg).parent
     from . import taskimage
-    prov = taskimage.package_identity(item_dir)
+    prov = None if official.is_official(pkg) else taskimage.package_identity(item_dir)
     if prov:
         alias = taskimage.harbor_tag(item_dir, prov["image_digest"])
         if not taskimage.check_tag(cfg, alias, prov["image_digest"]):

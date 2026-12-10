@@ -35,13 +35,15 @@ def _threshold_literals(src: str) -> list[str]:
 
 def review(task: Path, patch: dict[str, str], depgraph: dict) -> dict:
     reasons = []
-    existing = {str(p.relative_to(task)) for p in task.rglob("*") if p.is_file()}
-    new = sorted(set(patch) - existing)
-    if new:
-        reasons.append(f"new files: {new}")
-    for rel, body in patch.items():
-        if rel.startswith("_spec") or ".." in rel or rel.startswith("/"):
+    for rel in patch:
+        path = task / rel
+        if (not rel or rel.startswith(("_spec", "/")) or ".." in rel or "\x00" in rel
+                or path.absolute() != path.resolve()):
             reasons.append(f"forbidden path {rel}")
+        elif not path.is_file() or str(path.relative_to(task)) != rel:
+            reasons.append(f"new files: {[rel]}")
+    if reasons:
+        return dict(ok=False, reasons=reasons, files=sorted(patch), method="mechanical-v1 (cheap review 待定)")
     t = "tests/test_outputs.py"
     if t in patch and (task / t).exists():
         old = (task / t).read_text()

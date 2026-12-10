@@ -988,3 +988,83 @@ def test_prefer_tokens_needs_rates_and_nonzero_usage(tmp_path):
     prices = {"ds": {"in": 1.0, "out": 4.0, "prefer_tokens": True}}
     c = calib.trial_cost(t0, "ds", prices)                                    # all-zero usage
     assert c["cost_kind"] == "reported" and c["cost_usd"] == 3.0
+
+
+# --- an official package is prepared by the sandbox-template tool, which rewrites its build definitions -----------
+def _template_hook(tmp_path, context_sha):
+    """A prepare hook that copies pkg/ and rewrites tests/Dockerfile the way sandbox_templates.prepare_one does:
+    FROM becomes the envd image the tool registered for the verifier template."""
+    s = tmp_path / "template-prep.sh"
+    s.write_text("""#!/bin/bash
+set -eu
+mkdir -p "$2"
+cp -r "$1"/. "$2"/
+python3 - "$2" <<'HOOK'
+import hashlib, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+image = "acr.example/tbsprod-envd-0123456789abcdef-20261210"
+with (root / "task.toml").open("a") as f:
+    print('[verifier.environment]', f'docker_image = "{image}"', 'cpus = 2', 'memory_mb = 4096', sep=chr(10), file=f)
+stub = chr(10).join(["# canary", "FROM " + image, "WORKDIR /tests", "# Sandbox template: 2 CPU, 4096 MB", ""])
+(root / "tests/Dockerfile").write_text(stub)
+binding = dict(context_sha256="%s", built_image="acr.example/base@sha256:" + "1"*64,
+               template_id="template-verifier", registered_image=image,
+               stub_sha256=hashlib.sha256(stub.encode()).hexdigest())
+(root / "verifier-template.json").write_text(json.dumps(binding))
+HOOK
+""" % context_sha)
+    s.chmod(0o755)
+    return f"{s} {{pkg}} {{out}} {{item_id}}"
+
+
+def test_official_package_prepared_with_rewritten_build_definition_is_accepted(tmp_path):
+    """The template tool points tests/Dockerfile at the image it registered; S9 compared that file byte for byte and
+    blocked every official item with 'prepared ... differs from the source package'."""
+    root = tmp_path / "prepared"
+    P, [iid], _, _ = _env(tmp_path, prepared_tasks_dir=str(root))
+    it = P.store.item(iid)
+    (it.p("pkg/tests")).mkdir()
+    (it.p("pkg/tests/Dockerfile")).write_text("# canary\nFROM python:3.11.11-slim-bookworm@sha256:" + "0" * 64 +
+                                              "\nCOPY . /tests/\nADD data.tar /app/\nWORKDIR /tests\n")
+    (it.p("pkg/tests/test_outputs.py")).write_text("assert True\n")
+    (it.p("pkg/task.toml")).write_text('[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 600.0\n')
+    import hashlib
+    tests = it.p("pkg/tests")
+    (tests / "data.tar").write_bytes(b"archive")
+    digest = hashlib.sha256()
+    for path in sorted(tests.iterdir()):
+        path.chmod(0o644)
+        digest.update(path.name.encode() + b"\0F644\0" + hashlib.sha256(path.read_bytes()).digest())
+    P.cfg["calib"]["prepare_command"] = _template_hook(tmp_path, digest.hexdigest())
+    r = calib.ensure_prepared(P.cfg, it.dir)
+    assert r["ok"], r.get("error")
+    assert (root / iid / "tests/Dockerfile").read_text().startswith("# canary\nFROM acr.example/")
+    # the rewrite is the preparation's own doing: the prepared copy is reused, not rebuilt
+    assert calib.ensure_prepared(P.cfg, it.dir)["reused"]
+    binding = r["verifier_template"]
+    out = root / iid
+    recipe = out / "tests/Dockerfile"
+    stub = recipe.read_text()
+    for invalid in (stub + "RUN true\n", stub.replace("# canary\n", ""),
+                    stub.replace("FROM acr.example", "FROM other.example"),
+                    stub.replace("2 CPU", "3 CPU"), stub.replace("WORKDIR", "COPY")):
+        recipe.write_text(invalid)
+        assert not calib._inputs_match(it.p("pkg"), out,
+                                       dict(binding, stub_sha256=hashlib.sha256(invalid.encode()).hexdigest()))
+    recipe.write_text(stub)
+    source_recipe = tests / "Dockerfile"
+    original = source_recipe.read_text()
+    source_recipe.write_text(original.replace("ADD data.tar /app/\n", ""))
+    assert not calib._inputs_match(it.p("pkg"), out, binding)
+    source_recipe.write_text(original)
+    for path in (tests / "data.tar", out / "tests/data.tar"):
+        path.write_bytes(b"different archive")
+    assert not calib._inputs_match(it.p("pkg"), out, binding)
+    # everything else in tests/ is still compared
+    (it.p("pkg/tests/test_outputs.py")).write_text("assert False\n")
+    assert calib.stale_prepared(P.cfg, it.dir, "glm", 1)
+    # and a package in the pipeline layout keeps the old strict comparison
+    (it.p("pkg/task.toml")).write_text('[verifier]\ntimeout_sec = 600.0\n')
+    (it.p("pkg/tests/test_outputs.py")).write_text("assert True\n")
+    assert not calib.ensure_prepared(P.cfg, it.dir, force=True)["ok"]

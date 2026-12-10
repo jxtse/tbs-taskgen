@@ -385,7 +385,7 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
     # attempts that already ended with this very normalised reason again (a counter reset by a stage change
     # starts over): the same failure coming back max_attempts times is deterministic, not worth the rest of the budget
     same = int(counter.get("same") or 0) + 1 if counter.get("last_norm") == norm else 0
-    if n >= policy.max_attempts or same >= policy.max_attempts:
+    if n >= policy.max_attempts:
         return _park_exhausted(P, it, policy, reason, n, now, dry_run)
     next_at = float(counter.get("next_at") or 0)
     if not next_at:                     # first sight: record it and wait the first backoff
@@ -398,7 +398,10 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
         return entry
     if now < next_at:
         return None
-    if policy.cost == PAID:
+    admission = dict(stage=stage, cls=policy.name, attempt=n + 1, reason=reason,
+                     history=len(st.get("history") or []), next_at=next_at)
+    already_debited = book.get("pending_debits", {}).get(it.item_id) == admission
+    if policy.cost == PAID and not already_debited:
         cap = int((cfg.get("retry") or {}).get("max_paid_per_day", 50))
         if _paid_used(book, today(now)) >= cap:
             return dict(item=it.item_id, cls=policy.name, action="paid_cap", attempt=n + 1, reason=reason,
@@ -408,15 +411,20 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
                     applied=False, stage=stage, next_at=now)
     if _job_running(P, it):
         return None
+    if policy.cost == PAID and not already_debited:
+        day = today(now)
+        debited = dict(book, paid_day=day, paid_count=_paid_used(book, day) + 1,
+                       pending_debits={**book.get("pending_debits", {}), it.item_id: admission})
+        write_json(_book_path(P.store.root), debited)
+        book.update(debited)
     out = _apply(P, it, policy, now, reason, n + 1, norm, same, counter)
     if policy.cost == PAID:
-        book["paid_day"] = today(now)
-        book["paid_count"] = _paid_used(book, today(now)) + 1
+        book["pending_debits"].pop(it.item_id)
     return out
 
 
 def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | None = None,
-          force: bool = False, stages: set[str] | None = None) -> list[dict]:
+          force: bool = False, stages: set[str] | None = None, selected=None, until=None) -> list[dict]:
     """One pass over the items: retry whatever class is due.
 
     Called by Pipeline.run at most once per ``retry.sweep_interval_s`` (``force`` bypasses that, as
@@ -435,6 +443,8 @@ def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | 
             return []                   # another worker is sweeping; the next pass sees the same items
         book = _book(P.store.root)
         key = ",".join(sorted(stages)) if stages else "*"
+        if until:
+            key += f":until={until}"
         last = (book.get("sweeps") or {}).get(key)
         interval = float(rc.get("sweep_interval_s", 300) or 0)
         # the interval paces full passes; an --only pass looks at a few named items and neither waits for nor
@@ -443,6 +453,8 @@ def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | 
             return []
 
         def in_scope(it) -> bool:
+            if selected is not None:
+                return selected(it)
             if stages is None:
                 return True
             return it.state.get("stage") in stages or (

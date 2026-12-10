@@ -38,8 +38,9 @@ from pathlib import Path
 
 from . import official, taskimage
 from .package import agent_hours, task_cpus, task_memory_mb
+from .runner import public_digests
 from .state import item_lock, read_json, write_json
-from .taskhash import pkg_sha
+from .taskhash import context_sha256, pkg_sha
 
 INFRA_EXC = {"NetworkConnectionError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError", "CancelledError",
              "UnknownApiError", "RateLimitError", "AgentInstallError"}
@@ -214,7 +215,9 @@ def ds4_infra_park(runs: list[dict], cfg: dict) -> str | None:
     streak_waves: list[list[dict]] = []
     for w in sorted(waves, reverse=True):
         group = [r for r in waves[w] if _attempted(r)]
-        if not group or any(r["outcome"] != "infra" for r in group):
+        if not group or any(r.get("outcome") is None for r in group):
+            continue
+        if any(r["outcome"] != "infra" for r in group):
             break                       # not an all-infra wave: the streak of failed launches ends here
         streak_waves.append(group)
     if len(streak_waves) > c["infra_retries"]:
@@ -332,9 +335,9 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     ready = _ds4_ready(cnt)
     # An infra park of the current wave decides nothing when the decisive runs already fix the label: a passing
     # student among four failed launches still makes the item easy, and one live run may still change the count.
-    park = None if ready or pend else ds4_infra_park(runs, cfg)
+    park = None if ready else ds4_infra_park(runs, cfg)
     if park:
-        return "label", park, 0
+        return ("wait", None, 0) if pend else ("label", park, 0)
     if len(cnt["glm"]) < cnt["n_s"]:
         k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
         return ("run", "glm", k) if k > 0 else ("wait", None, 0)
@@ -378,6 +381,15 @@ def ds4_flags(runs: list[dict], cfg: dict, label: str) -> list[str]:
         cnt = ds4_counts(runs, cfg)
     except _Park:
         return []
+    return _ds4_flags(cnt, label)
+
+
+def ds4_summary(cnt: dict, cfg: dict, label: str) -> dict:
+    return dict(ds_pass=cnt["ds_pass"], ds_n=len(cnt["glm"]), opus_pass=cnt["opus_pass"],
+                opus_n=len(cnt["tea"]), policy=policy_tag(cfg), flags=_ds4_flags(cnt, label))
+
+
+def _ds4_flags(cnt, label):
     flags = []
     if label == "medium" and cnt["tea"] and not cnt["opus_pass"]:
         flags.append(f"opus_0of{len(cnt['tea'])}")
@@ -450,6 +462,15 @@ def _prepared_inputs(root: Path) -> dict:
     if timeout is not None and type(timeout) not in (int, float):
         raise ValueError("invalid [verifier].timeout_sec")
     contents = {"verifier.timeout_sec": timeout}
+    data = official.data_path(root)
+    if data.parent.is_symlink():
+        raise ValueError("cannot verify a linked environment")
+    digests = public_digests(data) if data.exists() or data.is_symlink() else {}
+    provenance = read_json(official.provenance_path(root), {}) or {}
+    if (digests != provenance.get("public_digests", digests)
+            or sorted(digests) != sorted(provenance.get("public_manifest", digests))):
+        raise ValueError("public data differs from the source manifest")
+    contents["public_digests"] = digests
     for name in ("instruction.md", "tests", "solution"):
         base = root / name
         for path in (base, *base.rglob("*")):
@@ -466,6 +487,46 @@ def _prepared_inputs(root: Path) -> dict:
     return contents
 
 
+def _inputs_match(pkg: Path, out: Path, binding: dict) -> bool:
+    source, copied = _prepared_inputs(pkg), _prepared_inputs(out)
+    if not official.is_official(pkg):
+        return source == copied
+    if not official.is_official(out):
+        return False
+    with (out / "task.toml").open("rb") as stream:
+        env = tomllib.load(stream)["verifier"].get("environment", {})
+    if not isinstance(env, dict) or not isinstance(binding, dict):
+        return False
+    if not binding:
+        with (pkg / "task.toml").open("rb") as stream:
+            original = tomllib.load(stream)["verifier"].get("environment", {})
+        return source == copied and original == env
+
+    recipe = Path("tests/Dockerfile")
+    stub = (out / recipe).read_bytes().decode()
+    image = binding.get("registered_image")
+    if (not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/@:-]*", image)
+            or env.get("docker_image") != image
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[a-f0-9]{64}", str(binding.get("built_image")))
+            or not isinstance(binding.get("template_id"), str) or not binding["template_id"]
+            or binding.get("context_sha256") != context_sha256(pkg / "tests", official_build=True)
+            or binding.get("stub_sha256") != copied[recipe].hex()):
+        return False
+    comments = []
+    for line in (pkg / recipe).read_text().splitlines():
+        if not line.startswith("#"):
+            break
+        comments.append(line + "\n")
+    prefix = "".join(comments) + f"FROM {image}\n"
+    resources = f"# Sandbox template: {env.get('cpus')} CPU, {env.get('memory_mb')} MB"
+    if (type(env.get("cpus")) not in (int, float) or type(env.get("memory_mb")) is not int
+            or not re.fullmatch(re.escape(prefix) + r"(?:WORKDIR [^\s\r\n][^\r\n]*\n)?"
+                                + re.escape(resources) + r"(?:, revision [1-9][0-9]*)?\n", stub)):
+        return False
+    del source[recipe], copied[recipe]
+    return source == copied
+
+
 def _prepared_matches(receipt: dict, out: Path, pkg: Path, recp: Path) -> bool:
     """The caller checks the source hash and OCI receipt. Upgrade a matching pre-hash receipt in place."""
     if not (receipt.get("ok") and receipt.get("out") == str(out) and (out / "task.toml").is_file()):
@@ -474,7 +535,7 @@ def _prepared_matches(receipt: dict, out: Path, pkg: Path, recp: Path) -> bool:
         digest = pkg_sha(out)
         if "prepared_sha" in receipt and receipt["prepared_sha"] != digest:
             return False
-        if _prepared_inputs(pkg) != _prepared_inputs(out):
+        if not _inputs_match(pkg, out, receipt.get("verifier_template", {})):
             return False
     except (OSError, ValueError):
         return False
@@ -508,11 +569,12 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
     sha = pkg_sha(pkg)
     recp = item_dir / "calib" / f"prepare-{who}.json" if who != "glm" else item_dir / "calib" / "prepare.json"
     prev = _prepare_receipt(recp)
-    image = taskimage.package_identity(item_dir)
+    image = None if official.is_official(pkg) else taskimage.package_identity(item_dir)
     if prev.get("pkg_sha") == sha and prev.get("out") == str(out) and not force:
         if (not image or _push_matches(item_dir, prev)) and _prepared_matches(prev, out, pkg, recp):
             return dict(prev, reused=True)
-        if not prev.get("ok"):
+        if not prev.get("ok") and not (official.is_official(pkg) and prev.get("rc") == 0
+                                       and "verifier_receipt_version" not in prev):
             return dict(prev, reused=True)          # same pkg failed before: needs `tbsgen calib prepare`
     vals = dict(item_id=item_dir.name, pkg=str(pkg.resolve()), out=str(out), who=who)
     line = cmd.format(**{k: shlex.quote(v) for k, v in vals.items()})
@@ -525,7 +587,7 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
         env.pop(key, None)
     t0 = time.time()
     try:
-        if image and not official.is_official(pkg):
+        if image:
             # a package in the pipeline layout reuses the verified image's OCI base; an official package is
             # self-contained (public base + pinned stack), so there is nothing to publish
             env["TBSGEN_PKG_SHA"] = sha
@@ -540,7 +602,8 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
     if ok:
         try:
             prepared_sha = pkg_sha(out)
-            if _prepared_inputs(pkg) != _prepared_inputs(out):
+            binding = _prepare_receipt(out / "verifier-template.json") if official.is_official(pkg) else {}
+            if not _inputs_match(pkg, out, binding):
                 ok, err = False, ("prepared verifier.timeout_sec, instruction.md, tests/ or solution/ "
                                   "differs from the source package")
         except (OSError, ValueError) as exc:
@@ -550,8 +613,12 @@ def ensure_prepared(cfg: dict, item_dir: Path, who: str = "glm", force: bool = F
         err = f"exit {rc}" + ("" if (out / "task.toml").exists() else f"; no {out}/task.toml") + f": {tail}"
     res = dict(ok=ok, pkg_sha=sha, out=str(out), rc=rc, error=err, sec=round(time.time() - t0, 1), ts=time.time(),
                log=str(log))
+    if official.is_official(pkg):
+        res["verifier_receipt_version"] = 1
     if ok:
         res["prepared_sha"] = prepared_sha
+        if binding:
+            res["verifier_template"] = binding
     if ok and image:
         res["published_digest"] = env.get("TBSGEN_IMAGE_DIGEST")
         if not _push_matches(item_dir, res):
@@ -699,6 +766,13 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
                outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
+    if rec["policy"] == "ds4":
+        copied = Path(rec["task"]).resolve() != (item_dir / "pkg").resolve()
+        why = stale_prepared(cfg, item_dir, who, epoch) if copied else None
+        if why:
+            rec["blocked"] = why
+        else:
+            rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     if cfg.get("config_path"):
         rec["config_path"] = cfg["config_path"]
     if _unprepared(cfg, who, rec["task"]):
@@ -740,6 +814,13 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
     prev = _prepare_receipt(recp)
     if (not epoch and not image and not cfg["calib"].get("prepare_command") and not recp.exists()
             and not read_json(item_dir / "state.json", {}).get("require_prepared_receipt")):
+        if policy(cfg) == "ds4":
+            try:
+                matches = (out / "task.toml").is_file() and context_sha256(pkg) == context_sha256(out)
+            except (ValueError, OSError) as exc:
+                return f"cannot verify manual prepared DS4 task: {exc}"
+            if not matches:
+                return "manual prepared DS4 task differs from the current package"
         return None
     if image and not _push_matches(item_dir, prev):
         return "prepared task has no matching verified OCI digest; run calib prepare"
@@ -765,6 +846,8 @@ def bind_launch_task(cfg, item_dir, rec, conf):
         tasks[0]["path"] = str(current)
         write_json(Path(rec["config"]), conf)
     rec["task"] = str(current)
+    if rec.get("policy") == "ds4" and not rec.get("pkg_sha"):
+        rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     return None
 
 
@@ -863,8 +946,14 @@ def job_started(rec: dict) -> bool:
             or bool(rec.get("log") and Path(rec["log"]).exists()))
 
 
-def pending_launcher(rec: dict, ledger=None) -> bool:
-    return rec.get("outcome") is None and (rec.get("state", "launched") == "launched" or remote_job(rec, ledger))
+def _attempted_local_reservation(rec):
+    return rec.get("state") == "reserved" and bool(rec.get("launch_attempted"))
+
+
+def pending_launcher(rec: dict, ledger=None, *, include_attempted=False) -> bool:
+    return rec.get("outcome") is None and (rec.get("state", "launched") == "launched"
+                                           or include_attempted and _attempted_local_reservation(rec)
+                                           or remote_job(rec, ledger))
 
 
 def check_job_identity(jd, rec, *, review=False, marker=None, partial=False):
@@ -1369,7 +1458,7 @@ def launcher_failed(rec: dict, c: dict | None = None) -> str | None:
     tmux session vanished without an exit status and without a job."""
     if remote_job(rec):
         return None  # reconcile_remote owns the remote launcher's exit protocol
-    if rec.get("state") != "launched":
+    if rec.get("state") != "launched" and not _attempted_local_reservation(rec):
         return None
     ex = Path(rec.get("log", "") + ".exit")
     if ex.exists():
@@ -1377,7 +1466,9 @@ def launcher_failed(rec: dict, c: dict | None = None) -> str | None:
             tail = Path(rec["log"]).read_text(errors="replace")[-300:] if Path(rec["log"]).exists() else ""
             return f"launcher exit {ex.read_text().strip()} without a job: {tail}"
     elif c is not None and not job_started(rec):
-        if rec.get("launch_permit"):
+        if _attempted_local_reservation(rec):
+            failed = launch_evidence(c, rec) is False
+        elif rec.get("launch_permit"):
             failed = revoke_lost_session(c, rec)
         elif rec.get("launch_attempted"):
             failed = launch_evidence(c, rec) is False
@@ -1434,7 +1525,7 @@ def launcher_died(rec: dict, c: dict | None = None) -> bool:
     and either the launcher exited (its .exit file, written after Harbor returns) or its tmux session is gone
     without an .exit (killed / reboot).  .exit and finished_at are re-read after the session check, so a job
     ending meanwhile is not taken for a dead one."""
-    if rec.get("state") != "launched" or remote_job(rec):
+    if remote_job(rec) or (rec.get("state") != "launched" and not _attempted_local_reservation(rec)):
         return False
     jr = Path(rec["job_dir"]) / "result.json"
     ex = Path(rec.get("log", "") + ".exit")
@@ -1580,12 +1671,17 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
     if not f.exists():
         return None, None
     for line in reversed(f.read_text(errors="replace").splitlines()):
-        if '"type":"result"' in line:
+        if '"type"' in line:
             try:
                 o = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            return o.get("api_error_status"), (o.get("result") or "")[:200]
+            if not isinstance(o, dict) or o.get("type") != "result":
+                continue
+            message = (o.get("result") or "")[:200]
+            marked = (o.get("is_error") or str(o.get("subtype", "")).startswith("error")
+                      or re.match(r"^\s*(?:API\s*Error\b|rate[ _-]?limit exceeded\b)", message, re.I))
+            return o.get("api_error_status"), message if marked else None
     return None, None
 
 
@@ -1604,15 +1700,15 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
                        datetime.fromisoformat(a["started_at"].replace("Z", "+00:00"))).total_seconds() / 60
     except Exception:  # noqa: BLE001
         pass
+    quota = bool(msg and re.search(r"额度|quota|429|rate[ _-]?limit", msg, re.I))
     if reward is not None and float(reward) >= 1.0:
         outcome = "pass"
-    elif exc in INFRA_EXC or (status in (401, 402, 403, 429, 529)):
+    elif exc in INFRA_EXC or quota or status in (401, 402, 403, 429) or (isinstance(status, int) and 500 <= status < 600):
         outcome = "infra"
     elif reward is None:
         outcome = "infra"
     else:
         outcome = "fail"
-    quota = bool(msg and re.search(r"额度|quota|429", msg))
     deliv = delivered(trial, required=require_metrics and _s9_requires_metrics(r))
     c = trial_cost(trial, model, prices or {}, r)
     return dict(trial=trial.name, outcome=outcome, result_type=result_type(outcome, exc, deliv), delivered=deliv,
@@ -1625,6 +1721,36 @@ def collect(job_dir: Path, model: str | None = None, prices: dict | None = None,
     if trial_dirs is None:
         trial_dirs = sorted(p.parent for p in Path(job_dir).glob("*/result.json"))
     return [classify_trial(t, model, prices, require_metrics=require_metrics) for t in trial_dirs]
+
+
+def final_trial(job_dir: Path, trials: list[dict], *, duration_matters=True) -> dict:
+    """Harbor retries run serially. Use the recorded attempt start time across retained trials."""
+    if len(trials) == 1:
+        return trials[0]
+    from datetime import datetime
+    attempts = []
+    for trial in trials:
+        result = read_json(job_dir / trial["trial"] / "result.json", {})
+        started = result.get("started_at") or (result.get("agent_execution") or {}).get("started_at")
+        try:
+            if not isinstance(started, str):
+                raise ValueError("missing start time")
+            timestamp = datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError, OSError):
+            # Older Harbor artifacts can lack chronology. Only use them if every
+            # possible choice agrees on the outcome the planner consumes.
+            final = trials
+            break
+        attempts.append((timestamp, trial))
+    else:
+        latest = max(time for time, _ in attempts)
+        final = [trial for time, trial in attempts if time == latest]
+    # Older results can share a timestamp. Preserve their original order when the
+    # choice cannot affect the calibration decision (including timeout handling).
+    decisions = {(r["outcome"], r["result_type"], r["minutes"] if duration_matters else None) for r in final}
+    if len(decisions) != 1:
+        return dict(outcome="infra", result_type="ambiguous_retry", minutes=None)
+    return final[0]
 
 
 def job_cost(trials: list[dict]) -> tuple[float | None, str, dict | None]:

@@ -524,3 +524,206 @@ def test_review_image_of_an_official_package_has_the_verifier_runner(tmp_path):
     assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
     vreq = (item / "pkg/tests/requirements-verifier.txt").read_text()
     assert "pytest==" in vreq and "pytest-json-ctrf==" in vreq
+
+
+# --- A package built as items/<id>/pkg names itself after the item, not `pkg` ------------------------------------
+def test_official_package_built_into_pkg_is_named_after_the_item(tmp_path):
+    """`package.package(layout="official")` writes into items/<id>/pkg, and official.convert used dst.name as the
+    slug, so a production official package declared name = "terminal-bench-science/pkg" and README "# pkg"."""
+    item = tmp_path / "items" / "doi-4b8fa1e92f929e05"
+    item.mkdir(parents=True)
+    build_package(item / "assembled")
+    gen0 = tmp_path / "gen0"
+    for rel in ("environment/data/series.csv", "tests/truth/params.csv", "tests/hidden/s1/trace.txt"):
+        (gen0 / rel).parent.mkdir(parents=True, exist_ok=True)
+        (gen0 / rel).write_text((item / "assembled" / rel).read_text())
+    for rel in ("task/tests/test_outputs.py", "task/tests/measure.py", "task/instruction.md"):
+        (item / rel).parent.mkdir(parents=True, exist_ok=True)
+    (item / "task/tests/test_outputs.py").write_text(TEST_OUTPUTS)
+    (item / "task/tests/measure.py").write_text((FIX / "tests" / "measure.py").read_text())
+    (item / "task/solution").mkdir(parents=True)
+    (item / "task/solution/solve.py").write_text((FIX / "solution" / "solve.py").read_text())
+    (item / "task/instruction.md").write_text(INSTRUCTION)
+    (item / "_spec").mkdir()
+    (item / "_spec/spec.json").write_text(json.dumps(SPEC))
+    (item / "thresholds.json").write_text(json.dumps(dict(status="ok", thresholds=THRESHOLDS)))
+    shutil.rmtree(item / "assembled")
+
+    cfg = load_config(None, {"package": {"layout": "official"}, "run": {"root": str(tmp_path)}})
+    out = package.package(cfg, item, gen0, dict(SPEC), dict(item_id=item.name))
+    assert out == item / "pkg"
+    name = tomllib.loads((out / "task.toml").read_text())["task"]["name"]
+    assert name == f"terminal-bench-science/{item.name}", name
+    assert name.endswith(item.name) and not name.endswith("/pkg")
+    assert (out / "README.md").read_text().splitlines()[3] == f"# {item.name}"
+    assert out.name in official.PACKAGING_DIRS                       # the checks know the folder name is not a slug
+    assert official.readme_header(out) == (out / "README.md").read_text().split("<!-- END MANAGED HEADER -->")[0] \
+        + "<!-- END MANAGED HEADER -->\n"
+    result = package.validate_pkg(out, cfg)
+    assert result["ok"], result["errors"]
+    assert result["layout"] == "official"
+    # the slug is the tool's own validator's idea of a slug: kebab-case, at most three tokens
+    assert not official_ci.check_task_slug(out / item.name)
+
+
+def test_released_folder_is_still_checked_against_its_own_name(tmp_path):
+    """In the released tree the folder IS the slug: the check keeps reporting a folder that disagrees with the name."""
+    out = converted(tmp_path)
+    assert official.validation_slug(out) == out.name
+    renamed = tmp_path / "some-other-name"
+    shutil.copytree(out, renamed)
+    assert any(f.startswith("check-task-fields:") for f in official_ci.check(renamed))
+
+
+@pytest.fixture
+def authored_official_item(tmp_path):
+    item = tmp_path / "items/item"
+    src = build_package(tmp_path / "src")
+    identity = dict(image_kind="task", image_tag="tbsgen-task:test", image_digest="sha256:" + "a" * 64,
+                    image_manifest="sha256:" + "b" * 64)
+    prov = src / "provenance.json"
+    prov.write_text(json.dumps(dict(read_json(prov), **identity)))
+    official.convert(src, item / "pkg", spec=dict(SPEC), thresholds=THRESHOLDS, item_id=item.name)
+    state = dict(item_id=item.name, stage="S9R", status="active", history=[], **identity)
+    (item / "state.json").write_text(json.dumps(state))
+    return item
+
+
+def test_official_prepare_reuses_authored_receipt(authored_official_item, tmp_path):
+    from tbsgen import calib
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    cfg = dict(calib=dict(prepared_tasks_dir=str(prepared), prepare_command="cp -r {pkg} {out}"))
+    receipt = calib.ensure_prepared(cfg, authored_official_item)
+    assert receipt["ok"], receipt["error"]
+    assert "published_digest" not in receipt
+    assert calib.ensure_prepared(cfg, authored_official_item) == dict(receipt, reused=True)
+
+
+def test_official_review_uses_authored_package_environment(authored_official_item, monkeypatch):
+    from tbsgen import review, taskimage
+    item = authored_official_item
+    state = read_json(item / "state.json")
+
+    def unexpected_check(*args):
+        pytest.fail("official review checked the old S6I alias")
+
+    monkeypatch.setattr(taskimage, "check_tag", unexpected_check)
+    task = review.build_task(dict(review={}), item, state, 1)
+    recipe = (task / "environment/Dockerfile").read_text()
+    assert recipe.startswith((item / "pkg/environment/Dockerfile").read_text().rstrip() + "\n")
+    assert f"FROM {taskimage.harbor_tag(item, state['image_digest'])}" not in recipe
+    assert "--no-deps -r /tmp/requirements-verifier.txt" in recipe
+    assert "ADD review/pkg/tests/hidden.tar /tests/hidden/" in recipe
+
+
+@pytest.mark.parametrize("location", ["environment", "task_recipe"])
+@pytest.mark.parametrize("step", ["FROM python:3.11-slim", "COPY --chown=0 --from=builder /wheel /wheel"])
+def test_convert_rejects_multi_stage_recipe(tmp_path, location, step):
+    src = build_package(tmp_path / "src")
+    recipe = f"FROM python:3.11-slim AS builder\n{step}\nRUN true\n"
+    task_recipe = None
+    if location == "environment":
+        (src / "environment/Dockerfile").write_text(recipe)
+    else:
+        task_recipe = recipe
+    dst = tmp_path / "out"
+    with pytest.raises(ValueError, match="^multi-stage task recipe is not supported by the official converter$"):
+        official.convert(src, dst, task_recipe=task_recipe)
+    assert not dst.exists()
+
+
+def test_check_task_slug_uses_the_declared_slug_of_a_packaging_folder(tmp_path):
+    """A package still under items/<id>/pkg is checked by the slug it declares, not by the folder name `pkg`."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "task.toml").write_text('[task]\nname = "terminal-bench-science/a-b-c-d"\n')
+    assert official_ci.check_task_slug(pkg) == ["slug has 4 hyphen-separated tokens (max 3)"]
+    (pkg / "task.toml").write_text('[task]\nname = "terminal-bench-science/tg-doi-4b8fa1e92f929e05"\n')
+    assert official_ci.check_task_slug(pkg) == []
+
+def test_computed_public_dataset_path_in_verifier(tmp_path):
+    src = build_package(tmp_path / "src")
+    (src / "tests/test_outputs.py").write_text('DATA = Path("/app") / "data"\n')
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    assert (out / "tests/app_data.tar").is_file()
+    assert "ADD app_data.tar /app/data/" in (out / "tests/Dockerfile").read_text()
+
+
+@pytest.mark.parametrize("layout", ["tbsgen", "official"])
+def test_final_public_tree_matches_manifest(tmp_path, layout):
+    pkg = build_package(tmp_path / "src")
+    if layout == "official":
+        official.convert(pkg, tmp_path / "converted", spec=dict(SPEC), thresholds=THRESHOLDS)
+        pkg = tmp_path / "converted"
+    provenance = official.provenance_path(pkg)
+    record = json.loads(provenance.read_text())
+    record["public_manifest"] = ["series.csv"]
+    provenance.write_text(json.dumps(record))
+    (official.data_path(pkg) / "extra.csv").write_text("unapproved")
+    errors = package.validate_pkg(pkg)["errors"]
+    assert any("public manifest" in error for error in errors)
+
+
+def test_public_manifest_binds_bytes(tmp_path):
+    from tbsgen import runner
+    pkg = build_package(tmp_path / "src")
+    data = official.data_path(pkg)
+    provenance = official.provenance_path(pkg)
+    record = json.loads(provenance.read_text())
+    record["public_manifest"] = runner.public_manifest(data)
+    import hashlib
+    record["public_digests"] = {name: hashlib.sha256((data / name).read_bytes()).hexdigest()
+                                for name in record["public_manifest"]}
+    provenance.write_text(json.dumps(record))
+    (data / "series.csv").write_text("replacement")
+    assert any("public manifest" in err for err in package.validate_pkg(pkg)["errors"])
+
+
+def test_official_fixture_bytes(tmp_path):
+    src = build_package(tmp_path / "src")
+    fixture = src / "tests/criteria/labels.txt"
+    fixture.parent.mkdir()
+    fixture.write_bytes(b"yes\nno\n")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    staged = official.stage_tests(out, tmp_path / "staged")
+    assert (staged / "criteria/labels.txt").read_bytes() == fixture.read_bytes()
+
+
+def test_long_public_archive_member(tmp_path):
+    import tarfile
+    src = build_package(tmp_path / "src")
+    name = "x" * 101
+    (official.data_path(src) / name).write_bytes(b"sample")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    with tarfile.open(out / "tests/app_data.tar") as archive:
+        assert archive.extractfile(name).read() == b"sample"
+
+
+@pytest.mark.parametrize("mutation", [
+    "echo changed > {out}/environment/data/series.csv",
+    "sed -i '/^ADD hidden.tar /d' {out}/tests/Dockerfile",
+])
+def test_first_prepare_rejects_changed_inputs(authored_official_item, tmp_path, mutation):
+    from tbsgen import calib
+    root = tmp_path / "prepared"
+    root.mkdir()
+    cfg = dict(calib=dict(prepared_tasks_dir=str(root), prepare_command="cp -r {pkg} {out} && " + mutation))
+    assert not calib.ensure_prepared(cfg, authored_official_item)["ok"]
+
+
+
+def test_public_archive_preserves_authored_tar(tmp_path):
+    import tarfile
+    src = build_package(tmp_path / "src")
+    (src / "tests/app_data.tar").write_bytes(b"authored fixture")
+    out = tmp_path / "out"
+    official.convert(src, out, spec=dict(SPEC), thresholds=THRESHOLDS)
+    assert (out / "tests/app_data.tar").read_bytes() == b"authored fixture"
+    recipe = (out / "tests/Dockerfile").read_text().splitlines()
+    [bundle] = [line.split()[1] for line in recipe if line.startswith("ADD ") and line.endswith(" /app/data/")]
+    with tarfile.open(out / "tests" / bundle) as archive:
+        assert archive.extractfile("series.csv").read() == (src / "environment/data/series.csv").read_bytes()

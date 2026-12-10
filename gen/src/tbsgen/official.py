@@ -193,6 +193,62 @@ def layout(pkg: Path) -> str:
     return "official" if is_official(pkg) else "tbsgen"
 
 
+# Folder names a package has before it reaches the released tree (items/<id>/pkg, and the staging folder
+# package.package assembles into).  Their name is not a task slug, so the official checks have to read the slug the
+# package declares; a released folder is checked against its own name, as the upstream CI does.
+PACKAGING_DIRS = ("pkg", ".pkg-assemble")
+# Files the sandbox-template preparation rewrites in its copy of a package (sandbox_templates.prepare_one points
+# tests/Dockerfile's FROM at the envd image it registered).  They are build definitions, not task content: a
+# prepared copy differs from the package there by design.
+TEMPLATE_REWRITES = ("tests/Dockerfile",)
+
+_SLUG = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+
+
+def package_slug(item_id: str = "", fallback: str = "") -> str:
+    """The official task slug: a candidate that already is one is kept verbatim; otherwise the item id is folded into
+    lower-case kebab-case, at most three tokens (check-task-slug).  A package built as items/<id>/pkg must not name
+    itself `pkg`."""
+    for candidate in (fallback, item_id):
+        candidate = str(candidate or "")
+        if _SLUG.fullmatch(candidate) and len(candidate.split("-")) <= 3:
+            return candidate
+    for candidate in (item_id, fallback):
+        slug = slugify_words(str(candidate or "").replace("_", "-"))
+        if slug and _SLUG.fullmatch(slug):
+            return slug
+    return "task"
+
+
+def declared_slug(pkg: Path) -> str | None:
+    """The slug a package declares in [task].name (the namespace stripped), or None when it declares none."""
+    try:
+        name = str((tomllib.loads((Path(pkg) / "task.toml").read_text()).get("task") or {}).get("name") or "")
+    except (OSError, ValueError):
+        return None
+    namespace, slash, slug = name.rpartition("/")
+    return slug if slash and namespace == DEFAULTS["namespace"] and _SLUG.fullmatch(slug) else None
+
+
+def validation_slug(pkg: Path) -> str:
+    """The slug the official checks compare against: the folder name of a released tree, else the declared slug."""
+    folder = Path(pkg).name
+    return folder if folder not in PACKAGING_DIRS else (declared_slug(pkg) or folder)
+
+
+def output_slug(dst: Path, item_id: str = "") -> str:
+    """The slug a conversion writes: the destination folder name, except when that is a packaging folder
+    (items/<id>/pkg), where the item id names the task."""
+    folder = Path(dst).name
+    return package_slug(item_id, "" if folder in PACKAGING_DIRS else folder)
+
+
+def template_rewrites(pkg: Path) -> tuple[str, ...]:
+    """Files of an official package whose content the sandbox-template preparation changes on purpose (it points
+    the build definitions at the image it registered).  Empty for the pipeline layout, which it does not touch."""
+    return TEMPLATE_REWRITES if is_official(pkg) else ()
+
+
 def tests_path(pkg: Path) -> Path:
     return Path(pkg) / "tests"
 
@@ -237,6 +293,15 @@ def packed_subs(pkg: Path) -> list[str]:
     return [s for s in PACKED_SUBS if (Path(pkg) / "tests" / f"{s}.tar").is_file()]
 
 
+def _fixture_bundle(tests: Path) -> str | None:
+    recipe = tests / "Dockerfile"
+    if recipe.is_file():
+        match = re.search(r"^ADD (verifier_fixtures_*\.tar) /tests/$", recipe.read_text(), re.M)
+        if match:
+            return match[1]
+    return None
+
+
 def expand_packed(tests: Path) -> list[str]:
     """Extract `<sub>.tar` next to the tests so a host-side runner sees `tests/<sub>/` as the container does."""
     out = []
@@ -246,6 +311,10 @@ def expand_packed(tests: Path) -> list[str]:
             with tarfile.open(tar) as tf:
                 tf.extractall(Path(tests) / sub, filter="data")
             out.append(sub)
+    bundle = _fixture_bundle(Path(tests))
+    if bundle:
+        with tarfile.open(Path(tests) / bundle) as tf:
+            tf.extractall(tests, filter="data")
     return out
 
 
@@ -281,6 +350,9 @@ def unpack_steps(pkg: Path, prefix: str = "tests") -> str:
     for sub in PACKED_SUBS:
         if (Path(pkg) / "tests" / f"{sub}.tar").is_file():
             lines.append(f"ADD {prefix}/{sub}.tar /tests/{sub}/")
+    bundle = _fixture_bundle(Path(pkg) / "tests")
+    if bundle:
+        lines.append(f"ADD {prefix}/{bundle} /tests/")
     return "".join(line + "\n" for line in lines)
 
 
@@ -535,7 +607,9 @@ def _duration(seconds) -> str | None:
 
 
 def readme_header(task_dir: Path) -> str:
-    """The managed header of a task README, rendered from task.toml exactly as the official generator does."""
+    """The managed header of a task README, rendered from task.toml exactly as the official generator does.  The
+    title is the task slug (what `tools/task-readme/generate.py` prints: the folder name, or for a package still in
+    items/<id>/pkg the slug the package declares), never the packaging folder."""
     data = tomllib.loads((Path(task_dir) / "task.toml").read_text())
     meta, task = data.get("metadata", {}), data.get("task", {})
     rows = []
@@ -579,7 +653,7 @@ def readme_header(task_dir: Path) -> str:
         rows.append(("Resources", " · ".join(res)))
     marker = ("<!-- Managed header -- regenerate with tools/task-readme/generate.py. Edit task.toml, not these "
               "lines. Content below END MANAGED HEADER is authored. -->")
-    out = [f"<!-- {canary(DEFAULTS)} -->", marker, "", f"# {Path(task_dir).name}", ""]
+    out = [f"<!-- {canary(DEFAULTS)} -->", marker, "", f"# {validation_slug(task_dir)}", ""]
     desc = str(task.get("description") or "").strip()
     if desc:
         out += [desc, ""]
@@ -773,7 +847,8 @@ def agent_files(recipe: str, requirements: str | None, st: dict,
     the canary header, a public base without a platform pin, the pinned stack installed from a manifest (the
     source recipe's own install run when it has one), no test tooling (it moves to the verifier image), the
     environment variables of the source task, and the data copy stated once at the end.  `task_recipe` is the
-    package's source task recipe: when the package itself only names a prebuilt image, the stack is read there."""
+    package's source task recipe: when the package itself only names a prebuilt image, the stack is read there.
+    Apt package version pins are stripped because the official Dockerfile check rejects them."""
     base = _from_line(recipe)
     if not base:
         raise ValueError("environment/Dockerfile has no FROM line")
@@ -797,7 +872,7 @@ def agent_files(recipe: str, requirements: str | None, st: dict,
     return cooked, req
 
 
-def verifier_files(agent: str, req: str | None, st: dict, app_data: bool, packed: list[str]) -> tuple[str, str]:
+def verifier_files(agent: str, req: str | None, st: dict, app_data: str | None, packed: list[str]) -> tuple[str, str]:
     """(tests/Dockerfile, tests/requirements-verifier.txt).  Same base and stack as the agent image, the canonical
     test runner on top, the tests baked in, and any packed subtree extracted in place."""
     body = [stmt for op, stmt in _instructions(agent)
@@ -821,7 +896,7 @@ def verifier_files(agent: str, req: str | None, st: dict, app_data: bool, packed
              "    && rm /tmp/requirements-verifier.txt && id nobody"]
     if app_data:
         lines += ["# graders that compare against the public inputs read this pristine copy of the agent's /app/data",
-                  "ADD app_data.tar /app/data/"]
+                  f"ADD {app_data} /app/data/"]
     lines += ["RUN mkdir -p /app /app/output /logs/verifier", "COPY . /tests/"]
     lines += [f"ADD {sub}.tar /tests/{sub}/" for sub in packed]
     lines += ["WORKDIR /tests"]
@@ -903,30 +978,44 @@ def _pack(tests: Path, sub: str) -> bool:
     members = [p for p in root.rglob("*") if p.is_file()]
     if not any(p.name == "Dockerfile" or p.suffix.lstrip(".") in CANARY_EXT for p in members):
         return False
-    with tarfile.open(tests / f"{sub}.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+    with tarfile.open(tests / f"{sub}.tar", "w", format=tarfile.PAX_FORMAT) as tf:
         for p in sorted(root.rglob("*")):
             tf.add(p, arcname=p.relative_to(root).as_posix(), recursive=False, filter=_normalized)
     shutil.rmtree(root)
     return True
 
 
-def reads_app_data(tests: Path) -> bool:
-    """Does the verifier read the agent's public inputs?  Then the verifier image needs its own copy."""
-    for p in sorted(Path(tests).rglob("*")):
-        if p.is_file() and p.suffix in (".py", ".sh") and p.name != "_metrics.py":
-            if "/app/data" in p.read_text(errors="ignore"):
-                return True
-    return False
+def _pack_fixtures(tests: Path) -> str | None:
+    # Opaque authored inputs may have a canary-scoped extension such as .txt or .yaml.
+    files = [p for p in sorted(tests.rglob("*")) if p.is_file()
+             and p.relative_to(tests).parts[0] not in PACKED_SUBS
+             and p != tests / "test.sh" and p.suffix != ".py"
+             and (p.name == "Dockerfile" or p.suffix.lstrip(".") in CANARY_EXT)]
+    if not files:
+        return None
+    stem = "verifier_fixtures"
+    while (tests / f"{stem}.tar").exists():
+        stem += "_"
+    bundle = f"{stem}.tar"
+    with tarfile.open(tests / bundle, "w", format=tarfile.PAX_FORMAT) as tf:
+        for path in files:
+            tf.add(path, arcname=path.relative_to(tests).as_posix(), filter=_normalized)
+            path.unlink()
+    return bundle
 
 
-def _app_data_tar(pkg: Path) -> bool:
+def _app_data_tar(pkg: Path) -> str | None:
     src = data_path(pkg)
     if not src.is_dir():
-        return False
-    with tarfile.open(tests_path(pkg) / "app_data.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+        return None
+    stem = "app_data"
+    while (tests_path(pkg) / f"{stem}.tar").exists():
+        stem += "_"
+    name = f"{stem}.tar"
+    with tarfile.open(tests_path(pkg) / name, "w", format=tarfile.PAX_FORMAT) as tf:
         for p in sorted(src.rglob("*")):
             tf.add(p, arcname=p.relative_to(src).as_posix(), recursive=False, filter=_normalized)
-    return True
+    return name
 
 
 def _reward_note(pkg: Path) -> None:
@@ -988,9 +1077,21 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
         raise ValueError(f"not a package: {src}")
     if is_official(src):
         raise ValueError(f"already in the official layout: {src}")
+    from .runner import plain_files
+    for tree in ("environment", "tests"):
+        plain_files(src / tree)
     st = settings(cfg)
     spec = spec or {}
     thresholds = thresholds if thresholds is not None else (spec.get("_thresholds") or {})
+    source_recipe = (src / "environment/Dockerfile").read_text()
+    for text in (source_recipe, task_recipe or ""):
+        instructions = _instructions(text)
+        cross_stage_copy = any(
+            op == "COPY" and re.match(r"\s*COPY\s+(?:--\S+\s+)*--from(?:=|\s)", stmt.replace("\\\n", " "), re.I)
+            for op, stmt in instructions
+        )
+        if sum(op == "FROM" for op, _ in instructions) > 1 or cross_stage_copy:
+            raise ValueError("multi-stage task recipe is not supported by the official converter")
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(src, dst, symlinks=True)
@@ -1000,7 +1101,7 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
     notes: dict = {"packed": [], "app_data": False}
 
     # environment: public base, no test tooling, pinned stack stated separately
-    recipe = public_base((dst / "environment/Dockerfile").read_text(), base)
+    recipe = public_base(source_recipe, base)
     req = requirements
     if req is None and (dst / "environment/requirements.txt").is_file():
         req = (dst / "environment/requirements.txt").read_text()
@@ -1021,13 +1122,17 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
 
     # tests: packed answer/input subtrees first, then the separate verifier image over what remains
     notes["packed"] = [sub for sub in PACKED_SUBS if _pack(tests_path(dst), sub)]
-    notes["app_data"] = bool(reads_app_data(tests_path(dst)) and _app_data_tar(dst))
+    fixtures = _pack_fixtures(tests_path(dst))
     if req is not None:
         shutil.copyfile(dst / "environment/requirements.txt", dst / "tests/requirements.txt")
     for name in needed:                  # the verifier image repeats the agent's build steps in tests/
         (dst / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(dst / "environment" / name, dst / "tests" / name)
-    v_df, v_req = verifier_files(agent, req, st, notes["app_data"], notes["packed"])
+    app_data = _app_data_tar(dst)
+    notes["app_data"] = bool(app_data)
+    v_df, v_req = verifier_files(agent, req, st, app_data, notes["packed"])
+    if fixtures:
+        v_df += f"ADD {fixtures} /tests/\n"
     (dst / "tests/Dockerfile").write_text(v_df)
     (dst / "tests/requirements-verifier.txt").write_text(v_req)
     sh = tests_path(dst) / "test.sh"
@@ -1040,14 +1145,16 @@ def convert(src: Path, dst: Path, *, spec: dict | None = None, thresholds: dict 
         (dst / "authoring/provenance").mkdir(parents=True, exist_ok=True)
         shutil.move(str(dst / "provenance.json"), dst / "authoring/provenance/provenance.json")
 
-    # metadata and prose
+    # metadata and prose.  The slug names the task in [task].name and the README title; a package built into
+    # items/<id>/pkg (or the .pkg-assemble staging folder) cannot call itself `pkg`, so the item id names it.
+    slug = output_slug(dst, item_id)
     tax = taxonomy(dict(spec, title=spec.get("title") or (old.get("task") or {}).get("description")), st,
                    item_id or dst.name)
     tag_list = tags(spec, tax, exclude=tuple(_repo_names(
         read_json(provenance_path(dst))))) if spec else [slugify_words((old.get("task") or {}).get("description")
                                                                       or tax["field"])]
     (dst / "task.toml").write_text(task_toml(
-        dst.name, dict(description=(old.get("task") or {}).get("description"),
+        slug, dict(description=(old.get("task") or {}).get("description"),
                        subfield=spec.get("field") or meta.get("field"),
                        expert_hours=spec.get("expert_time_hours") or meta.get("expert_time_estimate_hours"),
                        verifier_sec=(old.get("verifier") or {}).get("timeout_sec"),

@@ -315,7 +315,7 @@ def check_task_fields(task: Path) -> list[str]:
         fails.append("[task].keywords is missing or empty")
     if not str(task_t.get("description") or "").strip():
         fails.append("[task].description is missing or empty")
-    expected = f"{NAMESPACE}/{task.name}"
+    expected = f"{NAMESPACE}/{official.validation_slug(task)}"
     if task_t.get("name") != expected:
         fails.append(f"[task].name is {task_t.get('name')!r}; expected {expected!r} (namespace/folder name)")
     return fails
@@ -514,7 +514,8 @@ def check_verifier_resources(task: Path) -> list[str]:
 
 
 def check_task_slug(task: Path) -> list[str]:
-    slug = Path(task).name
+    # a package still under items/<id>/pkg is checked by the slug it declares (the released folder takes that name)
+    slug = official.validation_slug(Path(task))
     if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", slug):
         return [f"slug {slug!r} is not kebab-case (lowercase letters, digits, single hyphens)"]
     n = len(slug.split("-"))
