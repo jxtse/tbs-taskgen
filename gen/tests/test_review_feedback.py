@@ -1600,8 +1600,8 @@ def test_separating_hidden_is_measured_on_this_round(tmp_path, monkeypatch, wire
     assert "separating_hidden" in rep["blocking"] and rep["details"]["separating_hidden"]["metrics"] == []
 
 
-def test_probe_policy_v2_regates_v1_reports():
-    assert gates.PROBE_POLICY_VERSION == "s7-probes-v2"
+def test_probe_policy_regates_v1_reports():
+    assert gates.PROBE_POLICY_VERSION == "s7-probes-v3"
     assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v1"})
 
 
@@ -1648,3 +1648,7 @@ def test_reference_thresholds_on_second_seed(tmp_path, monkeypatch, wired_gates)
     monkeypatch.setattr(runner, "test", verifier)
     rep = gates.run_gates(cfg, tmp_path, spec, expected, 1)
     assert "runtime_thresholds" in rep["blocking"]
+
+
+def test_pre_threshold_gate_report_is_stale():
+    assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v2", "ok": True})

@@ -39,7 +39,7 @@ from .state import read_json
 from .statement import FILE_TOKEN, assumptions_stated, output_relative_path, statement_clean, threshold_format
 
 
-PROBE_POLICY_VERSION = "s7-probes-v2"   # v2 (2026-12-03): + grader_robust, separating_hidden
+PROBE_POLICY_VERSION = "s7-probes-v3"   # Runtime threshold identity and digest-bound public inputs.
 
 
 def current_probe_report(report):
