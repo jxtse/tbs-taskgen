@@ -876,8 +876,14 @@ def job_started(rec: dict) -> bool:
             or bool(rec.get("log") and Path(rec["log"]).exists()))
 
 
-def pending_launcher(rec: dict, ledger=None) -> bool:
-    return rec.get("outcome") is None and (rec.get("state", "launched") == "launched" or remote_job(rec, ledger))
+def _attempted_local_reservation(rec):
+    return rec.get("state") == "reserved" and bool(rec.get("launch_attempted"))
+
+
+def pending_launcher(rec: dict, ledger=None, *, include_attempted=False) -> bool:
+    return rec.get("outcome") is None and (rec.get("state", "launched") == "launched"
+                                           or include_attempted and _attempted_local_reservation(rec)
+                                           or remote_job(rec, ledger))
 
 
 def check_job_identity(jd, rec, *, review=False, marker=None, partial=False):
@@ -1382,7 +1388,7 @@ def launcher_failed(rec: dict, c: dict | None = None) -> str | None:
     tmux session vanished without an exit status and without a job."""
     if remote_job(rec):
         return None  # reconcile_remote owns the remote launcher's exit protocol
-    if rec.get("state") != "launched":
+    if rec.get("state") != "launched" and not _attempted_local_reservation(rec):
         return None
     ex = Path(rec.get("log", "") + ".exit")
     if ex.exists():
@@ -1390,7 +1396,9 @@ def launcher_failed(rec: dict, c: dict | None = None) -> str | None:
             tail = Path(rec["log"]).read_text(errors="replace")[-300:] if Path(rec["log"]).exists() else ""
             return f"launcher exit {ex.read_text().strip()} without a job: {tail}"
     elif c is not None and not job_started(rec):
-        if rec.get("launch_permit"):
+        if _attempted_local_reservation(rec):
+            failed = launch_evidence(c, rec) is False
+        elif rec.get("launch_permit"):
             failed = revoke_lost_session(c, rec)
         elif rec.get("launch_attempted"):
             failed = launch_evidence(c, rec) is False
@@ -1447,7 +1455,7 @@ def launcher_died(rec: dict, c: dict | None = None) -> bool:
     and either the launcher exited (its .exit file, written after Harbor returns) or its tmux session is gone
     without an .exit (killed / reboot).  .exit and finished_at are re-read after the session check, so a job
     ending meanwhile is not taken for a dead one."""
-    if rec.get("state") != "launched" or remote_job(rec):
+    if remote_job(rec) or (rec.get("state") != "launched" and not _attempted_local_reservation(rec)):
         return False
     jr = Path(rec["job_dir"]) / "result.json"
     ex = Path(rec.get("log", "") + ".exit")

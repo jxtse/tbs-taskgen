@@ -254,3 +254,22 @@ def test_newer_pending_wave_cannot_hide_outage():
     runs.append(_r("glm", None, wave=3))
     assert calib.ds4_plan(runs, _cfg(infra_retries=1)) == ("wait", None, 0)
 
+
+def test_reserved_local_attempt_holds_slot(tmp_path, monkeypatch):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    rec = _runs(P, iid)[0]
+    rec.update(state="reserved", launch_attempted=1)
+    write_json(it.p("calib", "runs.json"), [rec])
+    it.finish("paused", "budget")
+    assert stages_b.paused_jobs(P, it)
+    monkeypatch.setattr(calib, "session_alive", lambda *_: True)
+    monkeypatch.setattr(calib, "stop_job", lambda *_: False)
+    stages_b.finish_job_stage(P, it, "dropped", "operator")
+    assert stages_b.running_jobs(P) == [rec["job_name"]]
+    Path(rec["log"] + ".exit").write_text("1")
+    stages_b.poll_calibration(P, it)
+    assert not stages_b.running_jobs(P)
+    assert it.load().state["status"] == "dropped"
+

@@ -383,7 +383,10 @@ def _abandon_runs(P, it, status):
 def _abandon_run(P, it, rec, save, stage, status):
     c = P.cfg["calib"]
     finished = (read_json(Path(rec["job_dir"]) / "result.json", {}) or {}).get("finished_at")
-    running = calib.pending_launcher(rec, P.ledger) and not finished
+    if (rec.get("state") == "reserved" and rec.get("launch_attempted") and not calib.remote_job(rec, P.ledger)
+            and not calib.job_started(rec) and calib.launch_evidence(c, rec) is False):
+        return _settle_not_launched(P, it, rec, save, "local reservation never started")
+    running = calib.pending_launcher(rec, P.ledger, include_attempted=True) and not finished
     if running and not (calib.launcher_failed(rec, c) or calib.launcher_died(rec, c)):
         if not calib.remote_job(rec, P.ledger):
             rec["stopped"] = calib.stop_job(P.cfg, rec)
@@ -2034,7 +2037,7 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
 def paused_jobs(P, it):
     stage = job_stage(it)
     return (it.state.get("status") == "paused" and stage in ("S9", "S9R")
-            and any(calib.pending_launcher(r, P.ledger) for r in _job_runs(P.cfg, it, stage)))
+            and any(calib.pending_launcher(r, P.ledger, include_attempted=True) for r in _job_runs(P.cfg, it, stage)))
 
 
 def poll_calibration(P, it):
@@ -2046,7 +2049,8 @@ def poll_calibration(P, it):
         if stage not in ("S9", "S9R") or not (it.state["status"] in ("waiting", "paused") or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
-        live = [r for r in runs if calib.pending_launcher(r, P.ledger)]
+        live = [r for r in runs if calib.pending_launcher(
+            r, P.ledger, include_attempted=it.state["status"] == "paused" or r.get("abandon_pending"))]
         # several runs can be out at once (calib.policy ds4): ingest the finished jobs first, so a finished job does
         # not hold its slot behind an earlier one -- least of all behind an ambiguous remote run, which is handled
         # only after every finished sibling has been collected
