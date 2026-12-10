@@ -496,7 +496,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "diversity": {"max_area_share": 0.25, "max_per_template": 2, "min_released": 20, "enforce": False,
                   # official-task quota before S5G authoring (diversity.o70_quota); off unless an inventory is set
-                  "o70_inventory": None, "o70_max_hard": 4, "o70_enforce": False},
+                  "o70_inventory": None, "o70_max_hard": 4, "o70_enforce": False,
+                  # also check the quota before the S4c runnability job (with o70_enforce)
+                  "o70_before_runnability": True},
     "taskimage": {
         "enabled": False, "host": None, "docker_config": None, "builder": None,
         "build_timeout_s": 2400, "build_args": {}, "max_gb": 5, "keep_days": 7, "catalog": None,

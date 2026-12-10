@@ -1414,6 +1414,14 @@ def _agent_admission(P, it, kind: str) -> str | None:
         why = diversity.admission(P, it, kind)
         if why:
             return why
+    elif kind == "S4c" and not it.p("S4c_runnability.json").exists():
+        # the official-task quota is known before the runnability job: a paper whose group is already full would
+        # only wait at S5G and be dropped later, after its runnability run was paid
+        from . import diversity
+        if P.cfg["diversity"].get("o70_enforce") and P.cfg["diversity"].get("o70_before_runnability", True):
+            q = diversity.o70_quota(P, it)
+            if q and q.get("reason"):
+                return q["reason"]
     c = codegate.ccfg(P.cfg)
     if pools.enabled(P.cfg):
         # [concurrency]: one pool per model route, shared with S9 / S9R; a 'queued:' reason parks the item the same

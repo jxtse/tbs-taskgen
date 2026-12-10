@@ -584,7 +584,10 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
                 "judge the task as it is now.\n").format(rnd=rnd)
     if label == "frontier":
         prev += FRONTIER_NOTE
-    return REVIEW_PROMPT.format(item=item_dir.name, label=label, rnd=rnd, prev=prev, version=REVIEW_PROMPT_VERSION,
+    from .lessons import review_section
+    prompt = REVIEW_PROMPT.replace("\nRun things.  Reproduce", review_section().replace("{", "{{").replace("}", "}}")
+                                   + "\nRun things.  Reproduce", 1)
+    return prompt.format(item=item_dir.name, label=label, rnd=rnd, prev=prev, version=REVIEW_PROMPT_VERSION,
                                 suspected=json.dumps(info.get("suspected_scopes", [])),
                                 max_revisions=int((cfg.get("review") or {}).get("max_revisions", 3)),
                                 runs="\n".join(lines) or "- (no calibration runs recorded)",
