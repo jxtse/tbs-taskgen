@@ -19,3 +19,20 @@ def test_bounded_free_pool(tmp_path, monkeypatch):
     for _ in range(2):
         p.run(max_steps=1, stopping=lambda: False, summary=False)
     assert set(seen) == {live, queued}
+
+
+def test_idle_loop_keeps_status(tmp_path, monkeypatch, capsys):
+    import json
+    from tbsgen import cli
+
+    def loop(root, delay, run_pass):
+        for _ in range(2):
+            run_pass(lambda: False)
+        return 0
+
+    monkeypatch.setattr(cli, "_worker_loop", loop)
+    cli.main(["run", "--run", str(tmp_path), "--loop", "1"])
+    output = capsys.readouterr().out.strip()
+    decoder = json.JSONDecoder()
+    _, offset = decoder.raw_decode(output)
+    assert json.loads(output[offset:])["by_stage"] == {}
