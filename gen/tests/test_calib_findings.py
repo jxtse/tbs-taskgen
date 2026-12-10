@@ -470,3 +470,18 @@ def test_malformed_retry_time_settles_all_costs(tmp_path, reward, expected):
     assert stages_b.poll_calibration(P, it)["action"] == "ingest"
     settled = _runs(P, iid)[0]
     assert (settled["outcome"], settled["cost_usd"]) == (expected, 3)
+
+
+def test_rescore_retains_teacher_infra(tmp_path):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    it = P.store.item(iid)
+    runs = [_r("teacher", result, n=n, pkg_sha="source", epoch=0, job_name=f"teacher-{n}",
+               result_type="infra" if result == "infra" else "fail_no_output")
+            for n, result in enumerate(("fail", "infra", "fail"), 1)]
+    write_json(it.p("calib/runs.json"), runs)
+    it.state["rescore_pending"] = dict(source_sha="source", source_epoch=0)
+    stages_b._rescore_pending(P, it)
+    retained = stages_b._package_runs(it, _runs(P, iid))
+    assert [r["outcome"] for r in retained] == ["fail", "infra", "fail"]
+    evidence = calib.frontier_evidence(retained, P.cfg)
+    assert (evidence["teacher_runs"], evidence["teacher_decisive"], evidence["teacher_infra"]) == (3, 2, 1)

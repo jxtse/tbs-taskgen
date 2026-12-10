@@ -1033,7 +1033,9 @@ def _rescore_pending(P, it):
         it.state.pop("rescore_pending", None)
         if res["keep"] and calib.policy(P.cfg) == "ds4":
             sha = calib.pkg_sha(it.p("pkg"))
-            for run in decisive:
+            for run in cohort:
+                if run.get("outcome") not in ("pass", "fail", "infra"):
+                    continue
                 run.update(rescored_pkg_sha=sha, rescored_epoch=it.state.get("calib_epoch", 0))
             write_json(it.p("calib", "runs.json"), runs)
         if not res["keep"]:
