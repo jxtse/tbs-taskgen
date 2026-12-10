@@ -461,3 +461,23 @@ def test_timeout_rebinds_retained_ds4_through_s10(tmp_path, monkeypatch):
     released = stages_b._live_release(P, it.item_id)
     assert [r["job_name"] for r in released["calib_runs"]] == [str(i) for i in range(6)]
     assert "rescored_pkg_sha" not in read_json(it.p("calib/runs.json"))[-1]
+
+
+@pytest.mark.parametrize("errors, official, status, prefix", [
+    (["check-task-absolute-path: instruction.md uses relative paths (should be absolute under /app): a.csv"],
+     True, "parked", "review:official_checks"),
+    (["check-task-absolute-path: instruction.md uses relative paths (should be absolute under /app): a.csv",
+      "missing tests/test.sh"], True, "dropped", "review:gate_failed"),
+    (["missing tests/test.sh"], False, "dropped", "review:gate_failed"),
+])
+def test_reviewed_task_failing_only_official_checks_is_parked_not_dropped(tmp_path, monkeypatch, errors, official,
+                                                                          status, prefix):
+    """A reviewed task whose rebuilt package fails only the official repository's static checks (a statement
+    written before the official layout, e.g. a quoted bare file name in an output example) is parked for repair;
+    any other package failure of a locked revision still drops it."""
+    pipeline, it, _ = _setup(tmp_path, "run_solution(900)", locked=True)
+    failures = [e for e in errors if e.startswith("check-")] if official else []
+    monkeypatch.setattr(package, "validate_pkg", lambda *a, **k: dict(
+        ok=False, errors=list(errors), warnings=[], run_solution_timeouts={}, official_failures=failures))
+    stages_b.pkg(pipeline, it)
+    assert it.state["status"] == status and it.state["reason"].startswith(prefix), it.state["reason"]

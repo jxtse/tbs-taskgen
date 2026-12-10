@@ -884,9 +884,14 @@ def pkg(P, it):
     if not v["ok"]:
         raw = v.get("errors")
         errs = [str(x) for x in (raw if isinstance(raw, (list, tuple)) else []) if x]
+        official_only = bool(errs) and set(errs) <= set(v.get("official_failures") or ())
         if it.state.get("thresholds_locked") and not timeout_only:
-            # the package the review revision produced is broken: retry the revision (feedback) / drop
-            return _revision_retry(P, it, "package_invalid: " + "; ".join(errs)[:200])
+            # the package the review revision produced is broken: retry the revision (feedback) / drop.  A package
+            # that fails only the official repository's static checks (e.g. a statement written before the official
+            # layout quotes a bare file name) is a format problem, not a failed revision: park it for repair
+            # instead of dropping a reviewed task.
+            return _revision_retry(P, it, "package_invalid: " + "; ".join(errs)[:200],
+                                   exhausted="parked" if official_only else "dropped")
         return it.finish("parked", "package_invalid")
     repaired = v.get("verifier_timeout_fix")
     if repaired or it.state.get("requires_formal_review_sha"):
@@ -2618,7 +2623,7 @@ def withdraw(P, item_id: str, reason: str) -> bool:
     return True
 
 
-def _revision_retry(P, it, why: str):
+def _revision_retry(P, it, why: str, exhausted: str = "dropped"):
     """A review revision failed to clear a locked-threshold gate (S6B reference / S7 gate / PKG checks): retry the
     revision with the failure fed back while revision rounds remain; otherwise drop the item.  review.allow_human
     (off by default) restores the old operator park instead."""
@@ -2633,6 +2638,8 @@ def _revision_retry(P, it, why: str):
         it.state["revision_feedback"] = str(why)[:2000]
         it.state["repair_from"] = f"review:r{rnd}"
         return it.goto("S8", f"review revision retry: {why[:160]}")
+    if exhausted == "parked":
+        return finish_job_stage(P, it, "parked", f"review:official_checks ({why[:300]})")
     return finish_job_stage(P, it, "dropped", f"review:gate_failed ({why[:300]})")
 
 
