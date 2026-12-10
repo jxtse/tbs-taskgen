@@ -292,7 +292,7 @@ def _reconcile_remote(P, it, rec, save):
     rec.setdefault("ledger_stage", stage)
     action = calib.reconcile_remote(cfg, rec, P.ledger, lambda r: save(it, r))
     if action == "remote_unknown":
-        if not _siblings_live(P, it, stage, rec):
+        if it.state.get("status") != "paused" and not _siblings_live(P, it, stage, rec):
             it.finish("parked", f"remote_unknown: {rec['job_name']}")
         else:
             P.store.event("remote_unknown_deferred", item=it.item_id, stage=stage, job=rec["job_name"])
@@ -300,8 +300,9 @@ def _reconcile_remote(P, it, rec, save):
         # launcher ended and no Harbor job ran: zero-model job settled, the stage schedules the next attempt
         if (rec.get("ledger_stage") or "S9") not in ("S4c", "S5G"):
             it.state["infra_backoff_until"] = time.time() + float(cfg["calib"].get("infra_backoff_s") or 600)
-        it.state["status"] = "active"
-        it.state.pop("reason", None)
+        if it.state.get("status") != "paused":
+            it.state["status"] = "active"
+            it.state.pop("reason", None)
         it.save()
     return action
 
@@ -1972,6 +1973,12 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     return False
 
 
+def paused_jobs(P, it):
+    stage = job_stage(it)
+    return (it.state.get("status") == "paused" and stage in ("S9", "S9R")
+            and any(calib.pending_launcher(r, P.ledger) for r in _job_runs(P.cfg, it, stage)))
+
+
 def poll_calibration(P, it):
     """One watcher pass.  A budget-paused item keeps its runs live, so it is drained here too (its finished jobs are
     ingested / settled; its status stays paused until `run` resumes it)."""
@@ -2043,9 +2050,27 @@ def poll_calibration(P, it):
         c = P.cfg["calib"]
         kind = "launcher_failed" if calib.launcher_failed(cur, c) else \
             "job_died" if calib.launcher_died(cur, c) else None
+        if kind is None and it.state.get("status") == "paused":
+            for sibling in live:
+                if sibling is cur:
+                    continue
+                if calib.launcher_failed(sibling, c):
+                    cur, kind = sibling, "launcher_failed"
+                    break
+                if calib.launcher_died(sibling, c):
+                    cur, kind = sibling, "job_died"
+                    break
         if kind is None:
             return None
-        if it.state.get("probe_migration_job_stage"):
+        if it.state.get("status") == "paused":
+            save = _save_run if stage == "S9" else _save_review
+            jd = Path(cur["job_dir"])
+            if kind == "launcher_failed" and not (jd / "config.json").exists() and not any(jd.glob("*/result.json")):
+                _settle_not_launched(P, it, cur, save, "launcher ended without a job")
+            else:
+                _settle_dead_job(P, it, cur, save=save)
+            it.save()
+        elif it.state.get("probe_migration_job_stage"):
             save = _save_run if stage == "S9" else _save_review
             job_dir = Path(cur["job_dir"])
             if ((job_dir / "config.json").exists() or (job_dir / "result.json").exists()
@@ -2073,7 +2098,7 @@ def watch_tick(P, only: list[str] | None = None, max_steps: int = 50) -> dict:
             continue
         stage = job_stage(it)
         formal = formal_review_park(it) and P.cfg["review"]["enabled"]
-        if not formal and not (stage in ("S9", "S9R") and (it.state.get("status") == "waiting" or _remote_parked(it))):
+        if not formal and not paused_jobs(P, it) and not (stage in ("S9", "S9R") and (it.state.get("status") == "waiting" or _remote_parked(it))):
             continue
         try:
             with it.step_lock(timeout=60):
@@ -2098,7 +2123,7 @@ def watch_tick(P, only: list[str] | None = None, max_steps: int = 50) -> dict:
         if (not only or i.item_id in only) and (
                 (i.state.get("status") in ("waiting", "active") and
                  (job_stage(i) in ("S9", "S9R") or _in_revision(i) or _in_hardening(i))) or
-                harden_needs_step(i)):
+                paused_jobs(P, i) or harden_needs_step(i)):
             open_[i.item_id] = dict(stage=i.state["stage"], status=i.state["status"], reason=i.state.get("reason"))
     done = {i.item_id: dict(stage=i.state["stage"], status=i.state["status"], label=i.state.get("calib_label"))
             for i in P.store.items() if i.item_id in s9 and i.item_id not in open_}
@@ -2303,7 +2328,8 @@ def _park_missing_trial(P, it, rec, save, error):
     calib.bind_started_call(cfg, rec, P.ledger)
     rec.update(state="remote_unknown", submitted=True)
     save(it, rec)
-    it.finish("parked", f"remote_unknown: {rec['job_name']}")
+    if it.state.get("status") != "paused":
+        it.finish("parked", f"remote_unknown: {rec['job_name']}")
     raise ValueError(f"incomplete remote trial set: missing {error.filename}") from error
 
 

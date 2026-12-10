@@ -72,3 +72,34 @@ def test_parked_sibling_ingests(tmp_path):
         assert it.load().state["status"] == status
 
 
+def test_paused_job_drains(tmp_path, entry):
+    P, [iid], _, jobs = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    it.finish("paused", "budget:run_total_actual")
+    _finish(jobs, runs[0]["job_name"], reward=1)
+    if entry == "watch":
+        assert iid in stages_b.watch_tick(P, only=[iid])["open"]
+    else:
+        P.run(only=[iid])
+    assert _runs(P, iid)[0]["outcome"] == "pass"
+    assert it.load().state["status"] == "paused"
+
+
+def test_paused_proven_nonstart_settles_without_resuming(tmp_path):
+    import shutil
+
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    P.run()
+    it = P.store.item(iid)
+    runs = _runs(P, iid)
+    failed = runs[-1]
+    shutil.rmtree(failed["job_dir"])
+    Path(failed["log"] + ".exit").write_text("1")
+    it.finish("paused", "budget:run_total_actual")
+    stages_b.watch_tick(P, only=[iid])
+    assert _runs(P, iid)[-1]["cost_kind"] == "not_launched"
+    assert it.load().state["status"] == "paused"
+
+
