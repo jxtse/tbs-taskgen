@@ -86,7 +86,7 @@ def test_review_dedup_pass_student_traces(tmp_path):
     specs = [
         ("glm", 1, "pass", 1.0, "STUDENT_PASS_1_BODY"),
         ("glm", 2, "pass", 1.0, "STUDENT_PASS_2_BODY"),
-        ("glm", 3, "pass", 1.0, "STUDENT_PASS_3_BODY"),
+        ("glm", 3, "pass", 1.0, "STUDENT_PASS_1_BODY"),
         ("glm", 4, "fail", 0.0, "STUDENT_FAIL_4_BODY"),
         ("teacher", 1, "pass", 1.0, "TEACHER_PASS_1_BODY"),
     ]
@@ -98,22 +98,18 @@ def test_review_dedup_pass_student_traces(tmp_path):
                          result_type="pass" if out == "pass" else "fail_delivered",
                          minutes=5.0, cost_usd=1.0, state="finished", job_dir=str(jd),
                          trial=dict(job_dir=str(jd), reward=rew)))
+    _mk_trial(jobs / "glm-1", "t2", 1.0, "OTHER_PASS")
     write_json(item_dir / "calib" / "runs.json", runs)
     state = {"calib_label": "medium", "calib_epoch": 0, "review_round": 1, "history": []}
 
-    # With dedup enabled: 1st pass glm keeps full trace, 2nd & 3rd get concise pointer, fail glm & teacher keep full
-    dest_dedup = tmp_path / "bundle_dedup"
-    review.write_bundle(item_dir, dest_dedup, state, digest_kb=60, dedup_pass_student_traces=True)
-    cal = dest_dedup / "calibration"
+    cal = tmp_path / "bundle_dedup" / "calibration"
+    review.write_bundle(item_dir, cal.parent, state, digest_kb=60, dedup_pass_student_traces=True)
     assert len(json.loads((cal / "runs.json").read_text())) == 5
-    assert "STUDENT_PASS_1_BODY" in (cal / "glm-1" / "trace_digest.md").read_text()
-    for dup in ("glm-2", "glm-3"):
-        txt = (cal / dup / "trace_digest.md").read_text()
-        assert "omitted (duplicate passing student run)" in txt
-        assert "../glm-1/trace_digest.md" in txt
-        assert "STUDENT_PASS" not in txt
-        assert (cal / dup / "verifier_test_stdout.txt").exists()
-        assert (cal / dup / "result_summary.json").exists()
+    assert "STUDENT_PASS_1_BODY" in (cal / "glm-1/t1.trace_digest.md").read_text()
+    assert "STUDENT_PASS_2_BODY" in (cal / "glm-2/trace_digest.md").read_text()
+    assert "../glm-1/t1.trace_digest.md" in (cal / "glm-3/trace_digest.md").read_text()
+    assert (cal / "glm-3/verifier_test_stdout.txt").exists()
+    assert (cal / "glm-3/result_summary.json").exists()
     assert "STUDENT_FAIL_4_BODY" in (cal / "glm-4" / "trace_digest.md").read_text()
     assert "TEACHER_PASS_1_BODY" in (cal / "teacher-1" / "trace_digest.md").read_text()
 

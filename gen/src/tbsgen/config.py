@@ -700,7 +700,7 @@ DEFAULTS: dict[str, Any] = {
         "review_parked": ["parked:teacher_failed"],   # also reviewed (diagnosis only; never released by S9R)
         "infra_retries": 2,                 # review runs without a usable verdict (infra + invalid) before drop
         "trace_digest_kb": 150,             # per calibration run, in the review bundle
-        # True: keep full trace_digest.md only for the first passing student run and a concise pointer for duplicate
+        # True: keep full trace_digest.md once per distinct passing student digest and a concise pointer for duplicate
         # passing student runs (all failing student runs, all teacher runs, and all runs.json / verifier files stay full).
         "dedup_pass_student_traces": False,
         # `tbsgen review summary` anomaly alerts: drop rate over this (and other structural warnings)

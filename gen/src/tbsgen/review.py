@@ -35,6 +35,7 @@ installations that want an operator in the loop.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shutil
 import time
@@ -380,7 +381,7 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150, 
     cal = dest / "calibration"
     cal.mkdir()
     summary = []
-    first_pass_glm: str | None = None
+    passing_digests: dict[str, Path] = {}
     for r in runs:
         t = r.get("trial") or {}
         s = {k: r.get(k) for k in ("who", "n", "model", "job_name", "outcome", "result_type", "minutes",
@@ -394,10 +395,6 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150, 
         trials = sorted(p for p in jd.iterdir() if (p / "result.json").exists()) if jd.is_dir() else []
         if not trials:
             continue
-        is_dup_pass_glm = (dedup_pass_student_traces and r.get("who") == "glm"
-                           and r.get("outcome") == "pass" and first_pass_glm is not None)
-        if dedup_pass_student_traces and r.get("who") == "glm" and r.get("outcome") == "pass" and first_pass_glm is None:
-            first_pass_glm = r["job_name"]
         d = cal / r["job_name"]
         d.mkdir()
         for tr in trials:
@@ -410,15 +407,17 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150, 
                 agent_execution=res.get("agent_execution"), verifier=res.get("verifier")), indent=1, default=str))
             (d / f"{pre}verifier_test_stdout.txt").write_text(_tail(tr / "verifier" / "test-stdout.txt", 20000))
             (d / f"{pre}verifier_metrics.jsonl").write_text(_tail(tr / "verifier" / "metrics.jsonl", 20000))
-            if is_dup_pass_glm:
-                (d / f"{pre}trace_digest.md").write_text(
-                    f"# Trace digest omitted (duplicate passing student run)\n\n"
-                    f"Outcome: pass (reward={((res.get('verifier_result') or {}).get('rewards') or {}).get('reward')}, "
-                    f"minutes={r.get('minutes')}).\n"
-                    f"See representative passing student trace in `../{first_pass_glm}/trace_digest.md` and full "
-                    f"verifier outputs in this directory.\n")
-            else:
-                (d / f"{pre}trace_digest.md").write_text(trace_digest(tr, digest_kb * 1000))
+            path = d / f"{pre}trace_digest.md"
+            digest = trace_digest(tr, digest_kb * 1000)
+            reward = ((res.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+            if (dedup_pass_student_traces and r.get("who") == "glm" and r.get("outcome") == "pass"
+                    and reward == 1 and not res.get("exception_info")):
+                key = hashlib.sha256(digest.encode()).hexdigest()
+                retained = passing_digests.setdefault(key, path.relative_to(cal))
+                if retained != path.relative_to(cal):
+                    digest = ("# Trace digest omitted (duplicate passing student run)\n\n"
+                              f"See representative passing student trace in `../{retained.as_posix()}`.\n")
+            path.write_text(digest)
     (cal / "runs.json").write_text(json.dumps(summary, indent=1, default=str))
     return dict(calib_runs=len(runs), suspected_scopes=suspected, repro_commands=commands,
                 digests=sorted(p.name for p in cal.iterdir() if p.is_dir()))
