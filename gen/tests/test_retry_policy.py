@@ -275,6 +275,7 @@ def test_exhausted_never_parks_an_item_whose_job_is_running(tmp_path):
     it.p("review", "runs.json").write_text(json.dumps([
         dict(who="review", n=1, job_name="review1", outcome=None, state="launched",
              job_dir=str(tmp_path / "job"))]))
+    assert retry.sweep(p, now=time.time(), dry_run=True) == []       # the preview agrees with the real sweep
     assert retry.sweep(p, now=time.time(), force=True) == []
     assert p.store.item(it.item_id).state["reason"] == "review:infra (1 infra, 0 invalid verdicts)"
 
@@ -377,13 +378,14 @@ def test_prepare_failure_is_repaired_and_the_hook_runs_again(tmp_path):
     assert st["status"] == "waiting" and "prepare_command failed" in st["reason"]
     assert read_json(it.p("calib", "prepare.json"))["ok"] is False
     assert (tmp_path / "prep_calls").read_text().count("\n") == 1
-    # no automatic second run of the same package: it parks for a human (unchanged stage behaviour)
+    # no automatic second run of the same package: it parks for a human (unchanged stage behaviour); this targeted
+    # pass's own sweep already schedules the class (an --only pass is never held back by the sweep interval)
     P.run(only=[iid])
     assert (tmp_path / "prep_calls").read_text().count("\n") == 1
+    assert P.store.item(iid).state["auto_retry"]["calib_prepare"]["n"] == 0
     # the environment is fixed (the hook now succeeds); the retry sweep clears the cached failure
     P.cfg["calib"]["prepare_command"] = _hook(tmp_path)
     t = time.time()
-    assert retry.sweep(P, now=t, force=True)[0]["action"] == "scheduled"
     [act] = retry.sweep(P, now=t + 600, force=True)
     assert act["action"] == "reprepare" and len(act["moved"]) == 1
     assert act["moved"][0].startswith("prepare-failed-") and act["moved"][0].endswith(".json")
@@ -526,3 +528,14 @@ def test_counter_resets_when_the_stage_is_left_and_re_entered(tmp_path):
     it.finish("parked", "model_error:S6A:server")
     [again] = retry.sweep(p, now=t + 100, force=True)
     assert again["action"] == "scheduled" and again["attempt"] == 0
+
+
+def test_an_only_pass_does_not_mark_the_scope_swept(tmp_path):
+    """`tbsgen retry --only X` / run(only=[X]) sees a subset: the next ordinary pass must still sweep the others."""
+    p = pipeline(tmp_path, retry=dict(sweep_interval_s=300))
+    a = item(p, "S8", "parked", "model_error:S8:server")
+    b = item(p, "S8", "parked", "model_error:S8:server")
+    t = 1_700_000_000.0
+    assert [x["item"] for x in retry.sweep(p, now=t, only=[a.item_id])] == [a.item_id]
+    assert b.item_id in [x["item"] for x in retry.sweep(p, now=t + 1)]
+    assert retry.sweep(p, now=t + 2) == []                     # a full pass did mark it: interval applies again

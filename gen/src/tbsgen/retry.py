@@ -373,8 +373,9 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
     if policy is None or policy.action == NONE or policy.max_attempts <= 0:
         return None
     stage = st.get("stage")
-    if not dry_run and _job_running(P, it):
+    if _job_running(P, it):
         return None                     # a live job owns the item: never schedule, un-park or park it away
+                                        # (a dry run previews exactly what an applying sweep would do)
     counter = _counter(it, policy, stage)
     if counter.get("exhausted"):
         # the item has moved on since the park (a human re-activated it, or the stage failed anew): start over
@@ -436,7 +437,9 @@ def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | 
         key = ",".join(sorted(stages)) if stages else "*"
         last = (book.get("sweeps") or {}).get(key)
         interval = float(rc.get("sweep_interval_s", 300) or 0)
-        if not force and not dry_run and last and now - float(last) < interval:
+        # the interval paces full passes; an --only pass looks at a few named items and neither waits for nor
+        # advances the scope's marker
+        if not force and not dry_run and not only and last and now - float(last) < interval:
             return []
 
         def in_scope(it) -> bool:
@@ -466,7 +469,9 @@ def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | 
                 if action:
                     out.append(action)
         if not dry_run:
-            # the book was loaded and updated under the sweep lock: the paid-retry count never races another sweep
-            book.setdefault("sweeps", {})[key] = now
+            # the book was loaded and updated under the sweep lock: the paid-retry count never races another sweep;
+            # only a pass over the whole scope counts as the scope's sweep (an --only pass saw a subset)
+            if wanted is None:
+                book.setdefault("sweeps", {})[key] = now
             write_json(_book_path(P.store.root), book)
         return out
