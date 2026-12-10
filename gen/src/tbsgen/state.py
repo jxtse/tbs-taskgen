@@ -25,6 +25,7 @@ import fcntl
 import json
 import os
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -223,4 +224,13 @@ class Store:
 
     def events(self) -> list[dict]:
         p = self.root / "events.jsonl"
-        return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+        events = []
+        if p.exists():
+            with p.open("rb") as stream:
+                for number, line in enumerate(stream, 1):
+                    if line.strip():
+                        try:
+                            events.append(json.loads(line))
+                        except (ValueError, UnicodeError) as exc:
+                            warnings.warn(f"{p}:{number}: {exc}", RuntimeWarning)
+        return events

@@ -52,3 +52,10 @@ def test_corrupt_state_preserved(tmp_path):
     with pytest.raises(ValueError, match="state.json"):
         p.store.item(iid)
     assert path.read_text() == "{"
+
+
+def test_torn_event_line(tmp_path):
+    store = pipeline(tmp_path).store
+    (store.root / "events.jsonl").write_text('{"kind":"a"}\n{\n{"kind":"b"}\n')
+    with pytest.warns(RuntimeWarning, match=r"events.jsonl:2"):
+        assert [event["kind"] for event in store.events()] == ["a", "b"]
