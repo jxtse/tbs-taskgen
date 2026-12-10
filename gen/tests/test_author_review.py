@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tbsgen import codeagent, lessons, prompts_code, stages_a
-from tbsgen.budget import BudgetStop
+from tbsgen.budget import BudgetStop, Ledger
 from tbsgen.config import load_config
 from tbsgen.models import ModelError
 from tbsgen.state import Store
@@ -36,10 +36,11 @@ def test_repair_preserves_contract(tmp_path, error):
             raise error
         return SimpleNamespace(text=json.dumps(candidate), stop_reason="end_turn", usage={}, usd=0, model="test")
 
-    p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store)
+    p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store,
+                        ledger=Ledger(tmp_path / "ledger.sqlite", load_config()))
     args = (p, item, spec, ["no deliverable node"], tmp_path, {}, version, True, True)
     if error:
-        with pytest.raises(type(error)):
+        with pytest.raises(stages_a.RepairPaused if isinstance(error, ModelError) else type(error)):
             stages_a._repair_authored_spec(*args)
     else:
         assert stages_a._repair_authored_spec(*args) is None
@@ -130,7 +131,8 @@ def test_spec_repair_scope_and_restart(tmp_path, edit, monkeypatch):
         if edit == "uncertain" and len(calls) == 1:
             raise KeyboardInterrupt
         return SimpleNamespace(text=json.dumps(good), stop_reason="end_turn", usage={}, usd=1, model="test")
-    p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store)
+    p = SimpleNamespace(client=lambda role: SimpleNamespace(chat=chat), cfg=load_config(), store=store,
+                        ledger=Ledger(tmp_path / "ledger.sqlite", load_config()))
     args = (p, item, spec, stages_a.validate_spec(spec, p.cfg), tmp_path, {"job_name": "j"}, version, True, True)
     source = tmp_path / "_spec/spec.json"
     source.parent.mkdir()
@@ -144,8 +146,8 @@ def test_spec_repair_scope_and_restart(tmp_path, edit, monkeypatch):
             with pytest.raises(KeyboardInterrupt):
                 stages_a._repair_authored_spec(*args)
         result = stages_a._repair_authored_spec(*args)
-        assert bool(result) == (edit == "received")
-        assert len(calls) == 1
+        assert result
+        assert len(calls) == (1 if edit == "received" else 2)
         return
     result = stages_a._repair_authored_spec(*args)
     if edit in ("node", "edge"):
@@ -158,7 +160,9 @@ def test_spec_repair_scope_and_restart(tmp_path, edit, monkeypatch):
         receipt = json.loads(item.p("S5G_spec_repair.json").read_text())
         assert receipt["identity"]["original_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
         source.write_text(json.dumps(spec))
-        assert stages_a._repair_authored_spec(*args) == result and len(calls) == 2
+        with pytest.raises(stages_a.RepairPaused, match="job allowance"):
+            stages_a._repair_authored_spec(*args)
+        assert len(calls) == 1
 
 
 def test_two_transient_spec_errors_retryable(tmp_path, monkeypatch):

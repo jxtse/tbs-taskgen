@@ -1255,6 +1255,15 @@ class RepairPaused(Exception):
     """A repair needs reconciliation before the item can advance."""
 
 
+class RepairInputsChanged(RepairPaused):
+    """A confirmed repair no longer applies to these inputs."""
+
+
+def _discard_repair(path):
+    if not path.name.endswith(".discarded.json"):
+        path.rename(path.with_suffix(".discarded.json"))
+
+
 def _repair_key(identity):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -1264,8 +1273,29 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
     path = it.p(f"{name}-{key}.json")
     ledger_key = json.dumps([it.item_id, name, key])
     attempt = read_json(path, {}) or {}
-    if "response" in attempt:
+    state = attempt.get("state")
+    if state is None and "response" in attempt:  # durable response from the previous journal format
+        state = "response"
+    if attempt and (attempt.get("identity") != identity or attempt.get("attempt_key", key) != key):
+        raise RepairPaused("repair_inputs_changed:journal identity")
+    if state in ("response", "installed"):
         return ModelResult(**attempt["response"])
+    # Older replies and ambiguous sends still occupy this job's one repair slot.
+    for other in it.dir.glob(f"{name}-*.json"):
+        if other == path:
+            continue
+        prior = read_json(other)
+        previous = prior["identity"]
+        if (previous.get("job"), previous.get("trial")) != (identity.get("job"), identity.get("trial")):
+            continue
+        if prior.get("state") == "failed_confirmed":
+            continue
+        old_key = json.dumps([it.item_id, name, _repair_key(previous)])
+        old_row = P.ledger.repair_call(old_key, it.item_id, stage, prior.get("call_id"))
+        if ("response" in prior or prior.get("state") in (None, "sent")
+                or old_row and old_row[1] in ("ok", "sent")):
+            _discard_repair(other)
+            raise RepairInputsChanged("repair_inputs_changed:job allowance used")
     row = P.ledger.repair_call(ledger_key, it.item_id, stage, attempt.get("call_id"))
     def failed(cls):
         attempt.update(identity=identity, attempt_key=key, state="failed_confirmed", error_class=cls)
@@ -1281,7 +1311,8 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
             failed(row[2])
         if row[3]:
             raise RepairPaused(f"repair_charged:{key}")
-    elif (row and row[1] in ("ok", "sent", "error")) or (attempt and "state" not in attempt and not row):
+    elif (row and row[1] in ("ok", "sent", "error")) or (
+            not row and attempt and attempt.get("state") in (None, "sent")):
         attempt.update(identity=identity, attempt_key=key, state="sent", call_id=row[0] if row else None)
         _durable_repair_record(path, attempt)
         raise RepairPaused(f"repair_uncertain:{key}")
@@ -1290,6 +1321,8 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         client = P._clients.get(role) or P._clients.get(alias)
         if alias in P.stopped_models or getattr(client, "name", alias) in P.stopped_models:
             raise SpecRepairDeferred
+    if stage == "S5G":
+        attempt["before"] = {rel: _file_hash(it.p(rel)) for rel in ("_spec/spec.json", "_spec/depgraph.json")}
     attempt.update(identity=identity, attempt_key=key, state="reserved", call_id=None)
     _durable_repair_record(path, attempt)
 
@@ -1364,7 +1397,13 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
         return (isinstance(cand, dict) and isinstance(cand.get("depgraph"), dict)
                 and unaffected(cand) == unaffected(spec) and not validate_spec(cand, P.cfg)
                 and _minimal_graph_repair(spec["depgraph"], cand["depgraph"], errs))
-    if saved.get("identity") == identity and acceptable(saved.get("spec")):
+    path = it.p(f"S5G_spec_repair-{_repair_key(identity)}.json")
+    if (saved.get("identity") == identity and not path.with_suffix(".discarded.json").exists()
+            and acceptable(saved.get("spec"))):
+        attempt = read_json(path, {})
+        for rel, change in attempt.get("files", {}).items():
+            if _file_hash(it.p(rel)) not in (change["before"], change["after"]):
+                raise RepairPaused("repair_inputs_changed:spec installation")
         return saved["spec"], []
     ins = (codeagent.safe_read(out / "task" / "instruction.md", root=root) or "")[:4000]
     df = (codeagent.safe_read(out / "task" / "environment" / "Dockerfile", root=root) or "")[:2000] if authored else ""
@@ -1384,8 +1423,6 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
           "Return ONLY ONE corrected JSON object."
     )
     r = _repair_response(P, it, "spec", "S5G", "S5G_spec_repair", identity, prompt, 8000)
-    if r is None:
-        return None
     try:
         cand = extract_json(r.text)
     except (ValueError, TypeError) as exc:
@@ -1401,7 +1438,18 @@ def _repair_authored_spec(P, it, spec: dict, errs: list[str], out: Path, rec: di
     if new_errs or not acceptable(cand):
         write_json(receipt, dict(ok=False, orig_errors=errs, remaining_errors=new_errs, usd=r.usd, model=r.model))
         return None
-    write_json(receipt, dict(ok=True, identity=identity, spec=cand, orig_errors=errs, usd=r.usd, model=r.model))
+    attempt = read_json(path)
+    spec_receipt = dict(ok=True, identity=identity, spec=cand, orig_errors=errs, usd=r.usd, model=r.model)
+    outputs = {"_spec/spec.json": cand, "_spec/depgraph.json": cand["depgraph"]}
+    changes = {rel: dict(before=attempt.get("before", {}).get(rel),
+                         after=hashlib.sha256(json.dumps(obj, indent=1, ensure_ascii=False).encode()).hexdigest())
+               for rel, obj in outputs.items()}
+    attempt["files"] = changes
+    _durable_repair_record(path, attempt)
+    for rel, change in changes.items():
+        if _file_hash(it.p(rel)) not in (change["before"], change["after"]):
+            raise RepairPaused("repair_inputs_changed:spec installation")
+    _durable_repair_record(receipt, spec_receipt)
     P.store.event("s5g_spec_repaired", item=it.item_id, orig_errors=errs[:5], usd=r.usd)
     return cand, []
 
@@ -1521,6 +1569,7 @@ def _s5g(P, it):
     if fixed:
         P.store.event("s5g_spec_normalized", item=it.item_id, image_packages=fixed[:10])
     errs = validate_spec(spec, P.cfg)
+    repaired = None
     if errs and codegate.ccfg(P.cfg).get("spec_repair", False):
         repaired = _repair_authored_spec(P, it, spec, errs, out, rec, version, images, authored)
         if repaired is not None:
@@ -1585,6 +1634,13 @@ def _s5g(P, it):
     write_json(it.p("_spec", "author_code.json"), author)
     write_json(it.p("_spec", "spec.json"), spec)
     write_json(it.p("_spec", "depgraph.json"), spec["depgraph"])
+    if repaired is not None:
+        identity = read_json(it.p("S5G_spec_repair.json"))["identity"]
+        path = it.p(f"S5G_spec_repair-{_repair_key(identity)}.json")
+        attempt = read_json(path)
+        if attempt:
+            attempt["state"] = "installed"
+            _durable_repair_record(path, attempt)
     if design is not None:
         if hround:
             hr = read_json(it.p("harden", f"round-{hround}", "record.json"), {}) or {}
@@ -1633,11 +1689,27 @@ def image_retry_due(it):
     return retry_at is None or retry_at <= time.time()
 
 
+def _file_hash(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        return "non-regular"
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def _lint_identity(it):
+    env = it.p("task/environment")
+    delivery = read_json(it.p("S5G_result.json"), {})
+    files = {f"task/environment/{p.name}": _file_hash(p) for p in env.iterdir()} if env.is_dir() else {}
+    files["_spec/spec.json"] = _file_hash(it.p("_spec/spec.json"))
+    return dict(job=delivery.get("job"), trial=read_json(it.p("S5G/run.json"), {}).get("trial"),
+                contract_version=delivery.get("prompt_version"), inputs=files)
+
+
 def _repair_dockerfile_lint(P, it, result) -> bool:
     """Single lightweight model call to repair S6I Dockerfile lint errors before triggering a full S5G re-author."""
     import tempfile
     from .models import parse_files
     env = it.p("task", "environment")
+    identity = _lint_identity(it)
     df_path = env / "Dockerfile"
     spec = read_json(it.p("_spec", "spec.json"), {}) or {}
     context_files = sorted(p.name for p in env.iterdir() if p.is_file() and not p.is_symlink())
@@ -1662,14 +1734,7 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
           "If spec.image.base must change to match the final FROM, also include === FILE: _spec/image_base.txt === "
           "with the exact new base string."
     )
-    delivery = read_json(it.p("S5G_result.json"), {})
-    identity = dict(job=delivery.get("job"), contract_version=delivery.get("prompt_version"),
-                    trial=read_json(it.p("S5G/run.json"), {}).get("trial"),
-                    spec_sha256=hashlib.sha256(it.p("_spec/spec.json").read_bytes()).hexdigest()
-                    if it.p("_spec/spec.json").is_file() else None)
     r = _repair_response(P, it, "repair", "S8", "S6I_lint_repair", identity, prompt, 4000)
-    if r is None:
-        return False
     try:
         patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     except (ValueError, TypeError) as exc:
@@ -1713,28 +1778,52 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
     if errs:
         write_json(it.p("S6I_lint_repair.json"), dict(receipt, ok=False))
         return False
-    candidate = dict(files={Path(rel).name: body for rel, body in patch.items()
-                            if rel.startswith("task/environment/")}, receipt=receipt)
+    path = it.p(f"S6I_lint_repair-{_repair_key(identity)}.json")
+    attempt = read_json(path)
+    bodies = {rel: body for rel, body in patch.items() if rel.startswith("task/environment/")}
     if "_spec/image_base.txt" in patch:
-        candidate["spec"] = cand_spec
-    _durable_repair_record(it.p("S6I_lint_candidate.json"), candidate)
-    _install_lint_candidate(P, it, candidate)
+        bodies["_spec/spec.json"] = json.dumps(cand_spec, indent=1, ensure_ascii=False)
+    attempt["files"] = {rel: dict(before=identity["inputs"].get(rel),
+                                  after=hashlib.sha256(body.encode()).hexdigest(), body=body)
+                        for rel, body in bodies.items()}
+    attempt["receipt"] = receipt
+    _durable_repair_record(path, attempt)
+    _install_lint_candidate(P, it, path, attempt)
     return True
 
 
-def _install_lint_candidate(P, it, candidate):
-    # The item lock covers the entire replay. Stage replacements outside the Docker build context.
-    for name, body in candidate["files"].items():
-        tmp = it.p("S6I_lint_install.tmp")
-        tmp.write_text(body)
-        tmp.replace(it.p("task", "environment", name))
-    if "spec" in candidate:
-        write_json(it.p("_spec", "spec.json"), candidate["spec"])
+def _install_lint_candidate(P, it, path, attempt):
+    current = _lint_identity(it)
+    # Project partially installed outputs back to their original hashes. All other
+    # files, including additions and removals, must still match exactly.
+    for rel, change in attempt["files"].items():
+        if current["inputs"].get(rel) == change["after"]:
+            if change["before"] is None:
+                current["inputs"].pop(rel, None)
+            else:
+                current["inputs"][rel] = change["before"]
+    if _repair_key(current) != attempt["attempt_key"]:
+        _discard_repair(path)
+        raise RepairInputsChanged("repair_inputs_changed:partial install")
+    for rel, change in attempt["files"].items():
+        actual = _file_hash(it.p(rel))
+        if actual == change["after"]:
+            continue
+        if actual != change["before"]:
+            _discard_repair(path)
+            raise RepairInputsChanged("repair_inputs_changed:partial install")
+        if rel == "_spec/spec.json":
+            write_json(it.p(rel), json.loads(change["body"]))
+        else:
+            tmp = it.p("S6I_lint_install.tmp")
+            tmp.write_text(change["body"])
+            tmp.replace(it.p(rel))
     it.state["dockerfile_lint_repaired"] = True
     it.save()
-    receipt = candidate["receipt"]
+    receipt = attempt["receipt"]
     write_json(it.p("S6I_lint_repair.json"), dict(receipt, ok=True))
-    it.p("S6I_lint_candidate.json").unlink()
+    attempt["state"] = "installed"
+    _durable_repair_record(path, attempt)
     P.store.event("s6i_dockerfile_lint_repaired", item=it.item_id, files=receipt["files"], usd=receipt["usd"])
 
 
@@ -1765,21 +1854,40 @@ def s6i(P, it):
         it.load()
         if it.state.get("stage") != "S6I" or (it.state["status"] != "active" and not image_retry_due(it)):
             return
-        candidate_path = it.p("S6I_lint_candidate.json")
-        if candidate_path.exists():
-            _install_lint_candidate(P, it, json.loads(candidate_path.read_text()))
-            return it.goto("S6I", "dockerfile lint repair recovered")
+        stale = None
+        if codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False):
+            legacy = it.p("S6I_lint_candidate.json")
+            if legacy.exists():
+                legacy.rename(legacy.with_suffix(".discarded"))
+                stale = RepairInputsChanged("repair_inputs_changed:unverified legacy candidate")
+            for path in it.dir.glob("S6I_lint_repair-*.json"):
+                if path.name.endswith(".discarded.json"):
+                    continue
+                attempt = read_json(path)
+                if attempt.get("state") == "response" and "files" in attempt:
+                    try:
+                        _install_lint_candidate(P, it, path, attempt)
+                    except RepairInputsChanged as exc:
+                        stale = exc
+                        continue
+                    return it.goto("S6I", "dockerfile lint repair recovered")
         result = taskimage.build(P.cfg, it.dir, state=it.state)
         if not result["ok"]:
             if it.state.get("image_resume_stage"):
                 raise taskimage.ImageUnavailable(f"S6I restore failed at {result['failed_gate']}: {result['error']}")
-            if (result["failed_gate"] == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
+            if (not stale and result["failed_gate"] == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
                     and it.p("task/environment/Dockerfile").is_file()
                     and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
-                if _repair_dockerfile_lint(P, it, result):
-                    return it.goto("S6I", "dockerfile lint repaired")
-                it.state["dockerfile_lint_repaired"] = True
-                it.save()
+                try:
+                    if _repair_dockerfile_lint(P, it, result):
+                        return it.goto("S6I", "dockerfile lint repaired")
+                except RepairInputsChanged as exc:
+                    stale = exc
+                else:
+                    it.state["dockerfile_lint_repaired"] = True
+                    it.save()
+            if stale and (it.state.get("image_retry_used") or not _can_reauthor(P, it)):
+                raise stale
             return _image_failure(P, it, result)
         _record_image_result(it, result)
         taskimage.record_base(taskimage.catalog_path(P.cfg), result["base"], it.item_id, result)
@@ -1941,6 +2049,14 @@ def _agent_admit(P, it, kind: str) -> None:
     P.store.event(f"{kind.lower()}_admitted", item=it.item_id, day=day)
 
 
+def _can_reauthor(P, it):
+    n = _jobs_used(it, "S5G")
+    per = int(codegate.ccfg(P.cfg).get("authoring_max_jobs", 2))
+    if it.state.get("harden_active"):               # each hardening round gets its own authoring_max_jobs
+        n -= int((it.state.get("harden_base") or {}).get("jobs", 0))
+    return n < per
+
+
 def _agent_reauthor(P, it, why: str, force: bool = False) -> bool:
     """Code-grounded items authored by the S5G agent go back to S5G (not to the single-call S5 / S6A) when S6B
     asks for a new spec or a regenerated reference; at most code.authoring_max_jobs jobs per item (plus that many
@@ -1948,11 +2064,7 @@ def _agent_reauthor(P, it, why: str, force: bool = False) -> bool:
     if not force and (not it.p("_spec", "author_code.json").exists() or
                       codegate.ccfg(P.cfg).get("authoring", "agent") != "agent"):
         return False
-    n = _jobs_used(it, "S5G")
-    per = int(codegate.ccfg(P.cfg).get("authoring_max_jobs", 2))
-    if it.state.get("harden_active"):               # each hardening round gets its own authoring_max_jobs
-        n -= int((it.state.get("harden_base") or {}).get("jobs", 0))
-    if n >= per:
+    if not _can_reauthor(P, it):
         it.finish("dropped", f"s5g_jobs_exhausted:{why}")
         return True
     it.state.pop("regen_6a", None)

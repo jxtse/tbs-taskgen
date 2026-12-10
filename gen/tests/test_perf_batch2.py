@@ -470,3 +470,31 @@ def test_lint_repair_restart_at_reservation(tmp_path, monkeypatch, boundary):
         assert item.load().state["status"] == "paused"
         assert not client.log
     assert not item.state.get("image_retry_used")
+
+
+@pytest.mark.parametrize("partial,edited", [(True, "Dockerfile"), (True, "requirements.txt"),
+                                           (False, "Dockerfile"), (False, "requirements.txt")])
+def test_lint_replay_preserves_newer_edit(tmp_path, monkeypatch, partial, edited):
+    patch = ("=== FILE: task/environment/Dockerfile ===\nFROM python:3.12-slim\n=== END ===\n"
+             "=== FILE: _spec/image_base.txt ===\npython:3.12-slim\n=== END ===\n")
+    p, it, client = _lint_item(tmp_path, monkeypatch, patch)
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        if partial:
+            original = stages_a.write_json
+            def write(path, obj, **kwargs):
+                if path == it.p("_spec/spec.json"):
+                    interrupt()
+                original(path, obj, **kwargs)
+            m.setattr(stages_a, "write_json", write)
+        else:
+            m.setattr(stages_a, "save_raw", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            p.step(it)
+    changed = it.p("task/environment", edited)
+    changed.write_text("newer edit")
+    p.step(it)
+    assert changed.read_text() == "newer edit"
+    assert it.load().state["status"] == "paused"
+    assert not it.state.get("image_retry_used") and len(client.log) == 1

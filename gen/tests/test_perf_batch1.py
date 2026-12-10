@@ -283,7 +283,8 @@ def test_s5g_stop_hook_is_installed_and_blocks_invalid_spec(tmp_path, monkeypatc
     assert r.returncode == 0 and r.stdout.strip() == ""
 
 
-def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interruption", ["none", "before_send", "sent", "response", "partial", "network", "price"])
+def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch, interruption):
     bad_spec = dict(_image_spec(packages=["h5py==3.11.0"]), method_names=["FastSmoother"])
     good_spec = json.loads(json.dumps(bad_spec))
     bad_spec["depgraph"] = dict(bad_spec["depgraph"],
@@ -294,10 +295,50 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch):
     stages_a.prepare_authored_spec(good_spec, "cg-v10-lessons-v1", True, True)
     fc = FakeClient(P.ledger, P.cfg, [{"stage": "S5G", "text": json.dumps(good_spec)}])
     P._clients["spec"] = fc
-    P.run(max_steps=2, until="S5G")
+    assert P.step(it) == "ok"
+    if interruption in ("network", "price"):
+        if interruption == "price":
+            fc.name = "unpriced"
+            fc.real = True
+        else:
+            fc.script = [{"stage": "S5G", "error": "network"}]
+        assert P.step(it.load()) == "paused"
+        assert P.step(it.load()) == "skipped"
+        assert it.state["reason"] == ("model:config" if interruption == "price" else "model_error:S5G:network")
+        assert it.state["attempts"]["S5G:job"] == 1
+        return
+    if interruption != "none":
+        def crash(*args, **kwargs):
+            raise KeyboardInterrupt
+        with monkeypatch.context() as m:
+            if interruption == "before_send":
+                m.setattr(fc, "chat", crash)
+            elif interruption == "sent":
+                m.setattr(fc, "_call", crash)
+            elif interruption == "partial":
+                def interrupt_depgraph(path, obj, **kwargs):
+                    if path == it.p("_spec/depgraph.json"):
+                        crash()
+                    write_json(path, obj, **kwargs)
+                m.setattr(stages_a, "write_json", interrupt_depgraph)
+            else:
+                m.setattr(stages_a, "save_raw", crash)
+            with pytest.raises(KeyboardInterrupt):
+                P.step(it.load())
+    if interruption == "partial":
+        it.p("_spec/spec.json").write_text("newer edit")
+    P.step(it.load())
+    if interruption in ("sent", "partial"):
+        assert it.state["status"] == "paused" and it.state["attempts"]["S5G:job"] == 1
+        if interruption == "partial":
+            assert it.p("_spec/spec.json").read_text() == "newer edit" and len(fc.log) == 1
+        else:
+            assert it.state["reason"].startswith("repair_uncertain:") and not fc.log
+        return
     st = it.load().state
     assert st["stage"] == "S6I" and st["status"] == "active", st
-    assert fc.log and fc.log[0]["effort"] == "low"
+    assert len(fc.log) == 1 and fc.log[0]["effort"] == "low"
+    assert read_json(next(it.dir.glob("S5G_spec_repair-*.json")))["state"] == "installed"
     assert read_json(it.p("S5G_spec_repair.json"))["ok"] is True
     assert any(e["kind"] == "s5g_spec_repaired" for e in P.store.events())
 
