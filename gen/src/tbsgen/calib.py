@@ -349,7 +349,7 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
         if not c.get("teacher_available", True):
             return "label", "parked:teacher_unavailable", 0
         pend_t = sum(1 for r in pend if r.get("who") == "teacher")
-        if c.get("ds4_teacher_early_stop", False):
+        if cnt["ds_pass"] < int(c.get("ds4_medium_min", 2)) and c.get("ds4_teacher_early_stop", False):
             # Launch one teacher run at a time; a single pass immediately fixes the label to "hard".
             k = max(0, 1 - pend_t)
         else:

@@ -286,3 +286,9 @@ def test_pipeline_drops_item_on_item_review_usd_cap(tmp_path, monkeypatch):
     assert res == "ok"  # model stays available for other items
     it.load()
     assert it.state["status"] == "dropped" and it.state["reason"] == "item_review_usd_cap"
+
+
+def test_early_stop_medium_preserves_wave():
+    cfg = _cfg(ds4_teacher_on_medium=True, ds4_teacher_early_stop=True)
+    runs = [_r("glm", "pass")] * 2 + [_r("glm", "fail")] * 2
+    assert calib.ds4_plan(runs, cfg) == ("run", "teacher", 2)
