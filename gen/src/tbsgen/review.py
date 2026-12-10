@@ -165,7 +165,7 @@ def _short(s, n):
     return s if len(s) <= n else s[:n] + f" …[+{len(s) - n} chars]"
 
 
-def trace_digest(trial: Path, max_chars: int = 150_000) -> str:
+def trace_digest(trial: Path, max_chars: int = 150_000, *, body_only: bool = False) -> str:
     """Readable digest of a Claude Code stream-json trace (agent/claude-code.txt): every tool call (truncated),
     every assistant text, the last tool results, and the final result message."""
     f = trial / "agent" / "claude-code.txt"
@@ -226,7 +226,7 @@ def trace_digest(trial: Path, max_chars: int = 150_000) -> str:
         out += ["", "## Final result message",
                 f"subtype={final.get('subtype')} is_error={final.get('is_error')} num_turns={final.get('num_turns')} "
                 f"api_error_status={final.get('api_error_status')}", "", _short(final.get("result"), 8000)]
-    txt = "\n".join(out) + "\n"
+    txt = "\n".join(out[2:] if body_only else out) + "\n"
     if len(txt) > max_chars:                    # keep the head (approach) and the tail (outcome)
         txt = txt[: max_chars // 2] + "\n\n…[digest truncated]…\n\n" + txt[-max_chars // 2:]
     return txt
@@ -408,11 +408,13 @@ def write_bundle(item_dir: Path, dest: Path, state: dict, digest_kb: int = 150, 
             (d / f"{pre}verifier_test_stdout.txt").write_text(_tail(tr / "verifier" / "test-stdout.txt", 20000))
             (d / f"{pre}verifier_metrics.jsonl").write_text(_tail(tr / "verifier" / "metrics.jsonl", 20000))
             path = d / f"{pre}trace_digest.md"
-            digest = trace_digest(tr, digest_kb * 1000)
             reward = ((res.get("verifier_result") or {}).get("rewards") or {}).get("reward")
-            if (dedup_pass_student_traces and r.get("who") == "glm" and r.get("outcome") == "pass"
-                    and reward == 1 and not res.get("exception_info")):
+            dedup = (dedup_pass_student_traces and r.get("who") == "glm" and r.get("outcome") == "pass"
+                     and reward == 1 and not res.get("exception_info"))
+            digest = trace_digest(tr, digest_kb * 1000, body_only=dedup)
+            if dedup:
                 key = hashlib.sha256(digest.encode()).hexdigest()
+                digest = f"# Trace digest of {tr.name}\n\n{digest}"
                 retained = passing_digests.setdefault(key, path.relative_to(cal))
                 if retained != path.relative_to(cal):
                     digest = ("# Trace digest omitted (duplicate passing student run)\n\n"

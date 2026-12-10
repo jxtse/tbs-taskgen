@@ -93,7 +93,11 @@ def test_review_dedup_pass_student_traces(tmp_path):
     for who, n, out, rew, body in specs:
         jname = f"{who}-{n}"
         jd = jobs / jname
-        _mk_trial(jd, "t1", rew, body)
+        _mk_trial(jd, "different_trial" if n == 3 else "t1", rew, body)
+        # Exercise the head/tail truncation boundary with headings of different lengths.
+        trace = jd / ("different_trial" if n == 3 else "t1") / "agent/claude-code.txt"
+        trace.write_text(trace.read_text() + "".join(json.dumps({"type": "assistant", "message": {
+            "id": str(i), "content": [{"type": "text", "text": "step " + str(i) * 100}]}}) + "\n" for i in range(20)))
         runs.append(dict(who=who, n=n, model="m", job_name=jname, outcome=out,
                          result_type="pass" if out == "pass" else "fail_delivered",
                          minutes=5.0, cost_usd=1.0, state="finished", job_dir=str(jd),
@@ -103,7 +107,7 @@ def test_review_dedup_pass_student_traces(tmp_path):
     state = {"calib_label": "medium", "calib_epoch": 0, "review_round": 1, "history": []}
 
     cal = tmp_path / "bundle_dedup" / "calibration"
-    review.write_bundle(item_dir, cal.parent, state, digest_kb=60, dedup_pass_student_traces=True)
+    review.write_bundle(item_dir, cal.parent, state, digest_kb=1, dedup_pass_student_traces=True)
     assert len(json.loads((cal / "runs.json").read_text())) == 5
     assert "STUDENT_PASS_1_BODY" in (cal / "glm-1/t1.trace_digest.md").read_text()
     assert "STUDENT_PASS_2_BODY" in (cal / "glm-2/trace_digest.md").read_text()
