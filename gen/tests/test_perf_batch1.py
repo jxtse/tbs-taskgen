@@ -28,7 +28,7 @@ from test_taskimage import BASE, DF
 def test_pool_active_index_is_o_active_and_tracks_direct_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(pools, "INDEX_MIN_ITEMS", 5)
     cfg = load_config(None, {
-        "run": {"root": str(tmp_path / "run")},
+        "run": {"root": str(tmp_path / "run"), "pool_index": True},
         "concurrency": {
             "pools": {"opus": {"cap": 4, "reserve": {"teacher": 1, "review": 1}}, "deepseek": {"cap": 0}},
             "routes": {"S4c": "deepseek", "S5G": "opus", "S9:glm": "deepseek", "S9:teacher": "opus", "S9R": "opus"},

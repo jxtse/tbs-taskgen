@@ -31,7 +31,7 @@ def test_prune_preserves_publication(tmp_path, monkeypatch):
         return old
 
     monkeypatch.setattr(Path, "stat", stat)
-    p = SimpleNamespace(store=SimpleNamespace(root=tmp_path))
+    p = SimpleNamespace(cfg={"run": {"pool_index": True}}, store=SimpleNamespace(root=tmp_path))
     pools._prune_inactive(p, ["i"], set())
     assert fired and marker.is_file()
 
@@ -39,7 +39,27 @@ def test_prune_preserves_publication(tmp_path, monkeypatch):
 def test_marker_failure_forces_scan(tmp_path):
     index = tmp_path / ".pool-active"
     index.mkdir()
-    (index / ".ready").touch()
+    (index / pools.INDEX_READY).touch()
     (index / "i").mkdir()
     publish(tmp_path)
-    assert pools.active_item_ids(SimpleNamespace(store=SimpleNamespace(root=tmp_path))) is None
+    assert pools.active_item_ids(SimpleNamespace(cfg={"run": {"pool_index": True}}, store=SimpleNamespace(root=tmp_path))) is None
+
+
+def test_unresolved_legacy_intent_stays_indexed(tmp_path, monkeypatch):
+    from tbsgen.config import load_config
+    from tbsgen.pipeline import Pipeline
+    p = Pipeline(load_config(overrides={"run": {"root": str(tmp_path), "pool_index": True}}))
+    it = p.store.item("legacy")
+    it.goto("S9", "restart")
+    job = tmp_path / "late-job"
+    write_json(it.p("calib/runs.json"), [dict(job_name="late", who="glm", state="intent", job_dir=str(job))])
+    monkeypatch.setattr(pools, "INDEX_MIN_ITEMS", 0)
+    assert pools.running(p) == []
+    marker = tmp_path / pools.INDEX_DIR / "legacy"
+    assert marker.exists()
+    os.utime(marker, (0, 0))
+    assert pools.running(p) == [] and marker.exists()
+    job.mkdir()
+    assert [r["job"] for r in pools.running(p)] == ["late"]
+    p.cfg["run"]["pool_index"] = False
+    assert pools.active_item_ids(p) is None

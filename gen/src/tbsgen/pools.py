@@ -49,7 +49,7 @@ SLOT_STATES = ("reserved", "launched", "remote_unknown")
 
 #: active-slot directory index under <run>/.pool-active/ (bootstrapped once for runs > INDEX_MIN_ITEMS)
 INDEX_DIR = ".pool-active"
-INDEX_READY = ".ready"
+INDEX_READY = ".ready-v2"
 INDEX_MIN_ITEMS = 64
 RECONCILE_INTERVAL_S = 300.0
 PRUNE_GRACE_S = 10.0
@@ -253,8 +253,16 @@ def _bootstrap_index(P, dirs: list[Path], calib_occupied_items: set[str], agent_
         pass
 
 
+def _unresolved(item):
+    return any(isinstance(run, dict) and run.get("outcome") is None
+               for directory in ("calib", "review")
+               for run in read_json(item / directory / "runs.json", []) or [])
+
+
 def active_item_ids(P) -> list[str] | None:
     """Active item ids from `<run>/.pool-active/` when the index is ready and fresh, else None (full scan)."""
+    if not P.cfg["run"].get("pool_index", False):
+        return None
     idx = _index_dir(P)
     if (idx / ".invalid").exists() or not _index_ready_fresh(idx):
         return None
@@ -280,7 +288,7 @@ def _prune_inactive(P, candidate_ids: list[str], active_ids: set[str]) -> None:
                     from .stages_b import _occupied_slots
                     item = Path(P.store.root) / "items" / iid
                     if any((read_json(item / stage / "run.json", {}) or {}).get("state") in SLOT_STATES
-                           for stage in ("S4c", "S5G")) or _occupied_slots(P, item_ids=[iid]):
+                           for stage in ("S4c", "S5G")) or _unresolved(item) or _occupied_slots(P, item_ids=[iid]):
                         continue
                     marker.unlink(missing_ok=True)
         except OSError:
@@ -308,6 +316,10 @@ def running(P) -> list[dict]:
             out.append(dict(key=key, job=job, item=None))
         _prune_inactive(P, indexed, agent_active | calib_active)
         return out
+    index_enabled = P.cfg["run"].get("pool_index", False)
+    if index_enabled:
+        # Start marker publication before enumerating owners (including concurrent new items).
+        _index_dir(P).mkdir(parents=True, exist_ok=True)
     dirs = _items(P)
     agent_active = set()
     for d in dirs:
@@ -320,7 +332,8 @@ def running(P) -> list[dict]:
     for job, who in _occupied_slots(P, active_items=calib_active):
         key = "S9R" if who == "review" else f"S9:{who}"
         out.append(dict(key=key, job=job, item=None))
-    if len(dirs) > INDEX_MIN_ITEMS:
+    if index_enabled and len(dirs) > INDEX_MIN_ITEMS:
+        calib_active.update(d.name for d in dirs if _unresolved(d))
         _bootstrap_index(P, dirs, calib_active, agent_active)
     return out
 

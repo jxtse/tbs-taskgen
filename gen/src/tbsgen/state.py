@@ -79,7 +79,7 @@ def _active_item_dir(path: Path, obj) -> Path | None:
     item_dir = parent.parent
     if item_dir.parent.name != "items":
         return
-    return item_dir
+    return item_dir if (item_dir.parent.parent / ".pool-active").is_dir() else None
 
 
 def write_json(path: Path, obj, atomic: bool = True):

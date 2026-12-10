@@ -22,6 +22,7 @@ HARBOR_ROOT = os.environ.get("TBS_HARBOR_ROOT") or None     # directory holding 
 
 DEFAULTS: dict[str, Any] = {
     "run": {
+        "pool_index": False,  # enable only after every writer supports index publication
         "prioritize_live_polls": False,
         "throttle_idle_status": False,
         "root": None,                       # run directory; required
