@@ -242,27 +242,30 @@ def wired_gates(tmp_path, monkeypatch):
 
 def test_gate_wiring(tmp_path, monkeypatch, wired_gates):
     cfg, spec, arms, task = wired_gates
+    thresholds = {m["name"]: dict(direction="<=", threshold=1) for m in spec["metrics"]}
+    with (task / "instruction.md").open("a") as f:
+        f.write("Each check requires a score of at most 1.\n")
     cfg["thresholds"]["min_ref_margin_hidden"] = .10   # stricter than the default 0.05: the 7 % margin fails
-    rep = gates.run_gates(cfg, tmp_path, spec, {}, 1)
+    rep = gates.run_gates(cfg, tmp_path, spec, thresholds, 1)
     assert rep["blocking"] == ["oracle_margin"]
     assert rep["details"]["oracle_margin"][0] == ["mae_hidden", "hidden_score"]
     assert rep["details"]["coverage"]["na"] and rep["gates"]["hidden_parity"]
     assert arms == [("one_confident", "detA"), ("hidden_garbage", "detA")]
     cfg["thresholds"]["min_ref_margin_hidden"] = .07  # exactly the measured margin
-    rep = gates.run_gates(cfg, tmp_path, spec, {}, 2)
+    rep = gates.run_gates(cfg, tmp_path, spec, thresholds, 2)
     assert rep["ok"] and set(rep["nonblocking"]) == {"effort_floor", "data_realism"}
     cfg["gen"]["seeds"] = [1]
     arms.clear()
-    assert gates.run_gates(cfg, tmp_path, spec, {}, 4)["ok"]
+    assert gates.run_gates(cfg, tmp_path, spec, thresholds, 4)["ok"]
     assert arms == [("one_confident", "detA"), ("hidden_garbage", "detA")]
     monkeypatch.setattr(runner, "output_probe", lambda *a: {"ok": False})
     cfg["gates"]["blocking"].extend(["one_confident", "hidden_garbage", "coverage"])
-    only_probes = gates.run_gates(cfg, tmp_path, spec, {}, 5)
+    only_probes = gates.run_gates(cfg, tmp_path, spec, thresholds, 5)
     assert only_probes["ok"] and not only_probes["blocking"] and only_probes["gates"]["exploit"]
     assert {"coverage", "hidden_garbage"} <= set(only_probes["nonblocking"])
     (task / "instruction.md").write_text("## Audit copy\n≤ 0.1234567890123456")
     spec["generator_assumptions"] = [dict(assumption="a", stated=True, where="Noise is Gaussian")]
-    rep = gates.run_gates(cfg, tmp_path, spec, {}, 3)
+    rep = gates.run_gates(cfg, tmp_path, spec, thresholds, 3)
     assert {"threshold_format", "statement_clean", "assumptions_stated"} <= set(rep["blocking"])
 
 
@@ -1394,9 +1397,10 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     it.save()
     task.rename(it.p("task"))
     write_json(it.p("_spec/spec.json"), spec)
-    write_json(it.p("thresholds.json"), {"thresholds": {"score": {"threshold": 0.9, "direction": ">="},
-                                                        "mae_hidden": {"threshold": 1, "direction": "<=",
-                                                                       "separating": True}}})
+    # This test exercises statement repair. S6B and the staged verifier must agree on all four checks.
+    thresholds = {m["name"]: dict(threshold=1, direction="<=") for m in spec["metrics"]}
+    thresholds["mae_hidden"]["separating"] = True
+    write_json(it.p("thresholds.json"), {"thresholds": thresholds})
     (tmp_path / "S6A_measure.json").rename(it.p("S6A_measure.json"))
     it.state.update(stage="S7", post_revision=True, thresholds_locked=True, attempts={"S7": attempt - 1})
     P = SimpleNamespace(store=store, cfg=cfg)
@@ -1627,3 +1631,20 @@ def test_upgrade_v1_verifier_refuses_overlap_and_links(tmp_path):
     with pytest.raises(SystemExit, match="symlink"):
         upg.upgrade(link, tmp_path / "copy2", force=True)
     assert (tmp_path / "outside").read_text() == "keep"
+
+
+def test_reference_thresholds_on_second_seed(tmp_path, monkeypatch, wired_gates):
+    cfg, spec, _, _ = wired_gates
+    cfg["gen"]["seeds"] = [0, 1]
+    expected = {m["name"]: dict(direction="<=", threshold=1) for m in spec["metrics"]}
+    original = runner.test
+
+    def verifier(*args):
+        result = original(*args)
+        if args[-1] == "ref1":
+            result["metrics"][0].update(threshold=2, threshold_effective=1)
+        return result
+
+    monkeypatch.setattr(runner, "test", verifier)
+    rep = gates.run_gates(cfg, tmp_path, spec, expected, 1)
+    assert "runtime_thresholds" in rep["blocking"]
