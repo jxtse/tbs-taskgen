@@ -332,9 +332,9 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     ready = _ds4_ready(cnt)
     # An infra park of the current wave decides nothing when the decisive runs already fix the label: a passing
     # student among four failed launches still makes the item easy, and one live run may still change the count.
-    park = None if ready or pend else ds4_infra_park(runs, cfg)
+    park = None if ready else ds4_infra_park(runs, cfg)
     if park:
-        return "label", park, 0
+        return ("wait", None, 0) if pend else ("label", park, 0)
     if len(cnt["glm"]) < cnt["n_s"]:
         k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
         return ("run", "glm", k) if k > 0 else ("wait", None, 0)
