@@ -344,6 +344,7 @@ def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
         pipeline.cfg["budget"]["daily_calls_per_model"][client.name] = 0
     elif refusal == "item_budget":
         pipeline.cfg["budget"]["item_usd_cap"] = 1.25
+        pipeline.cfg["models"]["prices"][client.name] = {"in": 5, "out": 25}
         client.real = True
     elif refusal == "no_price":
         client.name = "unpriced"
@@ -580,3 +581,22 @@ def test_missing_repair_credential_skips_reservation(tmp_path, monkeypatch, role
     with p.ledger._db() as db:
         assert db.execute("SELECT count(*) FROM calls").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM breaker").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("day_cap,admitted", [(3.50, False), (3.65, True)])
+def test_repair_charge_preserves_fallback(tmp_path, monkeypatch, day_cap, admitted):
+    usage = {"input_tokens": 300_000, "output_tokens": 4_000}
+    p, it, client = _repair_with_fallback(tmp_path, monkeypatch, {"stage": "S8", "text": "invalid", "usage": usage},
+                                           lint_error="x" * 300_000)
+    p.cfg["budget"].update(daily_usd_total=day_cap, est_usd_per_call=1.50)
+    p.step(it)
+    assert bool(client.log) == admitted
+    with p.ledger._db() as db:
+        rows = db.execute("SELECT est_usd, usd FROM calls").fetchall()
+    if admitted:
+        [(estimate, charge)] = rows
+        assert charge == pytest.approx(1.60) and estimate >= charge
+    else:
+        assert rows == []
+    p.step(it)
+    assert it.load().state["reason"] == "S5G:agent_running"

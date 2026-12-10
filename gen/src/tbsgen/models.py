@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import time
@@ -111,12 +112,14 @@ class _Base:
         cached_prefix: optional static user-message prefix marked with an ephemeral prompt-cache breakpoint;
         cache_user: when True (and no cached_prefix), mark the user text block itself for caching so a subsequent
         continuation call sharing it as `cached_prefix` hits the prompt cache."""
-        if (stage == "S9P" or require_price) and self.real and not self.cfg["models"].get("prices", {}).get(self.name):
+        if (stage == "S9P" or require_price or optional_repair) and self.real and not self.cfg["models"].get("prices", {}).get(self.name):
             raise ModelError("config", f"missing models.prices entry for {self.name}")
-        if optional_repair:
+        estimate = None
+        if optional_repair and self.real:
             self._api_key()
+            estimate = self._repair_estimate(system, cached_prefix, user, cache_user, max_tokens)
         cid = self.ledger.reserve(self.name, stage, item, self.real, _sha(system, cached_prefix, user),
-                                  reservation_key=reservation_key, send=self.real or reservation_key is not None,
+                                  est_usd=estimate, reservation_key=reservation_key, send=self.real or reservation_key is not None,
                                   **({"fallback_job": fallback_job} if fallback_job is not None else {}))
         t0 = time.time()
         kw = {"effort": effort} if effort else {}
@@ -155,6 +158,27 @@ class _Base:
         usd = self.ledger.finish(cid, usage, latency=time.time() - t0, resp_model=resp_model,
                                  keep_unknown_estimate=keep_unknown_estimate, optional_repair=optional_repair)
         return ModelResult(text, resp_model or self.name, usage, usd, stop, round(time.time() - t0, 2), cid)
+
+    def _repair_estimate(self, system, cached_prefix, user, cache_user, max_tokens) -> float:
+        prices = self.cfg["models"]["prices"][self.name]
+        input_rate, output_rate = prices.get("in"), prices.get("out")
+        def valid_rate(value):
+            return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+        if not all(map(valid_rate, (input_rate, output_rate))):
+            raise ModelError("config", f"invalid repair token prices for {self.name}")
+        cache_rates = (prices.get("cache_read", input_rate), prices.get("cache_write", input_rate * 1.25))
+        if not all(map(valid_rate, cache_rates)):
+            raise ModelError("config", f"invalid repair cache prices for {self.name}")
+        if not max_tokens or max_tokens < 0:
+            raise ModelError("config", "repair requires an explicit output token limit")
+        # Allow one token per UTF-8 byte plus message framing. The system block
+        # can incur cache-write pricing even when the user prompt is uncached.
+        cached_bytes = len(system.encode()) + len(cached_prefix.encode())
+        user_bytes = len(user.encode()) + 64
+        cache_rate = max(input_rate, *cache_rates)
+        return (cached_bytes * cache_rate + user_bytes * (cache_rate if cache_user else input_rate)
+                    + max_tokens * output_rate) / 1e6
 
     def _api_key(self) -> str | None:
         return None
