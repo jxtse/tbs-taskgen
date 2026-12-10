@@ -410,8 +410,8 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
         return None
     out = _apply(P, it, policy, now, reason, n + 1, norm, same, counter)
     if policy.cost == PAID:
-        book["paid_day"] = today(now)
-        book["paid_count"] = _paid_used(book, today(now)) + 1
+        day = today(now)
+        book.update(paid_day=day, paid_count=_paid_used(book, day) + 1)
     return out
 
 

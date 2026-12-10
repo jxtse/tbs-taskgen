@@ -26,3 +26,13 @@ def test_api_outage_is_infra(tmp_path):
         (trial / "agent/claude-code.txt").write_text(json.dumps(
             dict(type="result", api_error_status=status, result=message)))
         assert calib.classify_trial(trial)["outcome"] == outcome
+
+
+def test_paid_quota_rollover(tmp_path):
+    p = pipeline(tmp_path)
+    it = item(p, "S6C", "parked", "model_error:S6C:server")
+    now = 1700000000
+    book = {"paid_day": retry.today(now - 86400), "paid_count": 50}
+    retry._maybe(p, it, now, p.cfg, book, False)
+    assert retry._maybe(p, it, now + 600, p.cfg, book, False)["applied"]
+    assert book["paid_count"] == 1
