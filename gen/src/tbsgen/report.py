@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .calib import manual_command
 from .budget import settled_call_usd, today
+from .stages import display, order_key
 from .state import read_json
 
 
@@ -129,14 +130,14 @@ def daily_report(P, day: str | None = None) -> Path:
         lines += [f"- 已放弃（需人工）：{k} {v}" for k, v in sorted(rt.get("exhausted", {}).items())] or ["- 已放弃：无"]
         lines.append(f"- 今日已用的付费重试：{rt.get('paid_today', 0)}")
     lines += ["", "## 当前阶段 × 状态", "", "| 阶段/状态 | 数 |", "|---|---|"]
-    lines += [f"| {k} | {v} |" for k, v in sorted(st["by_stage"].items())]
+    lines += [f"| {k} | {v} |" for k, v in st["by_stage"].items()]   # module order, from P.status()
     lines += ["", "## 丢弃 / 暂停 / 暂存原因", "", "| 原因 | 数 |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(st["reasons"].items(), key=lambda kv: -kv[1])] or ["| – | 0 |"]
     lines += ["", "## 阶段完成次数（累计）", "", "| 阶段 | 次数 |", "|---|---|"]
-    lines += [f"| {k} | {v} |" for k, v in sorted(stages_done.items())]
+    lines += [f"| {display(k)} | {v} |" for k, v in sorted(stages_done.items(), key=lambda kv: order_key(kv[0]))]
     lines += ["", f"## 模型花费（{day}，北京时间日）", "",
               "| 模型 | 阶段 | 真实 | 调用 | 失败 | 输入 tok | 输出 tok | 缓存读 | 美元 |", "|---|---|---|---|---|---|---|---|---|"]
-    lines += [f"| {r['model']} | {r['stage']} | {'是' if r['real'] else '否'} | {r['calls']} | {r['errors']} | "
+    lines += [f"| {r['model']} | {display(r['stage'])} | {'是' if r['real'] else '否'} | {r['calls']} | {r['errors']} | "
               f"{r['in_tok']} | {r['out_tok']} | {r['cache_read']} | {r['usd']:.4f} |" for r in led["rows"]]
     b = P.cfg["budget"]
     lines += ["", f"今日合计：{led['calls_total']} 次，${led['usd_total']:.4f}；累计：{led_all['calls_total']} 次，"

@@ -139,6 +139,44 @@ Every real model call goes through a sqlite budget ledger with daily and per-run
 circuit breaker. Real calls are refused until a daily budget is configured. Items resume from
 their last completed stage after a crash or a budget stop.
 
+### Pipeline modules
+
+The pipeline is one ordered list of modules (`gen/src/tbsgen/stages.py` is the source of truth).
+Each module owns one or more *internal stage ids*: the ids written to `state.json`, the spend
+ledger, `events.jsonl`, artefact file names and remote job names. Those ids are **kept unchanged**
+for compatibility — about a thousand items in flight and the whole spend ledger carry them, so the
+registry names the steps, it never renames the ids. `tbsgen status`, `tbsgen report` and
+`tbsgen run --until` / `reset --stage` / `resume --stage` accept module names.
+
+| # | Module | Internal ids | What it does |
+|---|---|---|---|
+| 01 | intake | S1 | paper record created |
+| 02 | screen | S2a, S2 | code-signal prescreen + LLM screen of the abstract |
+| 03 | fulltext | S3 | full text download |
+| 04 | code | S3b, S3c | confirm the authors' code exists, fetch and pin it |
+| 05 | probe | S4 | LLM feasibility probe on the full text |
+| 06 | runcheck | S4c | agent job: install and run the authors' code |
+| 07 | author | S5G (legacy S5, S6A) | agent job writes spec + task files (S5/S6A are the older model-authoring path) |
+| 08 | image | S6I | build the task image |
+| 09 | measure | S6A_run, S6B, S6M | run reference/mid/naive, set thresholds, rewrite mid baseline |
+| 10 | tests | S6C | write grader tests and statement |
+| 11 | gates | S7 | automatic quality gates |
+| 12 | repair | S8 | model repair loop |
+| 13 | package | PKG | package the task |
+| 14 | calibrate | S9 | difficulty calibration runs (student/teacher) |
+| 15 | review | S9R | review agent |
+| 16 | release | S10 | release |
+
+Five phases group the modules for documentation and dashboards: **supply** (01–05), **author**
+(06–08), **verify** (09–12), **calibrate** (13–14), **release** (15–16).
+
+`--stages` still takes the worker-group names the production drivers pass (`intake`, `code`,
+`agent`, `build`, `sandbox`, `calib`, `harden`), and a group name always wins over a module name of
+the same word: `--stages intake` is the supply worker (S1, S2a, S2, S3, S4), not module 01. Use
+`--stages screen` / `--stages measure` / `--stages verify` for new, narrower workers. A module name
+in `--until` maps to its last internal id; `reset --stage` rejects a module that covers more than one
+id and lists the ids to pick from.
+
 ## Quick start
 
 ### Hand this to your coding agent
