@@ -514,7 +514,8 @@ def check_verifier_resources(task: Path) -> list[str]:
 
 
 def check_task_slug(task: Path) -> list[str]:
-    slug = Path(task).name
+    # a package still under items/<id>/pkg is checked by the slug it declares (the released folder takes that name)
+    slug = official.validation_slug(Path(task))
     if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", slug):
         return [f"slug {slug!r} is not kebab-case (lowercase letters, digits, single hyphens)"]
     n = len(slug.split("-"))

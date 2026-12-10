@@ -631,3 +631,13 @@ def test_convert_rejects_multi_stage_recipe(tmp_path, location, step):
     with pytest.raises(ValueError, match="^multi-stage task recipe is not supported by the official converter$"):
         official.convert(src, dst, task_recipe=task_recipe)
     assert not dst.exists()
+
+
+def test_check_task_slug_uses_the_declared_slug_of_a_packaging_folder(tmp_path):
+    """A package still under items/<id>/pkg is checked by the slug it declares, not by the folder name `pkg`."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "task.toml").write_text('[task]\nname = "terminal-bench-science/a-b-c-d"\n')
+    assert official_ci.check_task_slug(pkg) == ["slug has 4 hyphen-separated tokens (max 3)"]
+    (pkg / "task.toml").write_text('[task]\nname = "terminal-bench-science/tg-doi-4b8fa1e92f929e05"\n')
+    assert official_ci.check_task_slug(pkg) == []
