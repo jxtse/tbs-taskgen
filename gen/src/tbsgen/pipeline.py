@@ -315,7 +315,7 @@ class Pipeline:
         alias = resolve_role(self.cfg, role) if role else None
         advisory = bool(it.state.get("prereview_pending")) and st in {"S7", "S8", "PKG"}
         stopped = False
-        if role:
+        if role and st != "S5G":
             name = getattr(self._clients.get(role) or self._clients.get(alias), "name", alias)
             stopped = name in self.stopped_models or alias in self.stopped_models
             if stopped and not advisory:
@@ -339,6 +339,8 @@ class Pipeline:
                     HANDLERS[st](self, it)
                 if B.harden_needs_step(it, self.cfg):
                     B.harden_step(self, it)     # a hardened version that failed to build: back to the old one
+        except A.SpecRepairDeferred:
+            return "skipped"
         except taskimage.ImageUnavailable as e:
             it.finish("paused", f"task image unavailable: {e}", paused_stage=st)
             return "paused"

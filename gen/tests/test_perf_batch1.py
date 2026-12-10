@@ -364,3 +364,22 @@ def test_inventory_timestamp_preserving_rewrite(tmp_path):
     path.write_text('{"target_group":{"t":"B"}}')
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert diversity.o70_quota(pipeline, item)["group"] == "B"
+
+
+@pytest.mark.parametrize("needs_repair", [False, True])
+def test_stopped_spec_model_ingests_finished_job(tmp_path, monkeypatch, needs_repair):
+    spec = dict(_image_spec(packages=["h5py==3.11.0"]), method_names=["FastSmoother"])
+    if needs_repair:
+        spec["depgraph"]["nodes"] = [n for n in spec["depgraph"]["nodes"] if n["kind"] != "deliverable"]
+    pipeline, item, _ = _agent_item(tmp_path, monkeypatch, _s5g_files(spec), stage="S5G")
+    pipeline.cfg["taskimage"]["enabled"] = True
+    pipeline.cfg["code"]["spec_repair"] = True
+    client = FakeClient(pipeline.ledger, pipeline.cfg, [])
+    pipeline._clients["spec"] = client
+    assert pipeline.step(item) == "ok"
+    pipeline.stopped_models.add(client.name)
+    result = pipeline.step(item.load())
+    assert item.p("S5G_result.json").exists()
+    assert result == ("skipped" if needs_repair else "ok")
+    assert item.load().state["stage"] == ("S5G" if needs_repair else "S6I")
+    assert not client.log and not list(item.dir.glob("S5G_spec_repair-*.json"))

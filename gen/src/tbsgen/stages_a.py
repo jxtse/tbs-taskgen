@@ -1247,6 +1247,10 @@ def _durable_repair_record(path, record):
         os.close(fd)
 
 
+class SpecRepairDeferred(Exception):
+    """A fresh paid spec repair must wait for the next worker pass."""
+
+
 def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     path = it.p(f"{name}-{key}.json")
@@ -1257,6 +1261,11 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         cid = attempt.get("call_id")
         if not (cid and P.ledger.confirmed_unsent(cid, it.item_id, stage)):
             return None
+    if stage == "S5G" and getattr(P, "stopped_models", None):
+        alias = resolve_role(P.cfg, role)
+        client = P._clients.get(role) or P._clients.get(alias)
+        if alias in P.stopped_models or getattr(client, "name", alias) in P.stopped_models:
+            raise SpecRepairDeferred
     try:
         client = P.client(role)
     except (KeyError, ValueError) as exc:
