@@ -336,12 +336,24 @@ _CLAUSE = re.compile(r"\s*(?:;|,\s*(?:and\s+|then\s+)?|\s+and\s+(?=(?:save|write
                      re.I)
 
 
+def _budget_clause(sentence: str) -> bool:
+    """The sentence carries an agent budget in one of its clauses although the whole sentence also states the
+    verifier's limit (\"Time budget: 2 hours; verifier timeout is 600 seconds.\")."""
+    clauses = _CLAUSE.split(sentence)
+    return len(clauses) > 1 and any(_budget_sentence(c) for c in clauses)
+
+
 def _without_budget(sentence: str) -> str:
     """The sentence without its agent-budget part.  A sentence that is only a budget goes; when the budget shares
-    the sentence with another requirement (\"Time budget: about 2 hours; save results in /app/output.\") only the
-    budget clause goes and the rest is kept, so no output requirement is lost with the budget."""
+    the sentence with another requirement (\"Time budget: about 2 hours; save results in /app/output.\") or with
+    the verifier's own limit, only the budget clause goes and the rest is kept."""
     if not _budget_sentence(sentence):
-        return sentence
+        if not _budget_clause(sentence):
+            return sentence
+        rest = [c.strip() for c in _CLAUSE.split(sentence) if c.strip() and not _budget_sentence(c)]
+        out = ", ".join(rest)
+        out = out[0].upper() + out[1:]
+        return out if re.search(r"[.!?]\**$", out) else out + "."
     clauses = _CLAUSE.split(sentence)
     if len(clauses) == 1:
         return ""
@@ -360,7 +372,7 @@ def has_agent_budget(text: str) -> bool:
     for i, line in enumerate(lines):
         if _HEADING.match(line.strip()) and _is_duration_line(_next_para(lines, i + 1)):
             return True
-        if any(_budget_sentence(x) for x in _sentences(line)):
+        if any(_budget_sentence(x) or _budget_clause(x) for x in _sentences(line)):
             return True
     return False
 
