@@ -183,3 +183,16 @@ def test_projected_area_cap(tmp_path):
     write_json(candidate.p("S1_candidate.json"), {"title": "astronomy"})
     assert diversity.admission(p, candidate, "S10").startswith("diversity:area_full:")
     assert candidate.state["diversity"]["S10"]["share"] == pytest.approx(6/21)
+
+
+def test_enumerate_past_invalid_state(tmp_path, caplog):
+    from test_calib_s9 import _env
+    p, [healthy], launches, _ = _env(tmp_path)
+    bad = p.store.item("bad")
+    bad.save()
+    path = bad.p("state.json")
+    path.write_bytes(b"{broken")
+    p.run(only=[healthy])
+    assert launches.exists() and p.store.item(healthy).state["status"] == "waiting"
+    assert str(path) in caplog.text
+    assert path.read_bytes() == b"{broken"

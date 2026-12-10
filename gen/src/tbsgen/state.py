@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import time
 import warnings
@@ -215,8 +216,14 @@ class Store:
         return Item(self.root, item_id).load()
 
     def items(self) -> list[Item]:
-        return [Item(self.root, d.name).load() for d in sorted((self.root / "items").iterdir())
-                if (d / "state.json").exists() or (d / "S1_candidate.json").exists()]
+        items = []
+        for directory in sorted((self.root / "items").iterdir()):
+            if (directory / "state.json").exists() or (directory / "S1_candidate.json").exists():
+                try:
+                    items.append(self.item(directory.name))
+                except ValueError as exc:
+                    logging.getLogger(__name__).warning("Skipping item %s: %s", directory.name, exc)
+        return items
 
     def event(self, kind: str, **data):
         with (self.root / "events.jsonl").open("a") as f:
