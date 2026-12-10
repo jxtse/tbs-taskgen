@@ -994,7 +994,8 @@ def _record_infra_signature(P, it, stage, rec):
 
 
 def _no_model_limit(P, it, stage):
-    return stage == "S5G" and len(_nostart(it, stage)) >= int(P.cfg["code"].get("no_model_retry_limit", 6))
+    used = len(_nostart(it, stage)) - it.state.get("s5g_no_model_offset", 0)
+    return stage == "S5G" and used >= int(P.cfg["code"].get("no_model_retry_limit", 6))
 
 
 def _retry_agent_infra(P, it, stage, rec):

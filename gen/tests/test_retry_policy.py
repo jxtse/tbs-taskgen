@@ -539,3 +539,20 @@ def test_an_only_pass_does_not_mark_the_scope_swept(tmp_path):
     assert [x["item"] for x in retry.sweep(p, now=t, only=[a.item_id])] == [a.item_id]
     assert b.item_id in [x["item"] for x in retry.sweep(p, now=t + 1)]
     assert retry.sweep(p, now=t + 2) == []                     # a full pass did mark it: interval applies again
+
+
+def test_resume_no_model_allowance(tmp_path):
+    from tbsgen import stages_a
+    p = pipeline(tmp_path)
+    reason = "s5g_no_model_retry_limit"
+    it = item(p, "S5G", "parked", reason)
+    jobs = [f"j{i}" for i in range(6)]
+    it.state["agent_nostart"] = {"S5G": jobs.copy()}
+    it.save()
+    assert p.resume((reason,)) == [it.item_id]
+    it.load()
+    assert it.state["agent_nostart"]["S5G"] == jobs
+    for i in range(6):
+        assert not stages_a._no_model_limit(p, it, "S5G")
+        stages_a._record_nostart(it, "S5G", f"next{i}")
+    assert stages_a._no_model_limit(p, it, "S5G")

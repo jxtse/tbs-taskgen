@@ -24,7 +24,7 @@ from .state import STAGES, Store, read_json, write_json
 
 HANDLERS = {"S1": A.s1, "S2a": A.s2a, "S3b": A.s3b, "S3c": A.s3c, "S4c": A.s4c, "S5G": A.s5g, "S2": A.s2, "S3": A.s3, "S4": A.s4, "S5": A.s5, "S6I": A.s6i, "S6A": A.s6a, "S6A_run": A.s6a_run, "S6M": A.s6m,
             "S6B": A.s6b, "S6C": B.s6c, "S7": B.s7, "S8": B.s8, "PKG": B.pkg, "S9": B.s9, "S9R": B.s9r, "S10": B.s10}
-DEFAULT_RESUME_REASONS = ("budget:", "model:", "parked:probe_unreviewed", *B.FORMAL_REVIEW_REASONS)
+DEFAULT_RESUME_REASONS = ("budget:", "model:", "parked:probe_unreviewed", "s5g_no_model_retry_limit", *B.FORMAL_REVIEW_REASONS)
 AGENT_STAGES = ("S4c", "S5G")     # code-grounded Harbor agent jobs: the item waits while its job runs
 MODEL_STAGES = {"S5": "spec", "S6A": "gen", "S6M": "gen", "S6C": "tests", "S8": "repair"}
 # sub-stages that are not in state.STAGES (for `run --until`): S6A_run is part of S6A; S6M (a model call) comes
@@ -556,9 +556,12 @@ class Pipeline:
                 # an item the retry sweep gave up on: a human re-activates it at its stage (the class starts over)
                 probe_park = probe_park or (it.state["status"] == "parked"
                                             and str(it.state.get("reason", "")).startswith("auto_retry_exhausted:"))
-                if (it.state["status"] == "paused" or probe_park) and str(it.state.get("reason", "")).startswith(reasons_prefix):
+                no_model_park = it.state["status"] == "parked" and it.state.get("reason") == "s5g_no_model_retry_limit"
+                if (it.state["status"] == "paused" or probe_park or no_model_park) and str(it.state.get("reason", "")).startswith(reasons_prefix):
                     if not self.ledger.window_allows(hist[-1]):
                         continue
+                    if no_model_park:
+                        it.state["s5g_no_model_offset"] = len(A._nostart(it, "S5G"))
                     it.state["stage"] = hist[-1].get("paused_stage", it.state["stage"])
                     it.state.setdefault("history", []).append(dict(stage=it.state["stage"], result="resume", ts=time.time()))
                     it.state.pop("reason", None)
