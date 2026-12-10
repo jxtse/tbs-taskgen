@@ -343,6 +343,9 @@ def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
     result = pipeline.step(item)
     assert not item.load().state.get("dockerfile_lint_repaired")
     assert not client.log
+    if refusal == "no_price":
+        assert result == "paused" and item.state["reason"] == "model:config"
+        assert not item.state.get("image_retry_used")
     if refusal == "item_budget":
         assert result == "paused" and item.state["reason"] == "budget:item_usd"
     if refusal == "budget":
@@ -375,3 +378,12 @@ def test_lint_repair_replays_partial_install(tmp_path, monkeypatch):
     assert read_json(spec_path)["image"]["base"] == "python:3.12-slim"
     assert read_json(item.p("S6I_lint_repair.json"))["ok"]
     assert len(client.log) == 1 and item.load().state["stage"] == "S6I"
+
+
+def test_lint_provider_failure_retains_retry(tmp_path, monkeypatch):
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    client.script = [{"stage": "S8", "error": "server"}]
+    assert pipeline.step(item) == "error"
+    assert not item.load().state.get("image_retry_used")
+    assert not item.state.get("dockerfile_lint_repaired")
+    assert item.state["stage"] == "S6I" and item.state["status"] == "active"

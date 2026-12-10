@@ -1446,10 +1446,10 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
         return False
     try:
         client = P.client("repair")
-    except (ModelError, KeyError, ValueError):
-        return False
+    except (KeyError, ValueError) as exc:
+        raise ModelError("config", f"invalid lint repair client: {exc}") from exc
     if client is None:
-        return False
+        raise ModelError("config", "missing lint repair client")
     spec = read_json(it.p("_spec", "spec.json"), {}) or {}
     context_files = sorted(p.name for p in env.iterdir() if p.is_file() and not p.is_symlink())
     manifests = "\n".join(
@@ -1473,16 +1473,14 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
           "If spec.image.base must change to match the final FROM, also include === FILE: _spec/image_base.txt === "
           "with the exact new base string."
     )
-    def mark_reserved(call):
-        it.state["dockerfile_lint_repaired"] = True
-        it.save()
-
+    r = client.chat(SYSTEM, prompt, stage="S8", item=it.item_id, max_tokens=4000, effort="low",
+                    require_price=True, retry_thinking=False)
+    it.state["dockerfile_lint_repaired"] = True
+    it.save()
+    save_raw(it, "S6I_lint_repair", r)
     try:
-        r = client.chat(SYSTEM, prompt, stage="S8", item=it.item_id, max_tokens=4000, effort="low",
-                        require_price=True, retry_thinking=False, on_reserved=mark_reserved)
-        save_raw(it, "S6I_lint_repair", r)
         patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
-    except (ModelError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         write_json(it.p("S6I_lint_repair.json"), dict(ok=False, orig_error=result.get("error"),
                                                       error=f"{type(exc).__name__}: {exc}"[:300]))
         return False
