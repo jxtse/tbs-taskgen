@@ -331,14 +331,19 @@ def _lint_item(tmp_path, monkeypatch, reply=""):
     return pipeline, item, client
 
 
-@pytest.mark.parametrize("refusal", ["budget", "item_budget", "no_price", "no_dockerfile", "missing_flag"])
+@pytest.mark.parametrize("refusal", ["budget", "item_budget", "no_price", "stopped", "breaker", "no_dockerfile", "missing_flag"])
 def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
     patch = "=== FILE: task/environment/Dockerfile ===\nFROM python:3.11-slim\n=== END ===\n"
     pipeline, item, client = _lint_item(tmp_path, monkeypatch, patch)
-    if refusal == "budget":
+    pipeline.cfg["code"]["authoring_max_jobs"] = 2
+    if refusal == "stopped":
+        pipeline.stopped_models.add(client.name)
+    elif refusal == "breaker":
+        pipeline.ledger.open_breaker(client.name, "unavailable")
+    elif refusal == "budget":
         pipeline.cfg["budget"]["daily_calls_per_model"][client.name] = 0
     elif refusal == "item_budget":
-        pipeline.cfg["budget"]["item_usd_cap"] = 0
+        pipeline.cfg["budget"]["item_usd_cap"] = 1.25
         client.real = True
     elif refusal == "no_price":
         client.name = "unpriced"
@@ -350,19 +355,9 @@ def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
     result = pipeline.step(item)
     assert not item.load().state.get("dockerfile_lint_repaired")
     assert not client.log
-    if refusal == "no_price":
-        assert result == "paused" and item.state["reason"] == "model:config"
-        assert not item.state.get("image_retry_used")
-    if refusal == "item_budget":
-        assert result == "paused" and item.state["reason"] == "budget:item_usd"
-    if refusal == "budget":
-        assert result == "paused" and item.state["reason"] == "budget:daily_calls"
-        assert not item.state.get("image_retry_used")
-        assert item.state["attempts"]["S5G:job"] == 1
-        pipeline.cfg["budget"]["daily_calls_per_model"].clear()
-        item.goto("S6I", "budget restored")
-        pipeline.step(item)
-        assert len(client.log) == 1 and item.load().state["dockerfile_lint_repaired"]
+    assert result == "ok"
+    assert item.state["stage"] == "S5G" and item.state["status"] == "active"
+    assert item.state["image_retry_used"]
 
 
 def test_lint_repair_replays_partial_install(tmp_path, monkeypatch):

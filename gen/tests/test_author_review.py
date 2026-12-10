@@ -41,8 +41,9 @@ def test_repair_preserves_contract(tmp_path, error):
                         ledger=Ledger(tmp_path / "ledger.sqlite", load_config()))
     args = (p, item, spec, ["no deliverable node"], tmp_path, {}, version, True, True)
     if error:
-        with pytest.raises(type(error)):
+        with pytest.raises(stages_a.RepairUnavailable) as refused:
             stages_a._repair_authored_spec(*args)
+        assert refused.value.__cause__ is error
     else:
         assert stages_a._repair_authored_spec(*args) is None
 

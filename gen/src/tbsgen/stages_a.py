@@ -1247,10 +1247,6 @@ def _durable_repair_record(path, record):
         os.close(fd)
 
 
-class RepairDeferred(Exception):
-    """A fresh paid repair must wait for the next worker pass."""
-
-
 class RepairUnavailable(Exception):
     """This job has consumed its repair or its saved response no longer applies."""
 
@@ -1299,7 +1295,7 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         alias = resolve_role(P.cfg, role)
         client = P._clients.get(role) or P._clients.get(alias)
         if alias in P.stopped_models or getattr(client, "name", alias) in P.stopped_models:
-            raise RepairDeferred
+            raise RepairUnavailable("repair model stopped")
     if stage == "S5G":
         attempt["before"] = {rel: _file_hash(it.p(rel)) for rel in ("_spec/spec.json", "_spec/depgraph.json")}
     attempt.update(identity=identity, attempt_key=key, state="reserved")
@@ -1315,14 +1311,8 @@ def _repair_response(P, it, role, stage, name, identity, prompt, max_tokens):
         response = client.chat(SYSTEM, prompt, stage=stage, item=it.item_id, max_tokens=max_tokens,
                                effort="low", require_price=True, retry_thinking=False,
                                reservation_key=ledger_key, keep_unknown_estimate=True)
-    except BudgetStop as exc:
-        # Admission refused this repair before the client sent a request.
-        exc.cancelled_unstarted = True
-        raise
-    except ModelError as exc:
-        if not P.ledger.repair_was_sent(ledger_key, it.item_id, stage):
-            raise
-        raise RepairUnavailable("sent repair failed") from exc
+    except (BudgetStop, ModelError) as exc:
+        raise RepairUnavailable(str(exc)) from exc
     attempt["state"] = "response"
     attempt["response"] = {k: getattr(response, k) for k in ("text", "model", "usage", "usd", "stop_reason")}
     _durable_repair_record(path, attempt)

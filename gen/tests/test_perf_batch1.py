@@ -303,8 +303,9 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch, 
         else:
             fc.script = [{"stage": "S5G", "error": "network"}]
         P.step(it.load())
-        assert it.state["status"] == ("paused" if interruption == "price" else "dropped")
-        assert it.state["reason"] == ("model:config" if interruption == "price" else "spec_invalid")
+        assert it.state["status"] == "dropped" and it.state["reason"] == "spec_invalid"
+        if interruption == "price":
+            assert not fc.log
         assert it.state["attempts"]["S5G:job"] == 1
         return
     if interruption != "none":
@@ -429,6 +430,8 @@ def test_stopped_spec_model_ingests_finished_job(tmp_path, monkeypatch, needs_re
     pipeline.stopped_models.add(client.name)
     result = pipeline.step(item.load())
     assert item.p("S5G_result.json").exists()
-    assert result == ("skipped" if needs_repair else "ok")
+    assert result == "ok"
+    if needs_repair:
+        assert item.load().state["reason"] == "spec_invalid"
     assert item.load().state["stage"] == ("S5G" if needs_repair else "S6I")
     assert not client.log and not list(item.dir.glob("S5G_spec_repair-*.json"))
