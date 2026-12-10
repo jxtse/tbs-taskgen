@@ -1267,9 +1267,7 @@ def _s9_label(P, it, what):
         runs = read_json(it.p("calib", "runs.json"), []) or []
         try:
             cnt = calib.ds4_counts(runs, P.cfg)
-            it.state["calib_counts"] = dict(ds_pass=cnt["ds_pass"], ds_n=len(cnt["glm"]), opus_pass=cnt["opus_pass"],
-                                            opus_n=len(cnt["tea"]), policy=calib.policy_tag(P.cfg),
-                                            flags=calib.ds4_flags(runs, P.cfg, what))
+            it.state["calib_counts"] = calib.ds4_summary(cnt, P.cfg, what)
         except calib._Park:
             pass
         _write_calib_summary(P, it, runs, what)
@@ -1886,6 +1884,9 @@ def _release_reviewed(P, it, previous, scopes):
         return it.goto("S9R", f"S10 review gate: {why}")
     epoch = it.state.get("calib_epoch", 0)
     runs = read_json(it.p("calib", "runs.json"), [])
+    if calib.policy(P.cfg) == "ds4":
+        counts = calib.ds4_counts(runs, P.cfg)
+        runs = counts["glm"] + counts["tea"]
     summ = [x for x in calib.run_summary(runs) if x["outcome"] is not None]
     rv, _ = current
     nv = (rv or {}).get("_normalized") or {}
@@ -1910,7 +1911,9 @@ def _release_reviewed(P, it, previous, scopes):
                   channel="frontier" if label == "frontier" else "main", **extra,
                   calib_runs=summ, result_types=[x["result_type"] for x in summ],
                   pkg_sha=sha, calib_epoch=epoch, review=rev, difficulty=_difficulty_summary(it))
-    if it.state.get("calib_counts"):
+    if calib.policy(P.cfg) == "ds4":
+        record["calib_counts"] = calib.ds4_summary(counts, P.cfg, label)
+    elif it.state.get("calib_counts"):
         record["calib_counts"] = it.state["calib_counts"]
     checked = it.state
     if it.load().state != checked:

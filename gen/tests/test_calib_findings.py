@@ -208,3 +208,20 @@ def test_harbor_retry_selects_final_trial(tmp_path):
     stages_b.ingest(P, P.store.item(iid), str(jd))
     got = _runs(P, iid)[0]
     assert (got["outcome"], got["cost_usd"]) == ("pass", 3)
+
+
+def test_release_uses_planner_cohort(tmp_path):
+    P, [iid], _, _ = _ds4_env(tmp_path)
+    it = P.store.item(iid)
+    runs = [_r("glm", o) for o in ("pass", "pass", "fail", "fail")]
+    runs += [_r("teacher", "fail"), _r("teacher", "fail")]
+    for i, run in enumerate(runs):
+        run.update(job_name=f"job{i}", pkg_sha=calib.pkg_sha(it.p("pkg")), epoch=0)
+    runs.insert(0, dict(runs[-1], policy="sequential", job_name="obsolete", outcome="pass"))
+    write_json(it.p("calib", "runs.json"), runs)
+    it.state.update(stage="S10", status="active", calib_label="medium", calib_counts={"ds_n": 99})
+    it.save()
+    stages_b.s10(P, it)
+    manifest = stages_b._live_release(P, iid)
+    assert manifest["calib_counts"]["ds_n"] == 4
+    assert [r["job_name"] for r in manifest["calib_runs"]] == [r["job_name"] for r in runs[1:]]

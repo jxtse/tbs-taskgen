@@ -378,6 +378,15 @@ def ds4_flags(runs: list[dict], cfg: dict, label: str) -> list[str]:
         cnt = ds4_counts(runs, cfg)
     except _Park:
         return []
+    return _ds4_flags(cnt, label)
+
+
+def ds4_summary(cnt: dict, cfg: dict, label: str) -> dict:
+    return dict(ds_pass=cnt["ds_pass"], ds_n=len(cnt["glm"]), opus_pass=cnt["opus_pass"],
+                opus_n=len(cnt["tea"]), policy=policy_tag(cfg), flags=_ds4_flags(cnt, label))
+
+
+def _ds4_flags(cnt, label):
     flags = []
     if label == "medium" and cnt["tea"] and not cnt["opus_pass"]:
         flags.append(f"opus_0of{len(cnt['tea'])}")
