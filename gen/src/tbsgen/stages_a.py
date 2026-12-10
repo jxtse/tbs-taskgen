@@ -582,7 +582,7 @@ def _observe_remote_agent(P, it, stage):
     return False
 
 
-def reconcile_parked_agent(P, it):
+def reconcile_parked_agent(P, it, in_scope):
     """Unpark a remote_unknown S4c / S5G item whose launcher has ended (failclass / launch evidence).
 
     A parked remote job is never stepped again, so a launcher that finished hours ago used to hold an agent
@@ -594,6 +594,8 @@ def reconcile_parked_agent(P, it):
     from .stages_b import item_lock
     with item_lock(it):
         it.load()
+        if not in_scope(it):
+            return False
         stage = it.state.get("stage")
         if (it.state.get("status") != "parked" or stage not in ("S4c", "S5G")
                 or not str(it.state.get("reason") or "").startswith("remote_unknown: ")):

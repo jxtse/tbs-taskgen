@@ -114,3 +114,39 @@ def test_worker_polls_remote_park(tmp_path, monkeypatch, stage):
                         lambda pipe, current: polls.append(current.item_id) or {"action": "ingest"})
     p.run(stages=STAGE_GROUPS["calib"])
     assert polls == [it.item_id]
+
+
+@pytest.mark.parametrize("mode", ["cutoff", "worker"])
+def test_run_limits_recovery(tmp_path, monkeypatch, mode):
+    from tbsgen import stages_a
+    p = pipeline(tmp_path)
+    if mode == "cutoff":
+        it = item(p, "S6M", "parked", "model_error:S6M:server")
+        retry.sweep(p, now=100, force=True)
+        p.run(until="S4", only=[it.item_id])
+        assert it.load().state["status"] == "parked"
+        assert not retry._book(p.store.root).get("paid_count")
+    else:
+        it = item(p, "S5G", "parked", "remote_unknown: job")
+        calls = []
+        monkeypatch.setattr(stages_a, "reconcile_parked_agent", lambda *args: calls.append(it.item_id))
+        p.run(stages=STAGE_GROUPS["intake"])
+        assert not calls
+
+
+def test_recovery_rechecks_worker_scope_under_lock(tmp_path, monkeypatch):
+    from tbsgen import codeagent, stages_a
+    p = pipeline(tmp_path)
+    it = item(p, "S5G", "parked", "remote_unknown: job")
+    reconcile = stages_a.reconcile_parked_agent
+    reads = []
+
+    def change_owner(*args, **kwargs):
+        it.state["stage"] = "S4c"
+        it.save()
+        return reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(stages_a, "reconcile_parked_agent", change_owner)
+    monkeypatch.setattr(codeagent, "read_agent_run", lambda *args: reads.append(args[-1]))
+    p.run(stages={"S5G"})
+    assert not reads

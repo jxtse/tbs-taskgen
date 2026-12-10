@@ -424,7 +424,7 @@ def _maybe(P, it, now: float, cfg: dict, book: dict, dry_run: bool) -> dict | No
 
 
 def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | None = None,
-          force: bool = False, stages: set[str] | None = None) -> list[dict]:
+          force: bool = False, stages: set[str] | None = None, selected=None, until=None) -> list[dict]:
     """One pass over the items: retry whatever class is due.
 
     Called by Pipeline.run at most once per ``retry.sweep_interval_s`` (``force`` bypasses that, as
@@ -443,6 +443,8 @@ def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | 
             return []                   # another worker is sweeping; the next pass sees the same items
         book = _book(P.store.root)
         key = ",".join(sorted(stages)) if stages else "*"
+        if until:
+            key += f":until={until}"
         last = (book.get("sweeps") or {}).get(key)
         interval = float(rc.get("sweep_interval_s", 300) or 0)
         # the interval paces full passes; an --only pass looks at a few named items and neither waits for nor
@@ -451,6 +453,8 @@ def sweep(P, now: float | None = None, dry_run: bool = False, only: list[str] | 
             return []
 
         def in_scope(it) -> bool:
+            if selected is not None:
+                return selected(it)
             if stages is None:
                 return True
             return it.state.get("stage") in stages or (

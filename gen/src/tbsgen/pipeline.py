@@ -412,8 +412,14 @@ class Pipeline:
         if until is not None and until not in registry.ORDER:
             raise ValueError(f"unknown stage {until!r}")
         poll_calib = poll_calib or stages is not None
-        retry.sweep(self, only=only, stages=stages)   # re-activate whatever transient class is due
         last = _stage_pos(until) if until else None
+
+        def in_scope(it):
+            stage = it.state["stage"]
+            return ((not only or it.item_id in only) and (last is None or _stage_pos(stage) <= last)
+                    and (stages is None or stage in stages or ("harden" in stages and B._in_hardening(it))))
+
+        retry.sweep(self, only=only, stages=stages, selected=in_scope, until=until)
         steps = 0
         progress = True
         made_progress = False
@@ -434,13 +440,13 @@ class Pipeline:
         # A remote_unknown agent item is parked, so the loop would never look at it again.  Reconcile the ones
         # whose launcher has demonstrably ended before filtering (failclass / calib.remote_end_evidence).
         for it in self.store.items():
-            if only and it.item_id not in only:
+            if not in_scope(it):
                 continue
             if not (it.state.get("status") == "parked" and it.state.get("stage") in AGENT_STAGES
                     and str(it.state.get("reason") or "").startswith("remote_unknown: ")):
                 continue
             try:
-                made_progress |= bool(A.reconcile_parked_agent(self, it))
+                made_progress |= bool(A.reconcile_parked_agent(self, it, in_scope))
             except Exception as exc:  # noqa: BLE001 - a bad job dir must not stop the run
                 self.store.event("remote_unknown_reconcile_error", item=it.item_id,
                                  err=f"{type(exc).__name__}: {exc}")
@@ -448,12 +454,7 @@ class Pipeline:
         def runnable(it) -> bool:
             if it.item_id in skipped:
                 return False
-            if stages is not None and it.state["stage"] not in stages and not (
-                    "harden" in stages and B._in_hardening(it)):
-                return False
-            if only and it.item_id not in only:
-                return False
-            if last is not None and _stage_pos(it.state["stage"]) > last:
+            if not in_scope(it):
                 return False
             if it.state["status"] == "active" or B.legacy_report_id(it):
                 return True
