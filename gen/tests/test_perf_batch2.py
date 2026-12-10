@@ -300,3 +300,52 @@ def test_early_stop_medium_preserves_wave():
     cfg = _cfg(ds4_teacher_on_medium=True, ds4_teacher_early_stop=True)
     runs = [_r("glm", "pass")] * 2 + [_r("glm", "fail")] * 2
     assert calib.ds4_plan(runs, cfg) == ("run", "teacher", 2)
+
+
+def _lint_item(tmp_path, monkeypatch, reply=""):
+    cfg = load_config(None, {
+        "run": {"root": str(tmp_path / "run")},
+        "code": {"dockerfile_lint_repair": True, "authoring_max_jobs": 1},
+        "budget": {"daily_usd_total": 100},
+    })
+    pipeline = Pipeline(cfg, clients={})
+    client = FakeClient(pipeline.ledger, cfg, [{"stage": "S8", "text": reply}])
+    pipeline._clients["repair"] = client
+    item = pipeline.store.item("repair")
+    item.state.update(stage="S6I", status="active", attempts={"S5G:job": 1})
+    item.p("task/environment").mkdir(parents=True)
+    item.p("task/environment/Dockerfile").write_text("FROM python:3.11-slim\nRUN pip install numpy\n")
+    write_json(item.p("_spec/spec.json"), {"image": {"base": "python:3.11-slim"}})
+    item.save()
+    monkeypatch.setattr(taskimage, "build", lambda *a, **kw: taskimage.lint_failure(["unpinned"]))
+    return pipeline, item, client
+
+
+@pytest.mark.parametrize("refusal", ["budget", "item_budget", "no_price", "no_dockerfile", "missing_flag"])
+def test_lint_repair_admission(tmp_path, monkeypatch, refusal):
+    pipeline, item, client = _lint_item(tmp_path, monkeypatch)
+    if refusal == "budget":
+        pipeline.cfg["budget"]["daily_calls_per_model"][client.name] = 0
+    elif refusal == "item_budget":
+        pipeline.cfg["budget"]["item_usd_cap"] = 0
+        client.real = True
+    elif refusal == "no_price":
+        client.name = "unpriced"
+        client.real = True  # exercise real pricing and ledger paths with offline transport
+    elif refusal == "missing_flag":
+        del pipeline.cfg["code"]["dockerfile_lint_repair"]
+    else:
+        item.p("task/environment/Dockerfile").unlink()
+    result = pipeline.step(item)
+    assert not item.load().state.get("dockerfile_lint_repaired")
+    assert not client.log
+    if refusal == "item_budget":
+        assert result == "paused" and item.state["reason"] == "budget:item_usd"
+    if refusal == "budget":
+        assert result == "paused" and item.state["reason"] == "budget:daily_calls"
+        assert not item.state.get("image_retry_used")
+        assert item.state["attempts"]["S5G:job"] == 1
+        pipeline.cfg["budget"]["daily_calls_per_model"].clear()
+        item.goto("S6I", "budget restored")
+        pipeline.step(item)
+        assert len(client.log) == 1 and item.load().state["dockerfile_lint_repaired"]

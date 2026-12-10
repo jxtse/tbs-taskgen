@@ -1424,7 +1424,6 @@ def image_retry_due(it):
 def _repair_dockerfile_lint(P, it, result) -> bool:
     """Single lightweight model call to repair S6I Dockerfile lint errors before triggering a full S5G re-author."""
     import tempfile
-    from .budget import BudgetStop
     from .models import ModelError, parse_files
     env = it.p("task", "environment")
     df_path = env / "Dockerfile"
@@ -1459,11 +1458,16 @@ def _repair_dockerfile_lint(P, it, result) -> bool:
           "If spec.image.base must change to match the final FROM, also include === FILE: _spec/image_base.txt === "
           "with the exact new base string."
     )
+    def mark_reserved(call):
+        it.state["dockerfile_lint_repaired"] = True
+        it.save()
+
     try:
-        r = client.chat(SYSTEM, prompt, stage="S8", item=it.item_id, max_tokens=4000, effort="low")
+        r = client.chat(SYSTEM, prompt, stage="S8", item=it.item_id, max_tokens=4000, effort="low",
+                        require_price=True, retry_thinking=False, on_reserved=mark_reserved)
         save_raw(it, "S6I_lint_repair", r)
         patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
-    except (BudgetStop, ModelError, ValueError, TypeError) as exc:
+    except (ModelError, ValueError, TypeError) as exc:
         write_json(it.p("S6I_lint_repair.json"), dict(ok=False, orig_error=result.get("error"),
                                                       error=f"{type(exc).__name__}: {exc}"[:300]))
         return False
@@ -1545,8 +1549,6 @@ def s6i(P, it):
                 raise taskimage.ImageUnavailable(f"S6I restore failed at {result['failed_gate']}: {result['error']}")
             if (result["failed_gate"] == "lint" and codegate.ccfg(P.cfg).get("dockerfile_lint_repair", False)
                     and not it.state.get("dockerfile_lint_repaired") and not it.state.get("image_retry_used")):
-                it.state["dockerfile_lint_repaired"] = True
-                it.save()
                 if _repair_dockerfile_lint(P, it, result):
                     return it.goto("S6I", "dockerfile lint repaired")
             return _image_failure(P, it, result)
