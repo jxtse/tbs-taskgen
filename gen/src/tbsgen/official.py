@@ -826,7 +826,9 @@ def readme(task_dir: Path, body: str) -> str:
 def _strip_pytest_imports(text: str) -> str:
     """Drop pytest from `python -c "import numpy, scipy, pytest"` sanity checks: it is no longer in the agent image."""
     def drop(match):
-        inner = re.sub(r"\s*,\s*pytest\b|\bpytest,\s*", "", match.group(2))
+        # a whole `pytest.<attr>` reference goes with the name: stripping only `, pytest` from
+        # `print(pandas.__version__, pytest.__version__)` leaves `pandas.__version__.__version__`
+        inner = re.sub(r"\s*,\s*pytest\b(?:\.\w+)*|\bpytest\b(?:\.\w+)*\s*,\s*", "", match.group(2))
         return match.group(1) + inner + match.group(3)
 
     return re.sub(r"(\bpython3?\s+-c\s*[\"'])([^\"']*)([\"'])", drop, text)
