@@ -856,3 +856,19 @@ def test_links_and_special_members_are_refused_by_the_content_identity(tmp_path)
     with pytest.raises(ValueError):
         stages_b._locked_tree_sha(linked)
     assert stages_b._locked_tree_sha(out) == base == stages_b._locked_tree_sha(src)
+
+
+@pytest.mark.parametrize("src, want", [
+    # production recipe (doi-4e17af53b46e2b74): the old rule left `pandas.__version__.__version__`
+    ('python -c "import numpy, scipy, pandas, pytest; print(numpy.__version__, scipy.__version__, '
+     'pandas.__version__, pytest.__version__)"',
+     'python -c "import numpy, scipy, pandas; print(numpy.__version__, scipy.__version__, pandas.__version__)"'),
+    ('python3 -c "import pytest, numpy; print(pytest.__version__, numpy.__version__)"',
+     'python3 -c "import numpy; print(numpy.__version__)"'),
+    ('python -c "import numpy, scipy, pytest"', 'python -c "import numpy, scipy"'),
+    ('python -c "import numpy, pytest_ctrf_helper"', 'python -c "import numpy, pytest_ctrf_helper"'),
+])
+def test_pytest_sanity_imports_are_dropped_with_their_attributes(src, want):
+    from tbsgen.official import _strip_pytest_imports
+    assert _strip_pytest_imports(src) == want
+    compile(want.split('"')[1], "<sanity>", "exec")
