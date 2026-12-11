@@ -279,6 +279,18 @@ def test_cli_resume_only(tmp_path):
     assert [P.store.item(i).state["status"] for i in ids] == ["paused", "active"]
 
 
+
+def test_cli_resume_without_stage_filter(tmp_path):
+    """`resume --only ID` with no --stage must not fail as an empty stage filter."""
+    from tbsgen.cli import main
+    P, ids, _, _ = _env(tmp_path, n_items=2)
+    for iid in ids:
+        P.store.item(iid).finish("paused", "model:config", paused_stage="S5")
+    cfgp = tmp_path / "c.toml"
+    cfgp.write_text("")
+    assert main(["resume", "--run", str(P.store.root), "--config", str(cfgp), "--only", ids[0]]) == 0
+    assert [P.store.item(i).state["status"] for i in ids] == ["active", "paused"]
+
 # ------------------------------------------------------------------ 1. environment-preparation hook
 def _hook(tmp_path, fail=False):
     s = tmp_path / "prep.sh"
