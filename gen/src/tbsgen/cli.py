@@ -117,7 +117,8 @@ def main(argv=None):
                                 "not started, nothing is paused")
         if name == "resume":
             s.add_argument("--only", default="", help="ID[,ID]: just these items")
-            s.add_argument("--stage", default="", type=_stage_ids_arg,
+            # default None: argparse runs `type` on string defaults, and "" is an empty filter (an error)
+            s.add_argument("--stage", default=None, type=_stage_ids_arg,
                            help="STAGE[,STAGE] or module/phase name: just items paused at these stages")
             s.add_argument("--reason", default=",".join(DEFAULT_RESUME_REASONS),
                            help="reason prefixes (comma-separated)")
