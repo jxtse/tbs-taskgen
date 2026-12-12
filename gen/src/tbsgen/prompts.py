@@ -222,7 +222,10 @@ scoring scripts.  Files you may change: {allowed}.  The data format notes in env
 by generator/generate.py: edit the text there.  Make the statement, the format notes, measure.py and the reference
 agree (when they disagree, follow what the reference solution actually does and what measure.py scores), and state
 any convention the reference relies on that a careful solver needs (ranges, boundary handling, units, names).  Never
-reveal the reference's algorithm, hidden-truth values or constants it is supposed to derive.
+reveal the reference's algorithm, hidden-truth values or constants it is supposed to derive: state mathematical
+definitions, I/O conventions and scoring targets only — do NOT write numbered solution steps, estimator recipes or
+procedural blueprints copied from the reference, and do NOT soften any legitimate scientific difficulty (tolerances,
+hidden-set regime shifts or per-object accuracy requirements) while fixing specification issues.
 Timing / memory metrics decide a run only when the spec's resource_metric_gating is true (now: {gating}); a timing
 issue (should the runtime gate at all?) is fixed by returning the pseudo-file _spec/resource_metric_gating with the
 single word true or false (thresholds stay as they are).

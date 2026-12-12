@@ -625,6 +625,8 @@ DEFAULTS: dict[str, Any] = {
         #   ds4_teacher_early_stop=True launches teacher runs 1 at a time on hard/frontier and stops on first pass
         "ds4_teacher_on_medium": True,
         "ds4_teacher_early_stop": False,
+        # Skip re-running 4x student on an item that already got label:easy and had no S5G/S8/hardening change since
+        "ds4_skip_prior_easy": False,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
