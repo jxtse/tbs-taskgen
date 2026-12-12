@@ -603,7 +603,7 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
     if rnd > 1:
         prev = ("\nThis is review round {rnd}: the task was revised after an earlier review (records/previous_reviews/, "
                 "records/review_revisions/<n>/{{before,patch}}/, records/thresholds.relock.json) and recalibrated from "
-                "scratch.  Check that the revision fixed the earlier blocking issues without loosening the task, and "
+                "scratch.  Check that the revision fixed the earlier blocking issues without loosening the task or turning instruction.md into a step-by-step recipe of the reference algorithm, and "
                 "judge the task as it is now.\n").format(rnd=rnd)
     if label == "frontier":
         prev += FRONTIER_NOTE
@@ -741,8 +741,11 @@ and see what the verifier says; compare the reference's convention with an alter
 
 - `pass`: no blocking issue.  Minor issues are fine and are recorded.
 - `revise`: at least one **blocking** issue that a local edit of the statement, the format notes, the test /
-  scoring scripts or an exploit baseline can fix *without loosening any threshold and without changing the
-  reference solution or the data*.  Up to {max_revisions} revision rounds are allowed per task; prefer revise
+  scoring scripts or an exploit baseline can fix *without loosening any threshold, without revealing the reference's
+  algorithm or turning the statement into a step-by-step recipe, and without changing the reference solution or the
+  data*.  If making the statement agree with the grader would require prescribing the reference's exact estimator or
+  step-by-step procedure (otherwise valid alternative methods fail), classify it as `core_invalid` (-> `drop`), not
+  `statement` (-> `revise`).  Up to {max_revisions} revision rounds are allowed per task; prefer revise
   whenever a local fix exists.
 - `drop`: a blocking issue that such an edit cannot fix.  Any fundamental blocking issue means drop, whatever the
   rest says.

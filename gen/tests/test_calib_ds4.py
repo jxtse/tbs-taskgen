@@ -185,3 +185,70 @@ def test_s9_sends_an_old_package_back_to_pkg(tmp_path):
     s9(P, P.store.item(iid))
     st = P.store.item(iid).state
     assert st["stage"] == "PKG" and counter.exists() is False
+
+
+def test_ds4_skip_prior_easy_drops_unchanged_and_keeps_revised(tmp_path):
+    """ds4_skip_prior_easy skips 4x student reruns on unchanged prior-easy items (e.g. policy migration / repackage)
+    but never skips items revised in S8, manually reset, superseded by a harder label, or switched to a new student."""
+    P, [iid], counter, jobs = _ds4_env(tmp_path, ds4_skip_prior_easy=True)
+    it = P.store.item(iid)
+    # Unchanged prior-easy migrated from sequential policy -> dropped immediately with 0 launches
+    it.state["history"] = [
+        {"stage": "S9", "result": "goto", "to": "S9R", "reason": "label:easy"},
+        {"stage": "S9R", "result": "regate", "to": "S9", "reason": "probe_policy_migration"},
+    ]
+    it.save()
+    P.step(it)
+    st = it.load().state
+    assert st["status"] == "dropped" and st["calib_label"] == "easy"
+    assert "prior easy unchanged" in st["reason"]
+    assert not counter.exists() and not it.p("calib", "runs.json").exists()
+
+    # Same history, but after an S8 review revision -> must NOT skip; launches ds4 students normally
+    (tmp_path / "rev").mkdir()
+    P2, [iid2], counter2, jobs2 = _ds4_env(tmp_path / "rev", ds4_skip_prior_easy=True)
+    it2 = P2.store.item(iid2)
+    it2.state["history"] = [
+        {"stage": "S9", "result": "goto", "to": "S9R", "reason": "label:easy"},
+        {"stage": "S9R", "result": "goto", "to": "S8", "reason": "review r1: revise (I1)"},
+        {"stage": "S8", "result": "goto", "to": "S6A_run", "reason": "review revision 1"},
+    ]
+    it2.save()
+    P2.step(it2)
+    assert it2.load().state["status"] == "waiting" and counter2.read_text().count("x") == 4
+
+    # Operator manual_reset -> must NOT skip
+    cfg_on = _cfg(ds4_skip_prior_easy=True)
+    st_reset = {"history": [
+        {"stage": "S9", "result": "goto", "to": "S9R", "reason": "label:easy"},
+        {"stage": "S9", "result": "manual_reset", "to": "S9"},
+    ]}
+    assert not calib.prior_easy_unchanged(st_reset, [], [], cfg_on)
+
+    # Superseded by a later hard label -> must NOT skip
+    st_hard = {"history": [
+        {"stage": "S9", "result": "goto", "to": "S9R", "reason": "label:easy"},
+        {"stage": "S9", "result": "goto", "to": "S9R", "reason": "label:hard"},
+        {"stage": "S9R", "result": "regate", "to": "S9", "reason": "probe_policy_migration"},
+    ]}
+    assert not calib.prior_easy_unchanged(st_hard, [], [], cfg_on)
+
+    # Different prior student model -> must NOT skip
+    st_easy = {"history": [{"stage": "S9", "result": "goto", "to": "S9R", "reason": "label:easy"}]}
+    other_model = [dict(who="glm", model="other-student", outcome="pass", ts=1.0)]
+    assert not calib.prior_easy_unchanged(st_easy, other_model, [], cfg_on)
+
+    # Existing decisive ds4 run on current package -> must NOT skip
+    assert not calib.prior_easy_unchanged(st_easy, _g("fail"), _g("fail"), cfg_on)
+
+    # Disabled by default -> must NOT skip
+    assert not calib.prior_easy_unchanged(st_easy, [], [], _cfg())
+
+
+def test_review_and_s8_prompts_forbid_algorithm_recipe_leakage():
+    """S8 revision and S9R review prompts forbid turning instruction.md into a step-by-step recipe of solve.py."""
+    from tbsgen import prompts, review
+    assert "step-by-step recipe" in review.REVIEW_PROMPT
+    assert "core_invalid" in review.REVIEW_PROMPT
+    assert "numbered solution steps" in prompts.S8_REVIEW
+    assert "do NOT soften any legitimate scientific difficulty" in prompts.S8_REVIEW

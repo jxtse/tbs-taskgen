@@ -323,6 +323,39 @@ def ds4_counts(runs: list[dict], cfg: dict) -> dict:
                 opus_timeouts=sum(1 for r in tea if is_timeout(r)))
 
 
+def prior_easy_unchanged(state: dict, all_runs: list[dict], pkg_runs: list[dict], cfg: dict) -> bool:
+    """True under ds4 (when calib.ds4_skip_prior_easy is enabled) if the item's latest S9 label was label:easy
+    under the same student model and no task-modifying or operator-reset step (S5G, S8, hardening, manual_reset)
+    happened since, and no decisive ds4 run has already completed on the current package."""
+    c = cfg["calib"]
+    if policy(cfg) != "ds4" or not c.get("ds4_skip_prior_easy", False):
+        return False
+    if state.get("harden_active") or state.get("harden_pending"):
+        return False
+    # Never override real ds4 evidence that already landed on the current package
+    if any(r.get("outcome") is not None for r in decisive_runs(current_runs(pkg_runs, cfg), cfg)):
+        return False
+    # If student runs are recorded, require the latest completed student run to match the configured student model
+    want_model = c.get("student_model")
+    glm_done = [r for r in _by_ingest(all_runs) if r.get("who") == "glm" and r.get("outcome") in ("pass", "fail")]
+    if want_model and glm_done and glm_done[-1].get("model") and glm_done[-1].get("model") != want_model:
+        return False
+    hist = state.get("history") or []
+    last_label_idx, last_label = None, None
+    for idx, h in enumerate(hist):
+        rsn = str(h.get("reason") or "")
+        if h.get("stage") == "S9" and h.get("result") in ("goto", "dropped", "done", "ok") and rsn.startswith("label:"):
+            last_label_idx, last_label = idx, rsn
+    if last_label_idx is None or not last_label.startswith("label:easy"):
+        return False
+    for h in hist[last_label_idx + 1:]:
+        if h.get("stage") in ("S5G", "S8", "S9b") or h.get("to") in ("S5G", "S8", "S9b"):
+            return False
+        if h.get("result") in ("harden", "variant", "manual_reset") or "hardening" in str(h.get("reason") or "").lower():
+            return False
+    return True
+
+
 def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     """("run", who, k): launch k more runs of who (k counts runs already pending); ("wait", None, 0): the needed
     runs are pending; ("label", label, 0)."""

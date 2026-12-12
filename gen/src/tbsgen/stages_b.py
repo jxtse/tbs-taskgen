@@ -1236,6 +1236,8 @@ def _s9(P, it):
         until = float(it.state.get("infra_backoff_until") or 0)
         if until > time.time():
             return it.finish("waiting", "calib:infra_backoff", job=runs[-1].get("job_name"), backoff_until=until)
+    if not any(r.get("outcome") is None and not _unstarted(r) for r in runs) and _s9_skip_prior_easy(P, it, runs):
+        return None
     if not runs and prereview_flow.start(P, it):
         return
     if calib.policy(P.cfg) == "ds4" and _ds4_repackage(P, it, runs):
@@ -1403,9 +1405,21 @@ def _ds4_repackage(P, it, runs) -> bool:
     return True
 
 
+def _s9_skip_prior_easy(P, it, runs) -> bool:
+    if not calib.prior_easy_unchanged(it.state, runs, _package_runs(it, runs), P.cfg):
+        return False
+    it.state["calib_label"] = "easy"
+    it.save()
+    P.store.event("calib_prior_easy_skipped", item=it.item_id)
+    finish_job_stage(P, it, "dropped", "label:easy (ds4: prior easy unchanged; skipped rerun)")
+    return True
+
+
 def _s9_ds4(P, it, runs, pending):
     """calib.policy = "ds4": launch every student run the rule needs (up to ds4_student_runs at once, each its own
     Harbor job; each run waits for a free slot like any S9 job), then the teacher runs, then label."""
+    if not pending and _s9_skip_prior_easy(P, it, runs):
+        return None
     act, what, k = calib.ds4_plan(_package_runs(it, runs), P.cfg)
     if it.state.get("harden_pending"):
         # ds4 has no hardening / variant loop: a stale pending start from another policy is cleared, not stepped
