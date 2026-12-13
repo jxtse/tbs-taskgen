@@ -1474,6 +1474,14 @@ def _ds4_current_label(P, it) -> str | None:
     return None
 
 
+def _ds4_parked_unreviewable(P, it) -> str | None:
+    """Return a decisive current-package parked:* label that is not reviewable under current config, else None."""
+    decisive, what = _ds4_plan_decision(P, it)
+    if decisive and what and what.startswith("parked") and not review.reviewable(P.cfg, what):
+        return what
+    return None
+
+
 def _ds4_ineligible_label(P, it) -> str | None:
     """Return an unkept ds4 label when hard-only switches (ds4_keep_medium=False or ds4_drop_teacher_all_pass=True)
     make an already-labelled S9R item ineligible for review/release under current config, else None."""
@@ -1826,7 +1834,7 @@ def manual_launch(P, it, job, attempt):
                 raise ValueError(drain_err)
             _cancel_surplus_teachers(P, it, runs)
             _cancel_surplus_students(P, it, runs)
-        elif _ds4_ineligible_label(P, it):
+        elif _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it):
             for r in runs:
                 if _unstarted(r) and not calib.remote_job(r, P.ledger) and not (
                         r.get("launch_permit") and not Path(r["launch_permit"]).exists()):
@@ -2438,7 +2446,7 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
             and _teacher_policy_changed(cfg)
             and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs) or _surplus_students(P, it, runs))):
         return True
-    if P is not None and stage == "S9R" and _ds4_ineligible_label(P, it):
+    if P is not None and stage == "S9R" and (_ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)):
         pending_r = [r for r in runs if r.get("outcome") is None]
         if not any(calib.remote_job(r, P.ledger) for r in pending_r):
             return True
@@ -2768,6 +2776,8 @@ def _s9r(P, it):
     scopes = _probe_scopes(it)
     review_disabled = not rv.get("enabled")
     ineligible_ds4 = _ds4_ineligible_label(P, it)
+    parked_ds4 = None if ineligible_ds4 else _ds4_parked_unreviewable(P, it)
+    stop_s9r_ds4 = ineligible_ds4 or parked_ds4
     for rec in runs:                                     # reconcile interrupted submissions / dead launches
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
@@ -2778,13 +2788,13 @@ def _s9r(P, it):
         if rec.get("outcome") is None and rec.get("state") in ("intent", "reserved"):
             started = calib.job_started(rec)
             if not started and not rec.get("launch_attempted"):
-                if (review_disabled or ineligible_ds4 or review.job_contract(rec) != review.CURRENT_CONTRACT
+                if (review_disabled or stop_s9r_ds4 or review.job_contract(rec) != review.CURRENT_CONTRACT
                         or set(scopes) - set(rec.get("suspected_scopes", []))):
                     _cancel_probe_job(P, it, rec, _save_review, kind="cancelled_unstarted")
                     if rec.get("state") == "remote_unknown":
                         return
                     continue
-            elif review_disabled or ineligible_ds4:
+            elif review_disabled or stop_s9r_ds4:
                 # A manual job needs adoption. An uncertain launcher must be drained without resubmitting it.
                 if started:
                     calib.adopt_started(rcfg, rec, P.ledger, save)
@@ -2833,9 +2843,16 @@ def _s9r(P, it):
         it.state["calib_label"] = ineligible_ds4
         it.save()
         return _finish_unkept_label(P, it, ineligible_ds4)
-    cur_ds4 = _ds4_current_label(P, it)
-    if cur_ds4 and cur_ds4 in calib.keep_labels(P.cfg) and cur_ds4 != it.state.get("calib_label"):
-        it.state["calib_label"] = cur_ds4
+    if parked_ds4:
+        if any(calib.remote_job(r, P.ledger) for r in pending):
+            return it.finish("waiting", f"awaiting remote review run before ds4 park ({parked_ds4})")
+        it.state["calib_label"] = parked_ds4
+        it.save()
+        return finish_job_stage(P, it, "parked", parked_ds4)
+    decisive_ds4, plan_lbl = _ds4_plan_decision(P, it)
+    if decisive_ds4 and plan_lbl and plan_lbl != it.state.get("calib_label") and (
+            plan_lbl in calib.keep_labels(P.cfg) or plan_lbl.startswith("parked")):
+        it.state["calib_label"] = plan_lbl
         it.save()
     if pending:
         return it.finish("waiting", f"awaiting review run {pending[-1]['job_name']}")

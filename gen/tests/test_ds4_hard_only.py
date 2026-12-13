@@ -440,7 +440,8 @@ def test_r2_closure_deferred_recompute_s9r_precedence_regate_and_paused_cleanup(
     repaired = _runs(P5, iid5)
     assert repaired[1]["outcome"] == "pass" and repaired[1].get("ledger_call") is not None
 
-    # 2d. Decisive current-package parked:* plan does not fall back to stale stored 'medium' in _ds4_ineligible_label.
+    # 2d. Decisive current-package parked:* plan parks via S9R with zero review launches (both review on and off),
+    #     instead of falling back to stale stored 'medium' or launching an Opus review.
     P2.cfg["calib"]["timeout_no_output"] = "park"
     runs_park = [
         dict(_r("glm", "fail", n=1), epoch=0, pkg_sha=sha2, result_type="timeout_no_output", job_name="p1", job_dir=str(tmp_path / "c2/p1")),
@@ -449,10 +450,17 @@ def test_r2_closure_deferred_recompute_s9r_precedence_regate_and_paused_cleanup(
         dict(_r("glm", "fail", n=4), epoch=0, pkg_sha=sha2, job_name="p4", job_dir=str(tmp_path / "c2/p4")),
     ]
     write_json(it2.p("calib", "runs.json"), runs_park)
-    it2.state.update(stage="S9R", status="active", calib_label="medium")
-    it2.save()
-    assert calib.ds4_plan(stages_b._package_runs(it2, runs_park), P2.cfg) == ("label", "parked:timeout_no_output", 0)
-    assert stages_b._ds4_ineligible_label(P2, it2) is None
+    for rev_on in (True, False):
+        P2.cfg["review"]["enabled"] = rev_on
+        it2.state.update(stage="S9R", status="active", calib_label="medium", review_round=1)
+        it2.save()
+        assert calib.ds4_plan(stages_b._package_runs(it2, runs_park), P2.cfg) == ("label", "parked:timeout_no_output", 0)
+        assert stages_b._ds4_ineligible_label(P2, it2) is None
+        stages_b.s9r(P2, it2)
+        it2.load()
+        assert it2.state["status"] == "parked"
+        assert it2.state["calib_label"] == "parked:timeout_no_output"
+        assert not _c2.exists() or _c2.read_text() == ""
 
     # 3. Frozen poll does not drop mid-regate (probe_migration_job_stage='S9')
     P3, [iid3], _c3, _j3 = _ds4_env(tmp_path / "c3", ds4_keep_medium=False, allow_submit=False)
