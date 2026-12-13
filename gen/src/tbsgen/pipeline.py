@@ -109,6 +109,89 @@ def _title_words(title: str) -> frozenset:
     return frozenset(w for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2 and w not in _STOP)
 
 
+def _read_json_safe(path: Path):
+    try:
+        return read_json(path, None)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _to_finite_float(v) -> float | None:
+    import math
+
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _load_easy_priors(cfg: dict) -> tuple[float | None, dict[str, float], dict[str, float], dict[str, str]]:
+    """Optional schedule.easy_priors_path: returns (base_easy, by_target, by_group, target_group).
+    Missing, unreadable or malformed files return (None, {}, {}, {}) so scheduling falls back to score order."""
+    sc = cfg.get("schedule") or {}
+    path_s = sc.get("easy_priors_path")
+    if not isinstance(path_s, str) or not path_s:
+        return None, {}, {}, {}
+    try:
+        p = Path(path_s)
+        if not p.is_absolute() and isinstance(cfg.get("config_path"), str) and cfg.get("config_path"):
+            p = Path(cfg["config_path"]).parent / p
+    except (OSError, TypeError, ValueError):
+        return None, {}, {}, {}
+    raw = _read_json_safe(p)
+    if not isinstance(raw, dict):
+        return None, {}, {}, {}
+    base_f = _to_finite_float(raw.get("base_easy"))
+    if base_f is None:
+        base_f = 0.5
+    by_target: dict[str, float] = {}
+    by_group: dict[str, float] = {}
+
+    def _val(v):
+        fv = _to_finite_float(v)
+        if fv is not None:
+            return fv
+        if isinstance(v, dict):
+            return _to_finite_float(v.get("easy_shrunk"))
+        return None
+
+    raw_by_target = raw.get("by_target")
+    if isinstance(raw_by_target, dict):
+        for k, v in raw_by_target.items():
+            fv = _val(v)
+            if fv is not None:
+                by_target[str(k)] = fv
+    raw_by_group = raw.get("by_group")
+    if isinstance(raw_by_group, dict):
+        for k, v in raw_by_group.items():
+            fv = _val(v)
+            if fv is not None:
+                by_group[str(k)] = fv
+    if not by_target and not by_group and raw_by_target is None and raw_by_group is None:
+        for k, v in raw.items():
+            if k in ("base_easy", "shrink_k"):
+                continue
+            fv = _val(v)
+            if fv is not None:
+                by_target[str(k)] = fv
+    target_group: dict[str, str] = {}
+    inv_s = (cfg.get("diversity") or {}).get("o70_inventory")
+    if isinstance(inv_s, str) and inv_s and by_group:
+        try:
+            ip = Path(inv_s)
+            if not ip.is_absolute() and isinstance(cfg.get("config_path"), str) and cfg.get("config_path"):
+                ip = Path(cfg["config_path"]).parent / ip
+        except (OSError, TypeError, ValueError):
+            ip = None
+        inv = _read_json_safe(ip) if ip is not None else None
+        if isinstance(inv, dict) and isinstance(inv.get("target_group"), dict):
+            target_group = {str(k): str(v) for k, v in inv["target_group"].items()}
+    return base_f, by_target, by_group, target_group
+
+
 class Pipeline:
     def __init__(self, cfg: dict, clients: dict | None = None, fetcher=None, *, init_deadline=None):
         root = cfg["run"]["root"]
@@ -395,7 +478,22 @@ class Pipeline:
             s2 = float(s) if isinstance(s, (int, float)) else float("-inf")
             key = (1.0, float(s4), s2) if isinstance(s4, (int, float)) else (0.0, float("-inf"), s2)
             info[it.item_id] = (c.get("_target") or "", key, c.get("title") or "")
-        by_score = sorted(items, key=lambda i: (tuple(-x for x in info[i.item_id][1]), i.item_id))
+        base_easy, by_target, by_group, target_group = _load_easy_priors(self.cfg)
+
+        def _target_easy(target: str) -> float:
+            if base_easy is None:
+                return 0.0
+            if target in by_target:
+                return by_target[target]
+            grp = target_group.get(target)
+            if grp and grp in by_group:
+                return by_group[grp]
+            return base_easy
+
+        by_score = sorted(
+            items,
+            key=lambda i: (round(_target_easy(info[i.item_id][0]), 6), tuple(-x for x in info[i.item_id][1]), i.item_id),
+        )
         if mode == "score":
             return by_score
         groups: dict[str, list] = {}
@@ -414,7 +512,14 @@ class Pipeline:
                         words.append(w)
                 groups[t] = placed + later
         out, k = [], 0
-        rows = sorted(groups.values(), key=lambda g: (tuple(-x for x in info[g[0].item_id][1]), info[g[0].item_id][0]))
+        rows = sorted(
+            groups.values(),
+            key=lambda g: (
+                round(_target_easy(info[g[0].item_id][0]), 6),
+                tuple(-x for x in info[g[0].item_id][1]),
+                info[g[0].item_id][0],
+            ),
+        )
         while any(k < len(g) for g in rows):
             out += [g[k] for g in rows if k < len(g)]
             k += 1

@@ -317,6 +317,10 @@ DEFAULTS: dict[str, Any] = {
         # within a target, a paper whose title shares >= this fraction of content words (Jaccard) with a paper
         # already placed earlier in that target is moved behind the others (method near-duplicates); 0 disables
         "similar_title_jaccard": 0.5,
+        # optional JSON file of historical shrunk easy rates (e.g. easy-priors.json with base_easy + by_group /
+        # by_target). When set, targets with lower easy rate (higher hard yield) are scheduled ahead of high-easy
+        # targets; missing / unreadable files fall back to the default score order.
+        "easy_priors_path": None,
     },
     # ---------------------------------------------------------------- automatic retry (retry.py)
     # Transient failures are retried automatically instead of waiting for a human: a class per failure kind, each
@@ -623,8 +627,16 @@ DEFAULTS: dict[str, Any] = {
         # Cost-saving ds4 toggles (conservative defaults preserve legacy tests; in prod set false / true):
         #   ds4_teacher_on_medium=False skips Opus teacher runs when ds_pass >= ds4_medium_min (label is already medium)
         #   ds4_teacher_early_stop=True launches teacher runs 1 at a time on hard/frontier and stops on first pass
+        #   ds4_keep_medium=False drops medium items (skipping teacher runs, S9R and S10) so only hard/frontier advance
+        #   ds4_student_early_stop=True (requires ds4_keep_medium=False) settles as medium and stops remaining student
+        #     runs as soon as ds_pass >= ds4_medium_min
+        #   ds4_drop_teacher_all_pass=True labels 0-1/4 student items where the teacher solved every run (e.g. 2/2) as
+        #     "teacher_easy" (dropped, skipping S9R/S10); cannot combine with ds4_teacher_early_stop
         "ds4_teacher_on_medium": True,
         "ds4_teacher_early_stop": False,
+        "ds4_keep_medium": True,
+        "ds4_student_early_stop": False,
+        "ds4_drop_teacher_all_pass": False,
         # Skip re-running 4x student on an item that already got label:easy and had no S5G/S8/hardening change since
         "ds4_skip_prior_easy": False,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
@@ -823,6 +835,15 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
             raise ValueError(f"calib.{key} must be a positive integer")
     if calib["ds4_medium_min"] > calib["ds4_student_runs"]:
         raise ValueError("calib.ds4_medium_min exceeds ds4_student_runs")
+    for key in ("ds4_keep_medium", "ds4_student_early_stop", "ds4_drop_teacher_all_pass"):
+        if type(calib[key]) is not bool:
+            raise ValueError(f"calib.{key} must be a boolean")
+    if calib["ds4_student_early_stop"] and calib["ds4_keep_medium"]:
+        raise ValueError("calib.ds4_student_early_stop requires calib.ds4_keep_medium = false")
+    if calib["ds4_drop_teacher_all_pass"] and calib["ds4_teacher_early_stop"]:
+        raise ValueError("calib.ds4_drop_teacher_all_pass cannot be combined with calib.ds4_teacher_early_stop")
+    if calib["ds4_drop_teacher_all_pass"] and calib["ds4_teacher_runs"] < 2:
+        raise ValueError("calib.ds4_drop_teacher_all_pass requires calib.ds4_teacher_runs >= 2")
     from . import pools
     if cfg["package"]["layout"] not in ("pipeline", "official"):
         raise ValueError("package.layout must be pipeline or official")
