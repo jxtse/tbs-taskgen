@@ -16,7 +16,7 @@ from tbsgen.config import load_config
 from tbsgen.pipeline import Pipeline
 from tbsgen.state import read_json, write_json
 
-from test_calib_ds4 import LIMITS, _cfg, _ds4_env, _r
+from test_calib_ds4 import LIMITS, _cfg, _ds4_env, _finish, _r, _runs, watch_tick
 
 
 def test_config_validation_hard_only_flags():
@@ -200,3 +200,125 @@ def test_schedule_easy_priors_orders_low_easy_targets_first(tmp_path):
     P.cfg["schedule"]["easy_priors_path"] = str(tmp_path / "does-not-exist.json")
     fallback_targets = [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)]
     assert fallback_targets[0] == "method:math-a"
+
+    # Malformed schemas, non-UTF8 files, and directory paths all fall back cleanly without crashing.
+    bad_schema = tmp_path / "bad-schema.json"
+    bad_schema.write_text(json.dumps({"by_group": [1, 2, 3], "by_target": "not-a-dict"}))
+    P.cfg["schedule"]["easy_priors_path"] = str(bad_schema)
+    assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:math-a"
+
+    bad_utf8 = tmp_path / "bad-utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+    P.cfg["schedule"]["easy_priors_path"] = str(bad_utf8)
+    assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:math-a"
+
+    P.cfg["schedule"]["easy_priors_path"] = str(tmp_path)  # directory path -> IsADirectoryError
+    assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:math-a"
+
+
+def test_s9_early_stop_ingests_already_finished_siblings_as_easy(tmp_path):
+    """P1-1: If all 4 local students finished and passed before S9 early-stops, ingest them so the label is easy (4/4)
+    instead of overwriting finished passes as outcome='infra' and mislabelling medium."""
+    P, [iid], _counter, jobs = _ds4_env(tmp_path, ds4_keep_medium=False, ds4_student_early_stop=True)
+    P.cfg["review"]["enabled"] = True
+    P.run()
+    runs = _runs(P, iid)
+    assert len(runs) == 4
+    # All 4 student runs finish on disk with reward=1.0 before the watcher finishes draining them.
+    for r in runs:
+        _finish(jobs, r["job_name"], reward=1.0, cost=1.0)
+    # Ingest only the first 2 via normal watcher/ingest, then enter S9 with runs #3 and #4 finished on disk.
+    it = P.store.item(iid)
+    for r in runs[:2]:
+        stages_b.ingest(P, it, r["job_dir"])
+    it.load()
+    it.state.update(stage="S9", status="active")
+    it.save()
+    stages_b.s9(P, it)
+    it.load()
+    assert it.state["status"] == "dropped"
+    assert it.state["calib_label"] == "easy"
+    assert it.state["calib_counts"]["ds_pass"] == 4
+    assert it.state["calib_counts"]["ds_n"] == 4
+    final_runs = _runs(P, iid)
+    assert [r["outcome"] for r in final_runs] == ["pass"] * 4
+    assert not any(r.get("abandoned") for r in final_runs)
+
+
+def test_s9_cancels_surplus_student_intent_before_launch_and_under_freeze(tmp_path):
+    """P1-2: Restart with 2 student passes + 1 unsent student intent must cancel the intent rather than launching it
+    or stranding its reservation under allow_submit=False."""
+    P, [iid], counter, _jobs = _ds4_env(tmp_path, ds4_keep_medium=False, ds4_student_early_stop=True)
+    it = P.store.item(iid)
+    sha = calib.pkg_sha(it.p("pkg"))
+    permit = it.p("calib", ".permit-g3")
+    permit.parent.mkdir(parents=True, exist_ok=True)
+    permit.write_text("ok")
+    runs = [
+        dict(_r("glm", "pass", n=1), epoch=0, pkg_sha=sha, job_name="g1", job_dir=str(tmp_path / "g1")),
+        dict(_r("glm", "pass", n=2), epoch=0, pkg_sha=sha, job_name="g2", job_dir=str(tmp_path / "g2")),
+        dict(_r("glm", None, n=3), epoch=0, pkg_sha=sha, state="intent", job_name="g3",
+             job_dir=str(tmp_path / "g3"), launch_permit=str(permit)),
+    ]
+    write_json(it.p("calib", "runs.json"), runs)
+
+    # Under allow_submit=False, reschedulable wakes and poll_calibration cancels g3 and drops the item.
+    P.cfg["calib"]["allow_submit"] = False
+    it.state.update(stage="S9", status="waiting")
+    it.save()
+    assert stages_b.reschedulable(P.cfg, it, P=P) is True
+    stages_b.poll_calibration(P, it)
+    it.load()
+    assert it.state["status"] == "dropped"
+    assert it.state["calib_label"] == "medium"
+    assert not counter.exists() or counter.read_text() == ""
+    saved = _runs(P, iid)
+    g3 = next(r for r in saved if r["job_name"] == "g3")
+    assert g3["outcome"] == "infra" and g3["cost_kind"] == "cancelled_unstarted"
+
+
+def test_ds4_unkept_drop_bypasses_timeout_review_override_and_s9r_rechecks_eligibility(tmp_path):
+    """P1-3: Unkept ds4 drops bypass timeout_fix_requires_review/probe_scopes, and an item already at S9R whose
+    label became ineligible (medium or 2/2 teacher_easy) is dropped without launching Opus S9R."""
+    P, [iid], counter, _jobs = _ds4_env(tmp_path, ds4_keep_medium=False, ds4_drop_teacher_all_pass=True)
+    P.cfg["review"]["enabled"] = True
+    it = P.store.item(iid)
+    sha = calib.pkg_sha(it.p("pkg"))
+
+    # Case A: timeout_fix_requires_review must not route a dropped medium item into S9R.
+    runs_med = [
+        dict(_r("glm", "pass", n=1), epoch=0, pkg_sha=sha, job_name="g1", job_dir=str(tmp_path / "g1")),
+        dict(_r("glm", "pass", n=2), epoch=0, pkg_sha=sha, job_name="g2", job_dir=str(tmp_path / "g2")),
+        dict(_r("glm", "fail", n=3), epoch=0, pkg_sha=sha, job_name="g3", job_dir=str(tmp_path / "g3")),
+        dict(_r("glm", "fail", n=4), epoch=0, pkg_sha=sha, job_name="g4", job_dir=str(tmp_path / "g4")),
+    ]
+    write_json(it.p("calib", "runs.json"), runs_med)
+    it.state.update(stage="S9", status="active", timeout_fix_requires_review=True)
+    it.save()
+    stages_b.s9(P, it)
+    it.load()
+    assert it.state["status"] == "dropped"
+    assert it.state["stage"] == "S9"
+    assert it.state["calib_label"] == "medium"
+
+    # Case B: item already parked/waiting at S9R with old hard label backed by 2/2 teacher passes -> dropped at S9R
+    # without launching any Opus review job.
+    runs_2of2 = [
+        dict(_r("glm", "fail", n=i), epoch=0, pkg_sha=sha, job_name=f"f{i}", job_dir=str(tmp_path / f"f{i}"))
+        for i in range(1, 5)
+    ] + [
+        dict(_r("teacher", "pass", n=1), epoch=0, pkg_sha=sha, job_name="t1", job_dir=str(tmp_path / "t1")),
+        dict(_r("teacher", "pass", n=2), epoch=0, pkg_sha=sha, job_name="t2", job_dir=str(tmp_path / "t2")),
+    ]
+    write_json(it.p("calib", "runs.json"), runs_2of2)
+    it.state.update(stage="S9R", status="waiting", calib_label="hard", review_round=1)
+    it.save()
+    assert stages_b.reschedulable(P.cfg, it, P=P) is True
+    it.state["status"] = "active"
+    it.save()
+    stages_b.s9r(P, it)
+    it.load()
+    assert it.state["status"] == "dropped"
+    assert it.state["calib_label"] == "teacher_easy"
+    assert not counter.exists() or counter.read_text() == ""
+

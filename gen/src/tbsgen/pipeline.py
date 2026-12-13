@@ -109,9 +109,18 @@ def _title_words(title: str) -> frozenset:
     return frozenset(w for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2 and w not in _STOP)
 
 
+def _read_json_safe(path: Path):
+    try:
+        return read_json(path, None)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+
+
 def _load_easy_priors(cfg: dict) -> tuple[float | None, dict[str, float], dict[str, float], dict[str, str]]:
     """Optional schedule.easy_priors_path: returns (base_easy, by_target, by_group, target_group).
-    Missing or unreadable files return (None, {}, {}, {}) so scheduling falls back to the score order."""
+    Missing, unreadable or malformed files return (None, {}, {}, {}) so scheduling falls back to score order."""
+    import math
+
     sc = cfg.get("schedule") or {}
     path_s = sc.get("easy_priors_path")
     if not path_s:
@@ -119,30 +128,36 @@ def _load_easy_priors(cfg: dict) -> tuple[float | None, dict[str, float], dict[s
     p = Path(path_s)
     if not p.is_absolute() and cfg.get("config_path"):
         p = Path(cfg["config_path"]).parent / p
-    raw = read_json(p, None)
+    raw = _read_json_safe(p)
     if not isinstance(raw, dict):
         return None, {}, {}, {}
     base = raw.get("base_easy")
-    base_f = float(base) if isinstance(base, (int, float)) else 0.5
+    base_f = float(base) if isinstance(base, (int, float)) and not isinstance(base, bool) and math.isfinite(base) else 0.5
     by_target: dict[str, float] = {}
     by_group: dict[str, float] = {}
 
     def _val(v):
-        if isinstance(v, (int, float)):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             return float(v)
-        if isinstance(v, dict) and isinstance(v.get("easy_shrunk"), (int, float)):
-            return float(v["easy_shrunk"])
+        if isinstance(v, dict):
+            ev = v.get("easy_shrunk")
+            if isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(ev):
+                return float(ev)
         return None
 
-    for k, v in (raw.get("by_target") or {}).items():
-        fv = _val(v)
-        if fv is not None:
-            by_target[str(k)] = fv
-    for k, v in (raw.get("by_group") or {}).items():
-        fv = _val(v)
-        if fv is not None:
-            by_group[str(k)] = fv
-    if not by_target and not by_group:
+    raw_by_target = raw.get("by_target")
+    if isinstance(raw_by_target, dict):
+        for k, v in raw_by_target.items():
+            fv = _val(v)
+            if fv is not None:
+                by_target[str(k)] = fv
+    raw_by_group = raw.get("by_group")
+    if isinstance(raw_by_group, dict):
+        for k, v in raw_by_group.items():
+            fv = _val(v)
+            if fv is not None:
+                by_group[str(k)] = fv
+    if not by_target and not by_group and raw_by_target is None and raw_by_group is None:
         for k, v in raw.items():
             if k in ("base_easy", "shrink_k"):
                 continue
@@ -155,7 +170,7 @@ def _load_easy_priors(cfg: dict) -> tuple[float | None, dict[str, float], dict[s
         ip = Path(inv_s)
         if not ip.is_absolute() and cfg.get("config_path"):
             ip = Path(cfg["config_path"]).parent / ip
-        inv = read_json(ip, None)
+        inv = _read_json_safe(ip)
         if isinstance(inv, dict) and isinstance(inv.get("target_group"), dict):
             target_group = {str(k): str(v) for k, v in inv["target_group"].items()}
     return base_f, by_target, by_group, target_group
