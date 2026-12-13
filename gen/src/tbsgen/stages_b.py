@@ -1207,9 +1207,14 @@ def _save_run(it, rec):
 
 
 def _finish_unkept_label(P, it, label):
-    if label == "easy" and calib.policy(P.cfg) == "ds4":
-        # Richard 2026-12-10: the student solved every run -> dropped (its trajectories stay in calib-jobs)
-        return finish_job_stage(P, it, "dropped", "label:easy (ds4: student solved every run)")
+    if calib.policy(P.cfg) == "ds4":
+        if label == "easy":
+            # Richard 2026-12-10: the student solved every run -> dropped (its trajectories stay in calib-jobs)
+            return finish_job_stage(P, it, "dropped", "label:easy (ds4: student solved every run)")
+        if label == "medium":
+            return finish_job_stage(P, it, "dropped", "label:medium (ds4: ds4_keep_medium=false)")
+        if label == "teacher_easy":
+            return finish_job_stage(P, it, "dropped", "label:teacher_easy (ds4: teacher solved every run)")
     if label == "easy":
         reason = "S9b exhausted" if difficulty.variant_enabled(P.cfg, it) else "not kept; S9b variants off"
         return it.finish("done", f"label:easy ({reason})")
@@ -1253,8 +1258,7 @@ def _s9(P, it):
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
         if rec.get("outcome") is None and rec.get("state") in ("intent", "reserved"):
-            reconcile_teacher = (rec.get("who") == "teacher" and calib.policy(P.cfg) == "ds4" and
-                                 (not c.get("ds4_teacher_on_medium", True) or c.get("ds4_teacher_early_stop", False))
+            reconcile_teacher = (rec.get("who") == "teacher" and _teacher_policy_changed(P.cfg)
                                  and calib.job_started(rec))
             if not c.get("allow_submit") and not rec.get("launch_attempted") and not reconcile_teacher:
                 return it.finish("waiting", f"calib {rec['job_name']} in state {rec['state']}; submit disabled")
@@ -1343,7 +1347,22 @@ def _cancel_surplus_teachers(P, it, runs):
 def _teacher_policy_changed(cfg):
     c = cfg["calib"]
     return calib.policy(cfg) == "ds4" and (not c.get("ds4_teacher_on_medium", True)
+                                            or not c.get("ds4_keep_medium", True)
                                             or c.get("ds4_teacher_early_stop", False))
+
+
+def _s9_early_drop_ready(cfg, what, pending) -> bool:
+    """True when ds4_student_early_stop decided an unkept drop label (medium/easy) while surplus student runs are
+    still live, so S9 can route directly into finish_job_stage -> _abandon_runs to stop them."""
+    c = cfg["calib"]
+    return (calib.policy(cfg) == "ds4"
+            and bool(c.get("ds4_student_early_stop", False))
+            and not c.get("ds4_keep_medium", True)
+            and bool(pending)
+            and isinstance(what, str)
+            and not what.startswith("parked")
+            and what not in calib.keep_labels(cfg)
+            and all(r.get("who") == "glm" for r in pending))
 
 
 def _surplus_teachers(P, it, runs):
@@ -1430,6 +1449,8 @@ def _s9_ds4(P, it, runs, pending):
     if act == "label" and not pending:
         return _s9_label(P, it, what)
     if act == "label":
+        if _s9_early_drop_ready(P.cfg, what, pending):
+            return _s9_label(P, it, what)
         # a park / label decided while runs are still out (e.g. an infra streak): let them finish first
         return it.finish("waiting", f"awaiting {pending[-1]['who']} run {pending[-1]['job_name']} (then {what})")
     if act == "run":
@@ -2252,12 +2273,16 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     if not any(calib.pending_launcher(r) for r in runs):
         return True
     # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
-    # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches)
+    # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches); also wake items
+    # whose student early-stop already fixed a dropped label while surplus student runs are still live.
     if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
         act, who, k = calib.ds4_plan(_package_runs(it, runs), cfg)
         if act == "run" and k > 0:
             # only the route the plan launches next: a full Opus pool must not hold back a DeepSeek student
             return _slots_full(P, who=who) is None
+        pending = [r for r in runs if r.get("outcome") is None]
+        if act == "label" and _s9_early_drop_ready(cfg, who, pending):
+            return True
     return False
 
 

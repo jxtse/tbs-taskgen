@@ -252,15 +252,16 @@ def policy(cfg: dict) -> str:
 
 
 DS4_KEEP = ("hard", "medium", "frontier")
+DS4_KEEP_HARD_ONLY = ("hard", "frontier")
 DS4_LEGACY = {"unstable": "medium"}     # an older rule's label has no ds4 meaning
 
 
 def keep_labels(cfg: dict) -> set[str]:
     """The labels an item is kept for (reviewed at S9R, then S10).  calib.policy = "ds4" has its own scale -- easy is
-    dropped, medium is a kept label -- so its keep set does not depend on calib.keep_labels, which stays the
-    sequential policy's setting."""
+    dropped, medium is kept unless calib.ds4_keep_medium is false -- so its keep set does not depend on
+    calib.keep_labels, which stays the sequential policy's setting."""
     if policy(cfg) == "ds4":
-        return set(DS4_KEEP)
+        return set(DS4_KEEP if cfg["calib"].get("ds4_keep_medium", True) else DS4_KEEP_HARD_ONLY)
     return set(cfg["calib"].get("keep_labels") or ())
 
 
@@ -372,13 +373,13 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     park = None if ready else ds4_infra_park(runs, cfg)
     if park:
         return ("wait", None, 0) if pend else ("label", park, 0)
+    if ready:
+        return "label", _ds4_label(cnt, c), 0
     if len(cnt["glm"]) < cnt["n_s"]:
         k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
         return ("run", "glm", k) if k > 0 else ("wait", None, 0)
     if cnt["ds_pass"] >= cnt["n_s"]:
         return "label", "easy", 0
-    if ready:
-        return "label", _ds4_label(cnt, c), 0
     if len(cnt["tea"]) < cnt["n_t"]:
         if not c.get("teacher_available", True):
             return "label", "parked:teacher_unavailable", 0
@@ -392,16 +393,24 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     return "label", _ds4_label(cnt, c), 0
 
 
+def _ds4_early_medium(cnt: dict, c: dict) -> bool:
+    return (not c.get("ds4_keep_medium", True)
+            and bool(c.get("ds4_student_early_stop", False))
+            and cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2)))
+
+
 def _ds4_ready(cnt: dict, c: dict | None = None) -> bool:
     """The decisive runs already fix the label (no further run can change it): every needed student and (unless
     skipped on medium or early-stopped on a passing teacher) every needed teacher run has an outcome."""
     c = c or {}
+    if _ds4_early_medium(cnt, c):
+        return True
     if len(cnt["glm"]) < cnt["n_s"]:
         return False
     if cnt["ds_pass"] >= cnt["n_s"]:
         return True
     is_medium = cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2))
-    if is_medium and not c.get("ds4_teacher_on_medium", True):
+    if is_medium and (not c.get("ds4_teacher_on_medium", True) or not c.get("ds4_keep_medium", True)):
         return True
     if not is_medium and c.get("ds4_teacher_early_stop", False) and cnt["opus_pass"] >= 1:
         return True
@@ -409,8 +418,13 @@ def _ds4_ready(cnt: dict, c: dict | None = None) -> bool:
 
 
 def _ds4_label(cnt: dict, c: dict) -> str:
-    return "medium" if cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2)) else \
-        ("hard" if cnt["opus_pass"] else "frontier")
+    if cnt["ds_pass"] >= cnt["n_s"]:
+        return "easy"
+    if cnt["ds_pass"] >= int(c.get("ds4_medium_min", 2)):
+        return "medium"
+    if c.get("ds4_drop_teacher_all_pass", False) and cnt["opus_pass"] >= cnt["n_t"]:
+        return "teacher_easy"
+    return "hard" if cnt["opus_pass"] else "frontier"
 
 
 def next_wave(runs: list[dict]) -> int:
