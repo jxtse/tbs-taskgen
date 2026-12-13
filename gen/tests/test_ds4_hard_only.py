@@ -417,15 +417,42 @@ def test_r2_closure_deferred_recompute_s9r_precedence_regate_and_paused_cleanup(
     assert drained[0]["outcome"] == "pass"
     assert drained[0].get("ledger_call") is not None
 
-    # 2c. _abandon_run keeps finished local S9 job pending (not abandoned infra) when ingestion fails.
+    # 2c. _abandon_run keeps finished local S9 job pending (not abandoned infra) when ingestion fails,
+    #     even if ledger settlement fails after _ingest_run sets probe['outcome'], AND watcher retries adoption
+    #     for a finished intent marked abandon_pending once its artifacts are repaired.
     bad_jd = Path(drained[1]["job_dir"])
     bad_jd.mkdir(parents=True, exist_ok=True)
     (bad_jd / "result.json").write_text('{"finished_at": "2026-12-13T00:00:00Z"}')
+    drained[1]["state"] = "intent"
+    drained[1].pop("ledger_call", None)
+    write_json(it5.p("calib", "runs.json"), drained)
     stages_b._abandon_run(P5, it5, drained[1], stages_b._save_run, "S9", "dropped")
     after_ab = _runs(P5, iid5)
     assert after_ab[1].get("outcome") is None
     assert after_ab[1].get("abandon_pending") is True
     assert not after_ab[1].get("abandoned")
+    # Repair artifacts -> watcher poll adopts and ingests the finished intent cleanly!
+    _finish(jobs5, after_ab[1]["job_name"], reward=1.0, cost=1.2)
+    it5.state.update(stage="S9", status="waiting")
+    it5.save()
+    res_poll = stages_b.poll_calibration(P5, it5)
+    assert res_poll and res_poll["action"] == "ingest"
+    repaired = _runs(P5, iid5)
+    assert repaired[1]["outcome"] == "pass" and repaired[1].get("ledger_call") is not None
+
+    # 2d. Decisive current-package parked:* plan does not fall back to stale stored 'medium' in _ds4_ineligible_label.
+    P2.cfg["calib"]["timeout_no_output"] = "park"
+    runs_park = [
+        dict(_r("glm", "fail", n=1), epoch=0, pkg_sha=sha2, result_type="timeout_no_output", job_name="p1", job_dir=str(tmp_path / "c2/p1")),
+        dict(_r("glm", "fail", n=2), epoch=0, pkg_sha=sha2, job_name="p2", job_dir=str(tmp_path / "c2/p2")),
+        dict(_r("glm", "fail", n=3), epoch=0, pkg_sha=sha2, job_name="p3", job_dir=str(tmp_path / "c2/p3")),
+        dict(_r("glm", "fail", n=4), epoch=0, pkg_sha=sha2, job_name="p4", job_dir=str(tmp_path / "c2/p4")),
+    ]
+    write_json(it2.p("calib", "runs.json"), runs_park)
+    it2.state.update(stage="S9R", status="active", calib_label="medium")
+    it2.save()
+    assert calib.ds4_plan(stages_b._package_runs(it2, runs_park), P2.cfg) == ("label", "parked:timeout_no_output", 0)
+    assert stages_b._ds4_ineligible_label(P2, it2) is None
 
     # 3. Frozen poll does not drop mid-regate (probe_migration_job_stage='S9')
     P3, [iid3], _c3, _j3 = _ds4_env(tmp_path / "c3", ds4_keep_medium=False, allow_submit=False)
