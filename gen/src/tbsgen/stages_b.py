@@ -456,10 +456,13 @@ def _abandon_run(P, it, rec, save, stage, status):
             and calib.policy(P.cfg) == "ds4" and not c.get("ds4_keep_medium", True)
             and c.get("ds4_student_early_stop", False)):
         try:
-            _ingest_run(P, it, rec, "S9", Path(rec["job_dir"]), after=False)
+            _ingest_finished_local_s9(P, it, rec)
             return
         except Exception as exc:
             P.store.event("ingest_error", item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            rec["abandon_pending"] = True
+            save(it, rec)
+            return
     if (rec.get("state") == "reserved" and rec.get("launch_attempted") and not calib.remote_job(rec, P.ledger)
             and not calib.job_started(rec) and calib.launch_evidence(c, rec) is False):
         return _settle_not_launched(P, it, rec, save, "local reservation never started")
@@ -1404,6 +1407,15 @@ def _s9_early_drop_ready(cfg, what, pending, ledger=None) -> bool:
             and all(r.get("who") in ("glm", "teacher") and not calib.remote_job(r, ledger) for r in pending))
 
 
+def _ingest_finished_local_s9(P, it, rec):
+    """Adopt an unstarted/unadopted finished local S9 run so its ledger_call is bound before ingesting its outcome."""
+    jd = Path(rec["job_dir"])
+    if rec.get("state") in ("intent", "reserved") or (not rec.get("ledger_call") and rec.get("model")):
+        rec.setdefault("item", it.item_id)
+        calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+    return _ingest_run(P, it, rec, "S9", jd, after=False)
+
+
 def _drain_finished_local_s9(P, it, runs):
     """Under ds4 hard-only + student early-stop, ingest any already-finished local S9 runs before deciding launches,
     cancelling surplus intents, or abandoning running siblings.  Returns (runs, err_reason_or_None)."""
@@ -1418,7 +1430,7 @@ def _drain_finished_local_s9(P, it, runs):
         jd = Path(r["job_dir"])
         if (read_json(jd / "result.json", {}) or {}).get("finished_at"):
             try:
-                _ingest_run(P, it, r, "S9", jd, after=False)
+                _ingest_finished_local_s9(P, it, r)
                 ingested = True
             except Exception as exc:
                 P.store.event("ingest_error", item=it.item_id, job=r.get("job_name"), error=str(exc)[:300])
@@ -1428,6 +1440,21 @@ def _drain_finished_local_s9(P, it, runs):
     return runs, None
 
 
+def _ds4_current_label(P, it) -> str | None:
+    """Return the decisive non-parked ds4_plan label from current-package S9 runs when hard-only switches are active."""
+    c = P.cfg["calib"]
+    if calib.policy(P.cfg) != "ds4" or (c.get("ds4_keep_medium", True) and not c.get("ds4_drop_teacher_all_pass", False)):
+        return None
+    s9_runs = _job_runs(P.cfg, it, "S9")
+    pkg_runs = _package_runs(it, s9_runs)
+    if not pkg_runs:
+        return None
+    act, what, _ = calib.ds4_plan(pkg_runs, P.cfg)
+    if act == "label" and isinstance(what, str) and not what.startswith("parked"):
+        return what
+    return None
+
+
 def _ds4_ineligible_label(P, it) -> str | None:
     """Return an unkept ds4 label when hard-only switches (ds4_keep_medium=False or ds4_drop_teacher_all_pass=True)
     make an already-labelled S9R item ineligible for review/release under current config, else None."""
@@ -1435,14 +1462,9 @@ def _ds4_ineligible_label(P, it) -> str | None:
     if calib.policy(P.cfg) != "ds4" or (c.get("ds4_keep_medium", True) and not c.get("ds4_drop_teacher_all_pass", False)):
         return None
     keep = calib.keep_labels(P.cfg)
-    s9_runs = _job_runs(P.cfg, it, "S9")
-    pkg_runs = _package_runs(it, s9_runs)
-    if pkg_runs:
-        act, what, _ = calib.ds4_plan(pkg_runs, P.cfg)
-        if act == "label":
-            if isinstance(what, str) and not what.startswith("parked") and what not in keep:
-                return what
-            return None  # decisive current-package plan takes precedence over any older stored label
+    cur = _ds4_current_label(P, it)
+    if cur is not None:
+        return cur if cur not in keep else None  # decisive current-package plan takes precedence over older stored label
     eff = calib.effective_label(P.cfg, it.state)
     if eff and not eff.startswith("parked") and eff not in keep:
         return eff
@@ -2034,6 +2056,10 @@ def _after_ingest(P, it, rec, stage):
             act, what, _ = calib.ds4_plan(_package_runs(it, s9_runs), P.cfg)
             if act == "label":
                 return _s9_label(P, it, what)
+            paused = it.state.get("status") == "paused"
+            it.state.update(stage="S9", status="paused" if paused else "active")
+            it.save()
+            return
         return finish_job_stage(P, it, finish["status"], finish["reason"], **finish["info"])
     # a budget-paused item was drained by its watcher, not resumed: the next `run` / `resume` decides about it
     paused = it.state.get("status") == "paused"
@@ -2782,6 +2808,10 @@ def _s9r(P, it):
         it.state["calib_label"] = ineligible_ds4
         it.save()
         return _finish_unkept_label(P, it, ineligible_ds4)
+    cur_ds4 = _ds4_current_label(P, it)
+    if cur_ds4 and cur_ds4 in calib.keep_labels(P.cfg) and cur_ds4 != it.state.get("calib_label"):
+        it.state["calib_label"] = cur_ds4
+        it.save()
     if pending:
         return it.finish("waiting", f"awaiting review run {pending[-1]['job_name']}")
     # a verdict counts only for the package and calibration epoch it was submitted with
@@ -3071,6 +3101,10 @@ def _route_review(P, it, rec: dict, rnd: int):
     if calib.migrate_label(P.cfg, it.state) != it.state.get("calib_label"):
         it.save()
         P.store.event("calib_label_migrated", item=it.item_id, label=it.state.get("calib_label"))
+    cur_ds4 = _ds4_current_label(P, it)
+    if cur_ds4 and cur_ds4 in calib.keep_labels(P.cfg) and cur_ds4 != it.state.get("calib_label"):
+        it.state["calib_label"] = cur_ds4
+        it.save()
     label = it.state.get("calib_label") or ""
     kept = label in calib.keep_labels(P.cfg)
     fp = None

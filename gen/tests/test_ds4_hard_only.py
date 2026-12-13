@@ -379,7 +379,9 @@ def test_r2_closure_deferred_recompute_s9r_precedence_regate_and_paused_cleanup(
     assert it.state["calib_counts"]["ds_pass"] == 4 and it.state["calib_counts"]["ds_n"] == 4
 
     # 2. Decisive current-package plan (hard under ds4_medium_min=3) overrides stale stored calib_label='medium'
+    #    end-to-end through S9R (disabled-review path advances to S10 as hard instead of dropping).
     P2, [iid2], _c2, _j2 = _ds4_env(tmp_path / "c2", ds4_keep_medium=False, ds4_medium_min=3)
+    P2.cfg["review"]["enabled"] = False
     it2 = P2.store.item(iid2)
     sha2 = calib.pkg_sha(it2.p("pkg"))
     runs_hard = [
@@ -391,9 +393,39 @@ def test_r2_closure_deferred_recompute_s9r_precedence_regate_and_paused_cleanup(
         dict(_r("teacher", "fail", n=2), epoch=0, pkg_sha=sha2, job_name="t2", job_dir=str(tmp_path / "c2/t2")),
     ]
     write_json(it2.p("calib", "runs.json"), runs_hard)
-    it2.state.update(stage="S9R", status="active", calib_label="medium")
+    it2.state.update(stage="S9R", status="active", calib_label="medium", review_round=1)
     it2.save()
     assert stages_b._ds4_ineligible_label(P2, it2) is None
+    stages_b.s9r(P2, it2)
+    it2.load()
+    assert it2.state["stage"] == "S10"
+    assert it2.state["calib_label"] == "hard"
+
+    # 2b. Finished local intent without ledger_call gets adopted & bound before ingesting cost.
+    (tmp_path / "c5").mkdir()
+    P5, [iid5], _c5, jobs5 = _ds4_env(tmp_path / "c5", ds4_keep_medium=False, ds4_student_early_stop=True)
+    P5.run()
+    runs5 = _runs(P5, iid5)
+    it5 = P5.store.item(iid5)
+    _finish(jobs5, runs5[0]["job_name"], reward=1.0, cost=2.5)
+    # Strip ledger_call and set state='intent' to simulate crash before launch record update
+    runs5[0]["state"] = "intent"
+    runs5[0].pop("ledger_call", None)
+    write_json(it5.p("calib", "runs.json"), runs5)
+    drained, err = stages_b._drain_finished_local_s9(P5, it5, runs5)
+    assert err is None
+    assert drained[0]["outcome"] == "pass"
+    assert drained[0].get("ledger_call") is not None
+
+    # 2c. _abandon_run keeps finished local S9 job pending (not abandoned infra) when ingestion fails.
+    bad_jd = Path(drained[1]["job_dir"])
+    bad_jd.mkdir(parents=True, exist_ok=True)
+    (bad_jd / "result.json").write_text('{"finished_at": "2026-12-13T00:00:00Z"}')
+    stages_b._abandon_run(P5, it5, drained[1], stages_b._save_run, "S9", "dropped")
+    after_ab = _runs(P5, iid5)
+    assert after_ab[1].get("outcome") is None
+    assert after_ab[1].get("abandon_pending") is True
+    assert not after_ab[1].get("abandoned")
 
     # 3. Frozen poll does not drop mid-regate (probe_migration_job_stage='S9')
     P3, [iid3], _c3, _j3 = _ds4_env(tmp_path / "c3", ds4_keep_medium=False, allow_submit=False)
