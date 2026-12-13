@@ -215,6 +215,22 @@ def test_schedule_easy_priors_orders_low_easy_targets_first(tmp_path):
     P.cfg["schedule"]["easy_priors_path"] = str(tmp_path)  # directory path -> IsADirectoryError
     assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:math-a"
 
+    # Boolean path, huge 310-digit int (OverflowError on float()), and deeply nested inventory (RecursionError).
+    P.cfg["schedule"]["easy_priors_path"] = True
+    assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:math-a"
+
+    huge_int = tmp_path / "huge-int.json"
+    huge_int.write_text('{"by_target": {"method:math-a": ' + ("9" * 320) + '}}')
+    P.cfg["schedule"]["easy_priors_path"] = str(huge_int)
+    assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:math-a"
+
+    deep_inv = tmp_path / "deep-inv.json"
+    deep_inv.write_text("[" * 5000 + "]" * 5000)
+    P.cfg["schedule"]["easy_priors_path"] = str(priors)
+    P.cfg["diversity"]["o70_inventory"] = str(deep_inv)
+    # Direct by_target still works while deeply nested inventory is ignored safely.
+    assert [read_json(it.p("S1_candidate.json"), {})["_target"] for it in P.order(items)][0] == "method:direct-hard"
+
 
 def test_s9_early_stop_ingests_already_finished_siblings_as_easy(tmp_path):
     """P1-1: If all 4 local students finished and passed before S9 early-stops, ingest them so the label is easy (4/4)
@@ -321,4 +337,101 @@ def test_ds4_unkept_drop_bypasses_timeout_review_override_and_s9r_rechecks_eligi
     assert it.state["status"] == "dropped"
     assert it.state["calib_label"] == "teacher_easy"
     assert not counter.exists() or counter.read_text() == ""
+
+
+def test_r2_closure_deferred_recompute_s9r_precedence_regate_and_paused_cleanup(tmp_path):
+    """Round-2 closure regressions:
+    - Deferred early-drop recomputes final label (4/4 -> easy) once remaining runs finish.
+    - Decisive current-package ds4_plan (hard under ds4_medium_min=3) takes precedence over stale stored medium label.
+    - Frozen polling never drops an item mid-regate (probe_migration_job_stage set).
+    - Paused S9 item with surplus student intent under allow_submit=False qualifies for paused_jobs cleanup,
+      and waiting zero-pending medium under allow_submit=False is reschedulable.
+    """
+    for sub in ("c1", "c2", "c3", "c4"):
+        (tmp_path / sub).mkdir()
+    # 1. Deferred early-drop recompute: 2 passes + 2 deferred runs that both finish as pass -> easy (4/4)
+    P, [iid], _counter, jobs = _ds4_env(tmp_path / "c1", ds4_keep_medium=False, ds4_student_early_stop=True)
+    P.run()
+    runs = _runs(P, iid)
+    it = P.store.item(iid)
+    for r in runs[:2]:
+        _finish(jobs, r["job_name"], reward=1.0, cost=1.0)
+        stages_b.ingest(P, it, r["job_dir"])
+    # Simulate deferred termination on runs[2] and runs[3] that then finish with pass before dying
+    cur = _runs(P, iid)
+    cur[2]["abandon_pending"] = True
+    cur[3]["abandon_pending"] = True
+    write_json(it.p("calib", "runs.json"), cur)
+    it.state["pending_job_finish"] = dict(stage="S9", status="dropped",
+                                          reason="label:medium (ds4: ds4_keep_medium=false)",
+                                          info={}, recompute_ds4=True)
+    it.state.update(stage="S9", status="waiting")
+    it.save()
+    _finish(jobs, cur[2]["job_name"], reward=1.0, cost=1.0)
+    _finish(jobs, cur[3]["job_name"], reward=1.0, cost=1.0)
+    stages_b.ingest(P, it, cur[2]["job_dir"])
+    it.load()
+    assert it.state["status"] == "waiting"  # still waiting on cur[3]
+    stages_b.ingest(P, it, cur[3]["job_dir"])
+    it.load()
+    assert it.state["status"] == "dropped"
+    assert it.state["calib_label"] == "easy"
+    assert it.state["calib_counts"]["ds_pass"] == 4 and it.state["calib_counts"]["ds_n"] == 4
+
+    # 2. Decisive current-package plan (hard under ds4_medium_min=3) overrides stale stored calib_label='medium'
+    P2, [iid2], _c2, _j2 = _ds4_env(tmp_path / "c2", ds4_keep_medium=False, ds4_medium_min=3)
+    it2 = P2.store.item(iid2)
+    sha2 = calib.pkg_sha(it2.p("pkg"))
+    runs_hard = [
+        dict(_r("glm", "pass", n=1), epoch=0, pkg_sha=sha2, job_name="g1", job_dir=str(tmp_path / "c2/g1")),
+        dict(_r("glm", "pass", n=2), epoch=0, pkg_sha=sha2, job_name="g2", job_dir=str(tmp_path / "c2/g2")),
+        dict(_r("glm", "fail", n=3), epoch=0, pkg_sha=sha2, job_name="g3", job_dir=str(tmp_path / "c2/g3")),
+        dict(_r("glm", "fail", n=4), epoch=0, pkg_sha=sha2, job_name="g4", job_dir=str(tmp_path / "c2/g4")),
+        dict(_r("teacher", "pass", n=1), epoch=0, pkg_sha=sha2, job_name="t1", job_dir=str(tmp_path / "c2/t1")),
+        dict(_r("teacher", "fail", n=2), epoch=0, pkg_sha=sha2, job_name="t2", job_dir=str(tmp_path / "c2/t2")),
+    ]
+    write_json(it2.p("calib", "runs.json"), runs_hard)
+    it2.state.update(stage="S9R", status="active", calib_label="medium")
+    it2.save()
+    assert stages_b._ds4_ineligible_label(P2, it2) is None
+
+    # 3. Frozen poll does not drop mid-regate (probe_migration_job_stage='S9')
+    P3, [iid3], _c3, _j3 = _ds4_env(tmp_path / "c3", ds4_keep_medium=False, allow_submit=False)
+    it3 = P3.store.item(iid3)
+    sha3 = calib.pkg_sha(it3.p("pkg"))
+    runs_m3 = [
+        dict(_r("glm", "pass", n=1), epoch=0, pkg_sha=sha3, job_name="g1", job_dir=str(tmp_path / "c3/g1")),
+        dict(_r("glm", "pass", n=2), epoch=0, pkg_sha=sha3, job_name="g2", job_dir=str(tmp_path / "c3/g2")),
+        dict(_r("glm", "fail", n=3), epoch=0, pkg_sha=sha3, job_name="g3", job_dir=str(tmp_path / "c3/g3")),
+        dict(_r("glm", "fail", n=4), epoch=0, pkg_sha=sha3, job_name="g4", job_dir=str(tmp_path / "c3/g4")),
+    ]
+    write_json(it3.p("calib", "runs.json"), runs_m3)
+    it3.state.update(stage="S6A_run", status="waiting", probe_migration_job_stage="S9")
+    it3.save()
+    stages_b.poll_calibration(P3, it3)
+    it3.load()
+    assert it3.state["status"] != "dropped"
+
+    # 4. Zero-pending waiting medium is reschedulable under allow_submit=False; paused surplus intent qualifies for paused_jobs
+    it3.state.pop("probe_migration_job_stage", None)
+    it3.state.update(stage="S9", status="waiting")
+    it3.save()
+    assert stages_b.reschedulable(P3.cfg, it3, P=P3) is True
+
+    P4, [iid4], _c4, _j4 = _ds4_env(tmp_path / "c4", ds4_keep_medium=False, ds4_student_early_stop=True, allow_submit=False)
+    it4 = P4.store.item(iid4)
+    sha4 = calib.pkg_sha(it4.p("pkg"))
+    permit4 = it4.p("calib", ".permit-g3")
+    permit4.parent.mkdir(parents=True, exist_ok=True)
+    permit4.write_text("ok")
+    write_json(it4.p("calib", "runs.json"), [
+        dict(_r("glm", "pass", n=1), epoch=0, pkg_sha=sha4, job_name="g1", job_dir=str(tmp_path / "c4/g1")),
+        dict(_r("glm", "pass", n=2), epoch=0, pkg_sha=sha4, job_name="g2", job_dir=str(tmp_path / "c4/g2")),
+        dict(_r("glm", None, n=3), epoch=0, pkg_sha=sha4, state="intent", job_name="g3",
+             job_dir=str(tmp_path / "c4/g3"), launch_permit=str(permit4)),
+    ])
+    it4.state.update(stage="S9", status="paused")
+    it4.save()
+    assert stages_b.paused_jobs(P4, it4) is True
+
 

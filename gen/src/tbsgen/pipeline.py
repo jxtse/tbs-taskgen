@@ -112,37 +112,50 @@ def _title_words(title: str) -> frozenset:
 def _read_json_safe(path: Path):
     try:
         return read_json(path, None)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
         return None
+
+
+def _to_finite_float(v) -> float | None:
+    import math
+
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return fv if math.isfinite(fv) else None
 
 
 def _load_easy_priors(cfg: dict) -> tuple[float | None, dict[str, float], dict[str, float], dict[str, str]]:
     """Optional schedule.easy_priors_path: returns (base_easy, by_target, by_group, target_group).
     Missing, unreadable or malformed files return (None, {}, {}, {}) so scheduling falls back to score order."""
-    import math
-
     sc = cfg.get("schedule") or {}
     path_s = sc.get("easy_priors_path")
-    if not path_s:
+    if not isinstance(path_s, str) or not path_s:
         return None, {}, {}, {}
-    p = Path(path_s)
-    if not p.is_absolute() and cfg.get("config_path"):
-        p = Path(cfg["config_path"]).parent / p
+    try:
+        p = Path(path_s)
+        if not p.is_absolute() and isinstance(cfg.get("config_path"), str) and cfg.get("config_path"):
+            p = Path(cfg["config_path"]).parent / p
+    except (OSError, TypeError, ValueError):
+        return None, {}, {}, {}
     raw = _read_json_safe(p)
     if not isinstance(raw, dict):
         return None, {}, {}, {}
-    base = raw.get("base_easy")
-    base_f = float(base) if isinstance(base, (int, float)) and not isinstance(base, bool) and math.isfinite(base) else 0.5
+    base_f = _to_finite_float(raw.get("base_easy"))
+    if base_f is None:
+        base_f = 0.5
     by_target: dict[str, float] = {}
     by_group: dict[str, float] = {}
 
     def _val(v):
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-            return float(v)
+        fv = _to_finite_float(v)
+        if fv is not None:
+            return fv
         if isinstance(v, dict):
-            ev = v.get("easy_shrunk")
-            if isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(ev):
-                return float(ev)
+            return _to_finite_float(v.get("easy_shrunk"))
         return None
 
     raw_by_target = raw.get("by_target")
@@ -166,11 +179,14 @@ def _load_easy_priors(cfg: dict) -> tuple[float | None, dict[str, float], dict[s
                 by_target[str(k)] = fv
     target_group: dict[str, str] = {}
     inv_s = (cfg.get("diversity") or {}).get("o70_inventory")
-    if inv_s and by_group:
-        ip = Path(inv_s)
-        if not ip.is_absolute() and cfg.get("config_path"):
-            ip = Path(cfg["config_path"]).parent / ip
-        inv = _read_json_safe(ip)
+    if isinstance(inv_s, str) and inv_s and by_group:
+        try:
+            ip = Path(inv_s)
+            if not ip.is_absolute() and isinstance(cfg.get("config_path"), str) and cfg.get("config_path"):
+                ip = Path(cfg["config_path"]).parent / ip
+        except (OSError, TypeError, ValueError):
+            ip = None
+        inv = _read_json_safe(ip) if ip is not None else None
         if isinstance(inv, dict) and isinstance(inv.get("target_group"), dict):
             target_group = {str(k): str(v) for k, v in inv["target_group"].items()}
     return base_f, by_target, by_group, target_group
