@@ -1598,7 +1598,7 @@ def test_separating_hidden_is_measured_on_this_round(tmp_path, monkeypatch, wire
 
 
 def test_probe_policy_regates_v1_reports():
-    assert gates.PROBE_POLICY_VERSION == "s7-probes-v3"
+    assert gates.PROBE_POLICY_VERSION == "s7-probes-v4"
     assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v1"})
 
 

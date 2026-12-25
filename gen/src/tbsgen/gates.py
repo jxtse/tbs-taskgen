@@ -43,7 +43,7 @@ from .statement import (FILE_TOKEN, MAX_INSTRUCTION_WORDS, assumptions_stated, o
                         statement_word_count, threshold_format, thresholds_leaked)
 
 
-PROBE_POLICY_VERSION = "s7-probes-v3"   # Runtime threshold identity and digest-bound public inputs.
+PROBE_POLICY_VERSION = "s7-probes-v4"   # Hidden-threshold & statement-hygiene gates plus digest-bound public inputs.
 
 
 def current_probe_report(report):
@@ -505,7 +505,12 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
     inventory = state.get("inventory", []) if runner.taskimage.is_task(state) else None
     for name, (passed, detail) in realism(spec, work / "detA/environment/data", measured, inventory).items():
         g[name], det[name] = passed, detail
+    gen0 = work / "detA"
     leaked = thresholds_leaked(ins, thresholds)
+    if (gen0 / "environment/data").is_dir():
+        for rel in runner.format_notes(gen0):
+            note_text = (gen0 / rel).read_text(errors="replace")
+            leaked.extend(f"{rel}: {ex}" for ex in thresholds_leaked(note_text, thresholds))
     g["thresholds_hidden"] = not leaked
     det["thresholds_leaked"] = leaked
     max_words = int(cfg["gates"].get("statement_max_words", MAX_INSTRUCTION_WORDS))
@@ -526,7 +531,6 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
     g["output_contract"] = oc["ok"]
     det["output_contract"] = oc
     # Inspect the generated files used by PKG.
-    gen0 = work / "detA"
     lr = leak_report(gen0 / "environment" / "data", [gen0 / "tests" / "truth"], ins, cfg,
                      depgraph=spec.get("depgraph"), image=runner.taskimage.image_for(cfg, item_dir) if inventory is not None else None,
                      introspect="docker" if cfg["sandbox"]["backend"] == "docker" or inventory is not None else "skip")

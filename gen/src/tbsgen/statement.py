@@ -37,13 +37,25 @@ _CRITERION_BEFORE = re.compile(
     r"\btolerance(?:\s+(?:of|is))?|\bcutoff(?:\s+(?:of|is))?|\bfloor(?:\s+(?:of|is))?|\bcap(?:\s+(?:of|is))?|"
     r"\bminimum(?:\s+(?:of|is))?|\bmaximum(?:\s+(?:of|is))?|\bbound(?:\s+(?:of|is))?|"
     r"\btarget(?:\s+(?:of|is))?|\bmust (?:be|reach))\s*[:=`$*±~| ]*$", re.I)
+_BARE_RANGE_BEFORE = re.compile(r"(?:\b(?:above|below|over|under))\s*[:=`$*±~| ]*$", re.I)
+_DATA_FILTER_CTX = re.compile(
+    r"\b(?:include|exclude|filter|keep|retain|select|drop|ignore|discard|mask|observations?|samples?|"
+    r"records?|rows?|events?|pixels?|voxels?|points?|reads?|entries)\b", re.I)
+_EVAL_CTX = re.compile(
+    r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
+    r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
 _CRITERION_AFTER = re.compile(
-    r"^\s*(?:%|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
+    r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
     r"(?:below|above|under|over)\b)", re.I)
+_PASS_HEADING = re.compile(
+    r"^#{1,4}\s+.*\b(?:pass(?:ing)?|acceptance|success|grading|scoring)\s+(?:criteria|thresholds?|targets?|rules?|requirements?)\b",
+    re.I)
 _TABLE_CRIT = re.compile(
     r"(?:<=|>=|≤|≥|\bat (?:least|most)|\bthreshold|\btoleran|\bpass|\btarget|\bcutoff|\bfloor|\bcap\b|\bmust\b)", re.I)
-_TRIVIAL_OP = re.compile(r"(?:<=|>=|≤|≥|==|\bat (?:least|most)|\bthreshold|\bpass(?:es|ing)?\b)", re.I)
+_TRIVIAL_OP = re.compile(
+    r"(?:<=|>=|≤|≥|==|\bat (?:least|most)|\bthreshold|\bpass(?:es|ing)?\b|\bmust\s+(?:be|reach|equal)\b|\brequired\b|100\s*(?:%|percent\b))",
+    re.I)
 _RECIPE_HEADING = re.compile(r"^#{1,4}\s+.*\b(?:method|algorithm|approach|procedure|pipeline|steps|workflow|recipe)\b", re.I)
 _EXPLICIT_STEP = re.compile(
     r"(?i)^\s*(?:(?:#{1,4}\s*)?step\s*\d+\s*[:.)—–-]|"
@@ -55,15 +67,19 @@ _PROC_STEP = re.compile(
     r"(?i)^\s*\d+\.\s+(?:first|then|next|finally|initiali[sz]e|preprocess|pre-process|normali[sz]e|"
     r"standardi[sz]e|whiten|filter|subtract|fit|apply|train|iterate|update|invert|regularize|"
     r"regularise|project|smooth|decompose|factorize|factorise)\b")
-_SCORING_LINE = re.compile(r"\bscor|metric|\bJ\b|\bF1\b|verdict|grader|verifier|submission|reward", re.I)
+_SCORING_LINE = re.compile(r"\b(?:scor(?:e|ed|es|ing)|metrics?|J|F1|verdict|grader|verifier|submission|reward)\b", re.I)
 _ADVICE = re.compile(
     r"\b(?:we (?:recommend|suggest)|it is recommended (?:to|that)|you (?:should|may want to|might want to) "
     r"(?:use|apply|try|start|fit|consider)|a good (?:approach|strategy|starting point)|"
     r"the (?:best|recommended|intended|expected) (?:approach|method|strategy) is|"
     r"\bhint:|\btip:|consider using|start by (?:estimating|fitting|whitening|computing))", re.I)
+_PKG_TOKEN = (r"(?:python|standard\s+library|stdlib|packages?|libraries|modules?|imports?|numpy|scipy|pandas|"
+              r"scikit-?learn|sklearn|statsmodels|torch|pytorch|jax|astropy|biopython|installed|available|pre-?installed)")
 _LIB_ONLY = re.compile(
-    r"\b(?:may|must|can|should)\s+use\s+only\b|\bonly (?:the )?(?:installed|available|pre-?installed) "
-    r"(?:packages|libraries)\b|\bno (?:other|additional|third-party|external) (?:packages|libraries)\b", re.I)
+    rf"\b(?:may|must|can|should)\s+use\s+only\b[^.\n]{{0,80}}\b{_PKG_TOKEN}\b|"
+    r"\bonly\s+(?:the\s+)?(?:installed|available|pre-?installed)\s+(?:packages|libraries)\b|"
+    rf"\bonly\s+(?:{_PKG_TOKEN}(?:\s*,\s*|\s+and\s+|\s+or\s+)?){{1,8}}\s+(?:is|are)\s+(?:allowed|permitted)\b|"
+    r"\bno\s+(?:other|additional|third-party|external)\s+(?:packages|libraries)\b", re.I)
 
 
 # any file-like token: name.ext, including multi-part extensions (input.csv.gz) and <output_dir>/ prefixes
@@ -243,7 +259,9 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
     if power:
         value *= float("1e" + power[1].replace("−", "-"))
         suffix = suffix[power.end():].lstrip()
-    return [value, value / 100.0] if suffix.startswith("%") else [value]
+    if suffix.startswith("%") or re.match(r"^(?:percent|per\s+cent)\b", suffix, re.I):
+        return [value, value / 100.0]
+    return [value]
 
 
 def _matches_threshold(scales: list[float], target: float) -> bool:
@@ -251,12 +269,14 @@ def _matches_threshold(scales: list[float], target: float) -> bool:
 
 
 def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
-    """Return masked excerpts for lines in instruction.md that expose numeric pass thresholds.
+    """Return masked excerpts for lines in public text that expose numeric pass thresholds.
 
-    Non-trivial threshold values (not 0 or 1) are flagged whenever they appear in a criterion/pass-line
-    context (operator, cutoff word, or markdown table cell); trivial thresholds (0 or 1) are flagged only
-    when the exact metric name and a cutoff operator appear on the same line.  Matched threshold numbers
-    are masked as <NUMBER> so repair logs never echo private pass lines.
+    Non-trivial threshold values (not 0 or 1) are flagged when governed by a pass/cutoff cue
+    (including wrapped lines, textual percentages, markdown tables, and pass-criteria sections),
+    while skipping pure data-filtering inequalities like 'Only include observations above 0.042 mV'.
+    Trivial thresholds (0 or 1) are flagged when the exact metric name and an operator or requirement
+    cue (including '100%') appear on the same line or under a pass-criteria heading.
+    Matched threshold numbers are masked as <NUMBER> so repair logs never echo private pass lines.
     """
     if not thresholds:
         return []
@@ -270,34 +290,53 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
     metric_names = list(thresholds.keys())
     body = statement_body(text)
     out, seen = [], set()
-    for line in body.splitlines():
-        if not line.strip():
+    in_pass_section = False
+    prev_stripped = ""
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            prev_stripped = ""
             continue
-        is_table_crit = ("|" in line) and (
-            bool(_TABLE_CRIT.search(line))
-            or any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", line) for name in metric_names)
-        )
+        if stripped.startswith("#"):
+            in_pass_section = bool(_PASS_HEADING.match(stripped))
+            prev_stripped = stripped
+            continue
+        has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", stripped) for name in metric_names)
+        is_table_crit = ("|" in stripped) and (bool(_TABLE_CRIT.search(stripped)) or has_metric)
+        is_pass_kv = in_pass_section and (has_metric or bool(_TABLE_CRIT.search(stripped)) or ":" in stripped)
+        prev_ends_crit = bool(prev_stripped and _CRITERION_BEFORE.search(prev_stripped))
         hit_values: set[float] = set()
-        for m in _NUMBER.finditer(line):
-            scales = _parse_number_scales(line, m)
+        for m in _NUMBER.finditer(stripped):
+            scales = _parse_number_scales(stripped, m)
             if not scales:
                 continue
             matched_nt = [t for t in nontrivial if _matches_threshold(scales, t)]
             if matched_nt:
-                before = line[max(0, m.start() - 60):m.start()]
-                after = line[m.end():min(len(line), m.end() + 40)]
-                if _CRITERION_BEFORE.search(before) or _CRITERION_AFTER.search(after) or is_table_crit:
+                before = stripped[max(0, m.start() - 60):m.start()]
+                after = stripped[m.end():min(len(stripped), m.end() + 40)]
+                crit_before = bool(_CRITERION_BEFORE.search(before))
+                # Pure data-filter phrases ("Only include observations above 0.042 mV") are not pass thresholds
+                if (crit_before and _BARE_RANGE_BEFORE.search(before)
+                        and _DATA_FILTER_CTX.search(stripped) and not has_metric
+                        and not _EVAL_CTX.search(stripped) and not in_pass_section):
+                    crit_before = False
+                wrapped_crit = (m.start() == 0 and prev_ends_crit)
+                if crit_before or _CRITERION_AFTER.search(after) or is_table_crit or is_pass_kv or wrapped_crit:
                     hit_values.update(matched_nt)
-            if trivial_by_metric and _TRIVIAL_OP.search(line):
+            if trivial_by_metric and (_TRIVIAL_OP.search(stripped) or is_pass_kv or (m.start() == 0 and prev_ends_crit)):
                 for name, tval in trivial_by_metric.items():
-                    if _matches_threshold(scales, tval) and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", line):
+                    if _matches_threshold(scales, tval) and (
+                        re.search(rf"(?<!\w){re.escape(name)}(?!\w)", stripped)
+                        or (m.start() == 0 and prev_ends_crit and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", prev_stripped))
+                    ):
                         hit_values.add(tval)
+        prev_stripped = stripped
         if not hit_values:
             continue
         masked = _NUMBER.sub(
-            lambda nm: "<NUMBER>" if any(_matches_threshold(_parse_number_scales(line, nm), hv)
+            lambda nm: "<NUMBER>" if any(_matches_threshold(_parse_number_scales(stripped, nm), hv)
                                          for hv in hit_values) else nm[0],
-            line.strip(),
+            stripped,
         )[:240]
         if masked not in seen:
             seen.add(masked)

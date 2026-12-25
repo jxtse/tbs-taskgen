@@ -219,8 +219,9 @@ def test_deterministic_s6c_renders_valid_pytest_and_skips_llm(tmp_path, monkeypa
     (task / "baselines/exploit_const.py").write_text("print('shortcut')\n")
 
     advanced = []
+    # Deterministic S6C requires s5g_authored_exploits provenance and top-level def compute() in measure.py
     it = SimpleNamespace(
-        state={}, item_id="doi-fast",
+        state={"s5g_authored_exploits": ["exploit_const.py"]}, item_id="doi-fast",
         p=lambda *a: tmp_path.joinpath(*a),
         save=lambda: None,
         advance=lambda *a: advanced.append(a),
@@ -241,12 +242,20 @@ def test_deterministic_s6c_renders_valid_pytest_and_skips_llm(tmp_path, monkeypa
     assert "from measure import compute" in rendered
     assert "check('hidden_rmse', m['hidden_rmse'], 0.042, '<=')" in rendered
     assert "check('hidden_recall', m['hidden_recall'], 0.91, '>=')" in rendered
+    # P2-8: rendered tests must NOT trigger review.rebinds_check()
+    from tbsgen import review
+    assert review.rebinds_check(rendered) is False
     # Statement untouched (zero quote drift)
     assert (task / "instruction.md").read_text() == "# Clean instruction\n"
 
-    # Without an exploit baseline, falls back to LLM S6C cleanly
+    # P2-9: fails cleanly without s5g_authored_exploits provenance, without compute(), or without exploit file
+    it_no_prov = SimpleNamespace(state={})
+    assert stages_b._can_deterministic_s6c(cfg, it_no_prov, task) is False
+    (task / "tests/measure.py").write_text("def metrics(): return {}\n")
+    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
+    (task / "tests/measure.py").write_text("def compute(): return {}\n")
     (task / "baselines/exploit_const.py").unlink()
-    assert stages_b._can_deterministic_s6c(cfg, task) is False
+    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
 
 
 # ------------------------------------------------------------------ staged 2+2 ds4 early-stop & turbo config
@@ -273,12 +282,16 @@ def test_ds4_staged_batch_size_saves_half_students_on_easy():
     assert calib.ds4_plan([], cfg) == ("run", "glm", 2)
     # While 2 are pending, wait
     assert calib.ds4_plan(g(None, None), cfg) == ("wait", None, 0)
+    # P1-2: staged batch boundary — while student #2 is still running, NEVER open batch 2 (#3/#4)
+    assert calib.ds4_plan(g("pass", None), cfg) == ("wait", None, 0)
+    assert calib.ds4_plan(g("fail", None), cfg) == ("wait", None, 0)
     # 2/2 pass -> immediately settles as medium (dropped) without ever launching #3 and #4!
     assert calib.ds4_plan(g("pass", "pass"), cfg) == ("label", "medium", 0)
-    # 1/2 pass -> launches Wave 2 (the remaining 2 students)
+    # 1/2 pass or 0/2 pass -> launches Wave 2 (the remaining 2 students)
     assert calib.ds4_plan(g("pass", "fail"), cfg) == ("run", "glm", 2)
-    # 0/2 pass -> launches Wave 2 (the remaining 2 students)
     assert calib.ds4_plan(g("fail", "fail"), cfg) == ("run", "glm", 2)
+    # Infra slot inside Wave 1 refills only 1 slot inside Wave 1 (does not open Wave 2)
+    assert calib.ds4_plan(g("fail", "infra"), cfg) == ("run", "glm", 1)
     # Invalid batch size rejected
     with pytest.raises(ValueError, match="ds4_student_batch_size"):
         load_config(None, {"calib": {"ds4_student_batch_size": 0}})
@@ -286,6 +299,7 @@ def test_ds4_staged_batch_size_saves_half_students_on_easy():
 
 def test_tbs_prod_turbo_config_overlay_loads_cleanly():
     from pathlib import Path
+    from tbsgen import calib
 
     cfg_path = Path(__file__).resolve().parents[1] / "configs" / "tbs-prod-turbo.toml"
     cfg = load_config(cfg_path)
@@ -299,5 +313,72 @@ def test_tbs_prod_turbo_config_overlay_loads_cleanly():
     assert cfg["code"]["image_lint_contract"] is True
     assert cfg["code"]["dockerfile_lint_repair"] is True
     assert cfg["gen"]["deterministic_s6c"] is True
+    assert cfg["calib"]["policy"] == "ds4"
+    assert cfg["calib"]["ds4_keep_medium"] is False
+    assert cfg["calib"]["ds4_student_early_stop"] is True
     assert cfg["calib"]["ds4_student_batch_size"] == 2
     assert cfg["review"]["dedup_pass_student_traces"] is True
+    # P2-16: verify the overlay activates hard-only staged 2+2 early-stop behavior directly
+    limits = dict(agent_sec=7200.0, cpus=2, memory_mb=4096)
+    runs = [dict(who="glm", outcome="pass", minutes=20, policy="ds4", limits=limits)] * 2
+    assert calib.ds4_plan([], cfg) == ("run", "glm", 2)
+    assert calib.ds4_plan(runs, cfg) == ("label", "medium", 0)
+
+
+# ------------------------------------------------------------------ Codex review Round 1 regressions
+@pytest.mark.parametrize("direction,floor_abs,naive", [
+    ("<=", 0.0, 1e-10),
+    (">=", 0.0, -1e-10),
+    ("<=", 1e-9, 1e-9),
+    ("<=", 0.01234, 0.0124),
+])
+def test_p1_4_exact_zero_ref_never_admits_naive(direction, floor_abs, naive):
+    cfg = load_config(None, {"thresholds": {"noise_floor_abs": floor_abs}})
+    sp = {"metrics": [{"name": "m", "direction": direction}]}
+    meas = {"ref": {"0": {"m": 0.0}}, "mid": {"0": {"m": 0.0}}, "naive": {"0": {"m": naive}}}
+    t = spec.set_thresholds(sp, meas, cfg)["thresholds"]["m"]
+    thr = t["threshold"]
+    assert t["naive_capped"] is True and t["ref_passes"] is True
+    assert (naive > thr) if direction == "<=" else (naive < thr), (direction, floor_abs, naive, t)
+
+
+def test_p1_5_and_p2_11_12_14_15_statement_edge_cases():
+    th = {
+        "hidden_err": {"threshold": 0.042, "direction": "<="},
+        "hidden_recall": {"threshold": 0.91, "direction": ">="},
+        "coverage": {"threshold": 1.0, "direction": ">="},
+    }
+    # P1-5: pass-criteria section, textual percent, wrapped cutoff, 100% trivial threshold
+    assert statement.thresholds_leaked("## Pass criteria\n- hidden_err: 0.042\n", th)
+    assert statement.thresholds_leaked("Pass if hidden_recall >= 91 percent.\n", th)
+    assert statement.thresholds_leaked("To pass, hidden_err must be <=\n0.042\n", th)
+    assert statement.thresholds_leaked("coverage must be 100%.\n", th)
+    # P2-11: indented percentage redaction masks the number (no offset mismatch!)
+    redacted = statement.thresholds_leaked("    hidden_recall >= 91%\n", th)
+    assert redacted == ["hidden_recall >= <NUMBER>%"]
+    # P2-12: data-filtering inequality & non-library "use only" stay clean; bounded metric & library allowed caught
+    assert statement.thresholds_leaked("Only include observations above 0.042 mV.\n", th) == []
+    assert statement.statement_recipe_issues("The estimate must use only data from the past.\n") == []
+    assert [f["rule"] for f in statement.statement_recipe_issues("Step 1: Normalize the symmetric matrix.\n")] == ["step_recipe"]
+    assert [f["rule"] for f in statement.statement_recipe_issues("Step 2: Fit a geometric model.\n")] == ["step_recipe"]
+    assert [f["rule"] for f in statement.statement_recipe_issues("Only NumPy and SciPy are allowed.\n")] == ["library_restriction"]
+    # P2-14: lessons.statement_lint matches S7 on 3-step recipe, scoring line, and 695w + CI footer
+    proc3 = "1. Filter traces.\n2. Normalize channels.\n3. Fit the model.\n"
+    assert any(f["lesson"] == "T5" for f in lessons.statement_lint(proc3, False))
+    assert lessons.statement_lint("1. First compute the verifier metric on predictions.csv.\n", False) == []
+    w695 = " ".join(["science"] * 695) + "\n\n" + statement._CI_FOOTER + "\n"
+    assert not any(f["lesson"] == "T5" for f in lessons.statement_lint(w695, False))
+    # P2-15: _slim accumulates multiple hints instead of overwriting
+    slim = stages_b._slim({
+        "gates": {"thresholds_hidden": False, "statement_no_recipe": False},
+        "blocking": ["thresholds_hidden", "statement_no_recipe"],
+        "nonblocking": [],
+        "details": {"thresholds_leaked": ["x"], "statement_no_recipe": [{"rule": "step_recipe", "excerpt": "y"}]},
+    })
+    assert "numeric pass" in slim["fix_hint"] and "procedural recipe" in slim["fix_hint"]
+
+
+def test_p1_3_gate_policy_version_invalidates_pre_pr_reports():
+    assert gates.PROBE_POLICY_VERSION == "s7-probes-v4"
+    assert gates.current_probe_report({"probe_policy_version": "s7-probes-v3"}) is False
+    assert gates.current_probe_report({"probe_policy_version": "s7-probes-v4"}) is True

@@ -30,8 +30,11 @@ dockerfile_lint_repair = true
 deterministic_s6c = true
 
 [calib]
-# Staged 2+2 DeepSeek student waves under hard-only early-stop: 2/2 pass settles immediately without
-# launching students #3 and #4 (saves ~50% student compute on the ~70% easy items).
+# Self-contained hard-only staged 2+2 DeepSeek student waves: 2/2 passes settle immediately as medium
+# (dropped) without launching students #3 and #4 (saves ~50% student compute on the ~70% easy items).
+policy = "ds4"
+ds4_keep_medium = false
+ds4_student_early_stop = true
 ds4_student_batch_size = 2
 
 [review]

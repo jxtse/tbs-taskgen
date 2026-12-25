@@ -344,7 +344,9 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
         m_best = (min(mm) if d == "<=" else max(mm)) if mm else None
         margin = tc["min_ref_margin"]
         naive_capped = False
-        n_best = None
+        nv = [v.get(name) for v in measure.get("naive", {}).values()]
+        nv = [x for x in nv if x is not None and math.isfinite(x)]
+        n_best = (min(nv) if d == "<=" else max(nv)) if nv else None
         separating = m_best is not None and _worse(d, m_best, r) and \
             abs(m_best - r) > margin * max(abs(r), 1e-12) and not _noise(r, m_best, floor_abs)
         if name in ungated:
@@ -364,9 +366,6 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
                 thr = zero_floor if d == "<=" else -zero_floor
             # v2.1: a non-separating metric must still reject the naive baseline when the naive is clearly worse
             # (e2e-iter1: oracle-relative RMSE ratio, ref 1.00, naive 1.48-1.58, loose threshold 1.6 let naive pass)
-            nv = [v.get(name) for v in measure.get("naive", {}).values()]
-            nv = [x for x in nv if x is not None and math.isfinite(x)]
-            n_best = (min(nv) if d == "<=" else max(nv)) if nv else None
             # v2.2: also when naive is worse by less than min_ref_margin (e2e-iter1: Pearson ref 0.996, naive 0.89,
             # loose rule gave 0.49), but never tighter than the reference worsened by min_ref_margin
             if n_best is not None and _worse(d, n_best, r):
@@ -377,10 +376,10 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
                 if _worse(d, floor, mid_n):          # midpoint tighter than the reference margin allows
                     mid_n = floor
                 if r == 0 and tc.get("zero_ref_naive_headroom", True) and not _noise(r, n_best, floor_abs):
-                    # Exact-zero reference error with macro-scale naive error: give real solver headroom halfway
-                    # to naive instead of locking the threshold at 1e-9 floating-point noise.
-                    if _worse(d, mid_n, thr):
-                        thr, naive_capped = mid_n, True
+                    # Exact-zero reference with non-noise worse naive: always use the midpoint between 0 and
+                    # n_best (never a 1e-9 or floor_abs ceiling that could admit naive) and keep naive_capped=True
+                    # so post-rounding rejection checks hold strictly.
+                    thr, naive_capped = mid_n, True
                 elif _worse(d, thr, mid_n):
                     thr, naive_capped = mid_n, True
         # raw values (None / inf / nan included): a missing or non-finite value is not "at the floor"

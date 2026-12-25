@@ -350,43 +350,99 @@ _ALGO = re.compile(r"\b(?:expectation[- ]maximi[sz]ation|EM algorithm|Kalman fil
 _TIME_BUDGET = re.compile(r"\byou have (?:about |roughly )?\**\d+(?:\.\d+)?\s*(?:h|hours?)\b|\btime budget\b", re.I)
 _VERIFIER_LIMIT = re.compile(r"\b\d+\s*(?:s|sec|seconds)\b", re.I)
 _WORD_RE = re.compile(r"\w+")
+_TIME_NOTE_RE = re.compile(r"<!--\s*tbsgen:verifier-time-limit:start\s*-->.*?<!--\s*tbsgen:verifier-time-limit:end\s*-->", re.S)
+_MARKER_RE = re.compile(r"^\s*<!--[^>]*-->\s*", re.S)
+_CI_FOOTER = ("You have 28800 seconds to complete this task. Do not cheat by using online solutions "
+              "or hints specific to this task.")
+_RECIPE_HEADING = re.compile(r"^#{1,4}\s+.*\b(?:method|algorithm|approach|procedure|pipeline|steps|workflow|recipe)\b", re.I)
 _EXPLICIT_STEP = re.compile(
-    r"(?im)^\s*(?:(?:#{1,4}\s*)?step\s*\d+\s*[:.)—–-]|"
+    r"(?i)^\s*(?:(?:#{1,4}\s*)?step\s*\d+\s*[:.)—–-]|"
     r"\d+\.\s+(?:first|then|next|finally)\s*(?:,\s*)?(?:initiali[sz]e|preprocess|pre-process|"
     r"normali[sz]e|standardi[sz]e|whiten|filter|subtract|fit|apply|train|iterate|update|invert|"
     r"regularize|regularise|project|smooth|decompose|factorize|factorise|compute|solve|estimate|"
     r"run|use|divide|set)\b)")
+_PROC_STEP = re.compile(
+    r"(?i)^\s*\d+\.\s+(?:first|then|next|finally|initiali[sz]e|preprocess|pre-process|normali[sz]e|"
+    r"standardi[sz]e|whiten|filter|subtract|fit|apply|train|iterate|update|invert|regularize|"
+    r"regularise|project|smooth|decompose|factorize|factorise)\b")
+_SCORING_LINE = re.compile(r"\b(?:scor(?:e|ed|es|ing)|metrics?|J|F1|verdict|grader|verifier|submission|reward)\b", re.I)
 _ADVICE = re.compile(
     r"\b(?:we (?:recommend|suggest)|it is recommended (?:to|that)|you (?:should|may want to|might want to) "
     r"(?:use|apply|try|start|fit|consider)|a good (?:approach|strategy|starting point)|"
     r"the (?:best|recommended|intended|expected) (?:approach|method|strategy) is|"
     r"\bhint:|\btip:|consider using|start by (?:estimating|fitting|whitening|computing))", re.I)
+_PKG_TOKEN = (r"(?:python|standard\s+library|stdlib|packages?|libraries|modules?|imports?|numpy|scipy|pandas|"
+              r"scikit-?learn|sklearn|statsmodels|torch|pytorch|jax|astropy|biopython|installed|available|pre-?installed)")
 _LIB_ONLY = re.compile(
-    r"\b(?:may|must|can|should)\s+use\s+only\b|\bonly (?:the )?(?:installed|available|pre-?installed) "
-    r"(?:packages|libraries)\b|\bno (?:other|additional|third-party|external) (?:packages|libraries)\b", re.I)
+    rf"\b(?:may|must|can|should)\s+use\s+only\b[^.\n]{{0,80}}\b{_PKG_TOKEN}\b|"
+    r"\bonly\s+(?:the\s+)?(?:installed|available|pre-?installed)\s+(?:packages|libraries)\b|"
+    rf"\bonly\s+(?:{_PKG_TOKEN}(?:\s*,\s*|\s+and\s+|\s+or\s+)?){{1,8}}\s+(?:is|are)\s+(?:allowed|permitted)\b|"
+    r"\bno\s+(?:other|additional|third-party|external)\s+(?:packages|libraries)\b", re.I)
 _MAX_STATEMENT_WORDS = 700
+
+
+def _statement_body(instruction: str) -> str:
+    body = _TIME_NOTE_RE.sub("", instruction)
+    body = _MARKER_RE.sub("", body, count=1)
+    return body.replace(_CI_FOOTER, "").strip()
 
 
 def statement_lint(instruction: str, runs_agent_program: bool) -> list[dict]:
     """Findings in instruction.md: a named standard algorithm (D1, advisory), an agent time budget (T1), a
     program the verifier runs without any stated run-time limit in seconds (T1), and statement hygiene (T5:
-    length > 700 words, explicit solving recipes, solving advice, library restrictions)."""
+    length > 700 words, explicit solving recipes, solving advice, library restrictions; synchronized with
+    statement.py while remaining dependency-free for standalone self_check.py)."""
     out = []
-    m = _ALGO.search(instruction)
+    body = _statement_body(instruction)
+    m = _ALGO.search(body)
     if m:
         out.append(dict(lesson="D1", severity="advisory", text=m.group(0)))
-    m = _TIME_BUDGET.search(instruction)
+    m = _TIME_BUDGET.search(body)
     if m:      # the packaged statement drops it; advisory so the author does not rely on it
         out.append(dict(lesson="T1", severity="advisory", text=m.group(0)))
-    if runs_agent_program and "solution_cli" in instruction and not _VERIFIER_LIMIT.search(instruction):
+    if runs_agent_program and "solution_cli" in body and not _VERIFIER_LIMIT.search(body):
         out.append(dict(lesson="T1", severity="advisory", text="no run-time limit (seconds) stated for the program"))
-    wc = len(_WORD_RE.findall(instruction))
+    wc = len(_WORD_RE.findall(body))
     if wc > _MAX_STATEMENT_WORDS:
         out.append(dict(lesson="T5", severity="advisory", text=f"{wc} words exceeds {_MAX_STATEMENT_WORDS}-word limit"))
-    for rx in (_EXPLICIT_STEP, _ADVICE, _LIB_ONLY):
-        m = rx.search(instruction)
-        if m:
-            out.append(dict(lesson="T5", severity="advisory", text=m.group(0).strip()))
+    seen_t5: set[str] = set()
+    in_recipe_section = False
+    proc_run: list[str] = []
+
+    def add_t5(line: str) -> None:
+        ex = line.strip()[:240]
+        if ex and ex not in seen_t5:
+            seen_t5.add(ex)
+            out.append(dict(lesson="T5", severity="advisory", text=ex))
+
+    def flush_run() -> None:
+        if len(proc_run) >= 3:
+            for item in proc_run:
+                add_t5(item)
+        proc_run.clear()
+
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            flush_run()
+            in_recipe_section = bool(_RECIPE_HEADING.match(stripped))
+        if not stripped:
+            flush_run()
+            continue
+        for rx in (_ADVICE, _LIB_ONLY):
+            if rx.search(line):
+                add_t5(line)
+        if _SCORING_LINE.search(line):
+            flush_run()
+            continue
+        if _EXPLICIT_STEP.match(line) or (in_recipe_section and _PROC_STEP.match(line)):
+            flush_run()
+            add_t5(line)
+        elif _PROC_STEP.match(line):
+            proc_run.append(line)
+        else:
+            flush_run()
+    flush_run()
     return out
 
 
