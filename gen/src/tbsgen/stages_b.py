@@ -18,6 +18,52 @@ from .statement import quote_block
 from .state import item_lock, gate_attempts, latest_gate_report, passed_gate_attempt, passed_gate_report, read_json, write_json
 
 
+def render_test_outputs(thr: dict) -> str:
+    """Deterministically generate tests/test_outputs.py from S6B thresholds without an LLM call."""
+    import re
+    lines = [
+        '"""Auto-generated deterministic verifier test suite (S6C fast-path)."""',
+        "from measure import compute",
+        "from _metrics import check",
+        "",
+        "_CACHED_METRICS = None",
+        "",
+        "",
+        "def _metrics():",
+        "    global _CACHED_METRICS",
+        "    if _CACHED_METRICS is None:",
+        "        _CACHED_METRICS = compute()",
+        "    return _CACHED_METRICS",
+        "",
+    ]
+    used_names: set[str] = set()
+    for name, entry in thr.items():
+        safe = re.sub(r"[^A-Za-z0-9_]+", "_", str(name)).strip("_") or "metric"
+        fn = f"test_{safe}"
+        idx = 2
+        while fn in used_names:
+            fn = f"test_{safe}_{idx}"
+            idx += 1
+        used_names.add(fn)
+        lines += [
+            "",
+            f"def {fn}():",
+            "    m = _metrics()",
+            f"    check({name!r}, m[{name!r}], {entry['threshold']!r}, {entry['direction']!r})",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def _can_deterministic_s6c(cfg: dict, task: Path) -> bool:
+    if not (cfg.get("gen") or {}).get("deterministic_s6c", False):
+        return False
+    if not (task / "instruction.md").is_file() or not (task / "tests" / "measure.py").is_file():
+        return False
+    baselines = task / "baselines"
+    return baselines.is_dir() and any(baselines.glob("exploit_*.py"))
+
+
 def s6c(P, it):
     spec = read_json(it.p("_spec", "spec.json"))
     th = read_json(it.p("thresholds.json"))
@@ -25,6 +71,16 @@ def s6c(P, it):
     task = it.p("task")
     if not (task / "tests" / "test_outputs.py").exists() or it.state.get("regen_6c"):
         thr = {k: {"threshold": v["threshold"], "direction": v["direction"]} for k, v in th["thresholds"].items()}
+        if _can_deterministic_s6c(P.cfg, task):
+            body = render_test_outputs(thr)
+            (task / "tests").mkdir(parents=True, exist_ok=True)
+            (task / "tests" / "test_outputs.py").write_text(body)
+            write_json(it.p("S6C_calls.json"), [dict(mode="deterministic", metrics=sorted(thr))])
+            it.state.pop("regen_6c", None)
+            it.state["s6c_mode"] = "deterministic"
+            it.save()
+            it.advance("S6C", "S7")
+            return
         g = spec["depgraph"]
         user = S6C_TESTS.format(spec=json.dumps(spec, indent=1),
                                 measure=json.dumps({k: meas[k] for k in ("ref", "mid", "naive")}),

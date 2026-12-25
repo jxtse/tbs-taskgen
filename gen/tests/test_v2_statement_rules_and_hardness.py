@@ -194,3 +194,110 @@ def test_s6b_exact_zero_ref_gets_real_headroom_against_macro_naive():
     err_off = spec.set_thresholds(sp, meas, cfg_off)["thresholds"]["hidden_err"]
     assert err_off["threshold"] == pytest.approx(1e-9)
     assert err_off.get("noise_scale_warning") is True
+
+
+# ------------------------------------------------------------------ deterministic S6C fast-path
+def test_deterministic_s6c_renders_valid_pytest_and_skips_llm(tmp_path, monkeypatch):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from tbsgen.state import write_json
+
+    (tmp_path / "_spec").mkdir(parents=True)
+    write_json(tmp_path / "_spec/spec.json", {"depgraph": {"mid_drop": ["C1"], "naive_drop": ["C1", "C2"]}})
+    th = {
+        "hidden_rmse": {"threshold": 0.042, "direction": "<="},
+        "hidden_recall": {"threshold": 0.91, "direction": ">="},
+    }
+    write_json(tmp_path / "thresholds.json", {"thresholds": th})
+    write_json(tmp_path / "S6A_measure.json", {"ref": {}, "mid": {}, "naive": {}})
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    (task / "baselines").mkdir(parents=True)
+    (task / "instruction.md").write_text("# Clean instruction\n")
+    (task / "tests/measure.py").write_text("def compute(): return {'hidden_rmse': 0.01, 'hidden_recall': 0.99}\n")
+    (task / "baselines/exploit_const.py").write_text("print('shortcut')\n")
+
+    advanced = []
+    it = SimpleNamespace(
+        state={}, item_id="doi-fast",
+        p=lambda *a: tmp_path.joinpath(*a),
+        save=lambda: None,
+        advance=lambda *a: advanced.append(a),
+        finish=lambda *a: (_ for _ in ()).throw(AssertionError(f"unexpected finish {a}")),
+    )
+
+    def fail_if_llm_called(*a, **kw):
+        raise AssertionError("deterministic S6C must NOT invoke chat_files LLM!")
+
+    monkeypatch.setattr(stages_b, "chat_files", fail_if_llm_called)
+    cfg = load_config(None, {"gen": {"deterministic_s6c": True}})
+    stages_b.s6c(SimpleNamespace(cfg=cfg), it)
+
+    assert advanced == [("S6C", "S7")]
+    assert it.state["s6c_mode"] == "deterministic"
+    rendered = (task / "tests/test_outputs.py").read_text()
+    ast.parse(rendered)
+    assert "from measure import compute" in rendered
+    assert "check('hidden_rmse', m['hidden_rmse'], 0.042, '<=')" in rendered
+    assert "check('hidden_recall', m['hidden_recall'], 0.91, '>=')" in rendered
+    # Statement untouched (zero quote drift)
+    assert (task / "instruction.md").read_text() == "# Clean instruction\n"
+
+    # Without an exploit baseline, falls back to LLM S6C cleanly
+    (task / "baselines/exploit_const.py").unlink()
+    assert stages_b._can_deterministic_s6c(cfg, task) is False
+
+
+# ------------------------------------------------------------------ staged 2+2 ds4 early-stop & turbo config
+def test_ds4_staged_batch_size_saves_half_students_on_easy():
+    from tbsgen import calib
+
+    limits = dict(agent_sec=28800.0, cpus=4, memory_mb=8192)
+    cfg = load_config(None, {
+        "calib": dict(
+            policy="ds4",
+            ds4_student_runs=4,
+            ds4_student_batch_size=2,
+            ds4_medium_min=2,
+            ds4_keep_medium=False,
+            ds4_student_early_stop=True,
+        ),
+        "package": dict(agent_hours=8, task_cpus=4, task_memory_mb=8192),
+    })
+
+    def g(*outs):
+        return [dict(who="glm", outcome=o, minutes=30, policy="ds4", limits=limits) for o in outs]
+
+    # Wave 1: launches only 2 students (not 4)
+    assert calib.ds4_plan([], cfg) == ("run", "glm", 2)
+    # While 2 are pending, wait
+    assert calib.ds4_plan(g(None, None), cfg) == ("wait", None, 0)
+    # 2/2 pass -> immediately settles as medium (dropped) without ever launching #3 and #4!
+    assert calib.ds4_plan(g("pass", "pass"), cfg) == ("label", "medium", 0)
+    # 1/2 pass -> launches Wave 2 (the remaining 2 students)
+    assert calib.ds4_plan(g("pass", "fail"), cfg) == ("run", "glm", 2)
+    # 0/2 pass -> launches Wave 2 (the remaining 2 students)
+    assert calib.ds4_plan(g("fail", "fail"), cfg) == ("run", "glm", 2)
+    # Invalid batch size rejected
+    with pytest.raises(ValueError, match="ds4_student_batch_size"):
+        load_config(None, {"calib": {"ds4_student_batch_size": 0}})
+
+
+def test_tbs_prod_turbo_config_overlay_loads_cleanly():
+    from pathlib import Path
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "tbs-prod-turbo.toml"
+    cfg = load_config(cfg_path)
+    assert cfg["sandbox"]["local_mounts"] is True
+    assert cfg["gates"]["parallel_workers"] == 4
+    assert cfg["gates"]["hidden_ref_cache"] is True
+    assert cfg["gates"]["skip_advisory_on_blocking_fail"] is True
+    assert cfg["code"]["spec_repair"] is True
+    assert cfg["code"]["stop_hook"] is True
+    assert cfg["code"]["context_hygiene"] is True
+    assert cfg["code"]["image_lint_contract"] is True
+    assert cfg["code"]["dockerfile_lint_repair"] is True
+    assert cfg["gen"]["deterministic_s6c"] is True
+    assert cfg["calib"]["ds4_student_batch_size"] == 2
+    assert cfg["review"]["dedup_pass_student_traces"] is True

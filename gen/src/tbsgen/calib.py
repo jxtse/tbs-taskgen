@@ -376,7 +376,12 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     if ready:
         return "label", _ds4_label(cnt, c), 0
     if len(cnt["glm"]) < cnt["n_s"]:
-        k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
+        pend_s = sum(1 for r in pend if r.get("who") == "glm")
+        need = cnt["n_s"] - len(cnt["glm"])
+        batch = c.get("ds4_student_batch_size")
+        if batch is not None:
+            need = min(need, int(batch))
+        k = need - pend_s
         return ("run", "glm", k) if k > 0 else ("wait", None, 0)
     if cnt["ds_pass"] >= cnt["n_s"]:
         return "label", "easy", 0
