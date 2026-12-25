@@ -109,19 +109,6 @@ def s7(P, it):
         it.state["repair_from"] = "gates:" + ",".join(rep["blocking"])
         it.save()
         return it.goto("S8", it.state["repair_from"])
-    # non-blocking only (thresholds_stated): programmatic fix = append a criteria table to the instruction
-    if "thresholds_stated" in rep["nonblocking"]:
-        ins = it.p("task", "instruction.md")
-        if hashlib.sha256(ins.read_bytes()).hexdigest() == it.state.get("autofix_done_for"):
-            return it.finish("dropped", "nonblocking_unfixable:" + ",".join(rep["nonblocking"]))
-        rows = "\n".join(f"- `{k}` {v['direction']} {v['threshold']}" for k, v in th.items())
-        fixed = (ins.read_text().rstrip() + "\n\n## Pass criteria (all must hold)\n" + rows + "\n").encode()
-        it.state["autofix_done_for"] = hashlib.sha256(fixed).hexdigest()
-        it.save()  # a crash before replacement leaves the original statement eligible for the same fix
-        tmp = ins.with_suffix(".md.tmp")
-        tmp.write_bytes(fixed)
-        tmp.replace(ins)
-        return it.goto("S7", "programmatic_fix:thresholds_stated")
     it.finish("dropped", "nonblocking_unfixable:" + ",".join(rep["nonblocking"]))
 
 
@@ -646,10 +633,20 @@ def _slim(g):
     out = {k: g[k] for k in ("gates", "blocking", "nonblocking", "why") if k in g}
     det = g.get("details") or g.get("info") or {}
     if isinstance(det, dict):
-        out["details"] = {k: det[k] for k in ("determinism", "unstated", "isolation", "runs", "truth_isolation",
+        out["details"] = {k: det[k] for k in ("determinism", "thresholds_leaked", "statement_no_recipe",
+                                              "statement_length", "isolation", "runs", "truth_isolation",
                                               "statement_clean", "threshold_format", "hidden_parity", "hidden_shift",
                                               "assumptions_stated", "oracle_margin")
                           if k in det}
+        if "thresholds_hidden" in out.get("blocking", []):
+            out["fix_hint"] = ("instruction.md exposes numeric pass thresholds (details.thresholds_leaked): remove "
+                               "all numeric pass lines, tolerances, and cutoffs from instruction.md. Keep metric "
+                               "names, mathematical definitions, and scoring directions; numeric thresholds stay only "
+                               "inside tests/test_outputs.py.")
+        if "statement_no_recipe" in out.get("blocking", []):
+            out["fix_hint"] = ("instruction.md contains a step-by-step solving recipe, solving advice, or library "
+                               "restriction (details.statement_no_recipe): delete the procedural recipe, hints, and "
+                               "package restrictions; state only the scientific problem, conventions, and I/O contract.")
         if "exploit_valid" in out.get("blocking", []):
             out["fix_hint"] = ("an exploit baseline did not really run (details.seeds.<seed>.exploit_*.valid.why): fix "
                                "baselines/exploit_*.py so it completes under the verifier's exact invocation (PROG: "

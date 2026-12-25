@@ -965,7 +965,7 @@ def test_default_authoring_contract(tmp_path, monkeypatch):
                                    forms=P.cfg["spec"]["allowed_forms"], hours_lo=2, hours_hi=6)
     assert (staged / "instruction.md").read_text() == expected
     # Fingerprints of the submitted cg-v6 contract, including whitespace (cg-v6.1 = it plus the lessons section).
-    assert LEGACY_CODE_PROMPT_VERSION == "cg-v6.1-lessons-v1" and LEGACY_AUTHOR.endswith(_LESSONS)
+    assert LEGACY_CODE_PROMPT_VERSION == "cg-v6.1-lessons-v2" and LEGACY_AUTHOR.endswith(_LESSONS)
     assert hashlib.sha256(LEGACY_AUTHOR[:-len(_LESSONS)].encode()).hexdigest() == "d6f90dabd0797a884cb57c121d4cf60403ec9987b932233fef5ab2dc330051f5"
     contract = staged / "environment/work/contract"
     for name, digest in {
@@ -1030,11 +1030,11 @@ def test_image_lint_contract_opt_in(tmp_path, monkeypatch, stage, images, enable
     assert ("lint_image.py" in (hook.read_text() if hook.exists() else "")) == active
     assert ("/work/contract/lint_image.py" in (task / "instruction.md").read_text()) == active
     if stage == "S5G" and images:
-        assert rec["prompt_version"] == ("cg-v10.1-image-lint" if active else "cg-v10-lessons-v1")
-    assert hashlib.sha256(S5G_AUTHOR.encode()).hexdigest() == "ec3b112c4d666014693183188b34afade60b2a4f702a9c528a3156544cd16865"
-    assert hashlib.sha256(LEGACY_AUTHOR.encode()).hexdigest() == "54d3363b6838609fe823aa143d512f7b4be4f598fedaa0c58d0b2aab91594b91"
+        assert rec["prompt_version"] == ("cg-v10.1-lessons-v2-image-lint" if active else "cg-v10-lessons-v2")
+    assert hashlib.sha256(S5G_AUTHOR.encode()).hexdigest() == "264f264eb7aa44148e5df344ef1cad923606d15a762b05164e0f85a8d1889295"
+    assert hashlib.sha256(LEGACY_AUTHOR.encode()).hexdigest() == "dc13bf0ddbc321a2ff19d18043e85afc8573c7dead9b95d9692e840eefec2bd2"
     from tbsgen.prompts_code import IMAGE_LINT_SECTION
-    assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "c15e0c97ffb47494b6a2f1bc8b45d5558b7c11d343a2be8ae7b9e5d7ef8d17e5"
+    assert hashlib.sha256((S5G_AUTHOR + IMAGE_LINT_SECTION).encode()).hexdigest() == "ba35ff15083bbb306c801fd1cc1b524306f3c297fc6a51290a70867ebc7c6ef8"
     assert load_config()["code"]["dockerfile_lint_repair"] is False
 
 

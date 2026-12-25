@@ -487,6 +487,9 @@ DEFAULTS: dict[str, Any] = {
         "noise_floor_abs": 1e-9,            # two values both below this are floating-point noise: never "separating"
                                             # or "ref worse than naive"; a "<=" metric where ref, mid and naive are all
                                             # below it gets it as threshold.  0 disables (metrics on a tiny scale)
+        # when ref_worst == 0 on a non-separating metric whose naive baseline is clearly worse (above noise_floor_abs),
+        # give real headroom halfway to naive instead of locking the threshold at 1e-9 floating-point noise
+        "zero_ref_naive_headroom": True,
         "resource_loose_margin": 2.0,       # non-separating resource metrics (runtime/memory, spec.is_resource_metric):
                                             # ref x3 -- run-to-run timing noise (e2e-prod-20261109: 0.58 s -> 0.93 s)
         "timing_budget_sec": 300,           # extra verifier seconds for those repeats (added to the task's verifier
@@ -510,7 +513,9 @@ DEFAULTS: dict[str, Any] = {
                                             # baselines/exploit_*.py are rewritten (allowed with locked thresholds)
         "blocking": ["oracle", "hidden_shift", "leak", "isolation", "infeasible", "determinism", "truth_isolation",
                      "threshold_format", "statement_clean", "hidden_parity",
-                     "assumptions_stated", "cli_contract", "output_contract", "tdm_verbatim", "readymade", "author_leak"],
+                     "assumptions_stated", "cli_contract", "output_contract", "tdm_verbatim", "readymade",
+                     "author_leak", "thresholds_hidden", "statement_no_recipe"],
+        "statement_max_words": 700,
         # readymade (prerelease.readymade_check): the task image installs, or the reference / a baseline imports,
         # the paper's own implementation (code_links repo names, method_names of the S5 spec).  Rules only.
         # TDM terms (Elsevier: quotes <= 200 chars; Wiley: no redistribution): longest verbatim overlap between

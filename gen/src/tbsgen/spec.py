@@ -360,7 +360,8 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
             lm = tc.get("resource_loose_margin", 2.0) if name in resource else tc["loose_margin"]
             thr = r * (1 + lm) if (d == "<=") == (r >= 0) else r * (1 - lm)
             if r == 0:
-                thr = 1e-9 if d == "<=" else -1e-9
+                zero_floor = floor_abs if floor_abs > 0 else 1e-9
+                thr = zero_floor if d == "<=" else -zero_floor
             # v2.1: a non-separating metric must still reject the naive baseline when the naive is clearly worse
             # (e2e-iter1: oracle-relative RMSE ratio, ref 1.00, naive 1.48-1.58, loose threshold 1.6 let naive pass)
             nv = [v.get(name) for v in measure.get("naive", {}).values()]
@@ -375,7 +376,12 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
                 floor = r * (1 + fm) if (d == "<=") == (r >= 0) else r * (1 - fm)
                 if _worse(d, floor, mid_n):          # midpoint tighter than the reference margin allows
                     mid_n = floor
-                if _worse(d, thr, mid_n):
+                if r == 0 and tc.get("zero_ref_naive_headroom", True) and not _noise(r, n_best, floor_abs):
+                    # Exact-zero reference error with macro-scale naive error: give real solver headroom halfway
+                    # to naive instead of locking the threshold at 1e-9 floating-point noise.
+                    if _worse(d, mid_n, thr):
+                        thr, naive_capped = mid_n, True
+                elif _worse(d, thr, mid_n):
                     thr, naive_capped = mid_n, True
         # raw values (None / inf / nan included): a missing or non-finite value is not "at the floor"
         all_vals = r_vals + m_vals + [v.get(name) for v in measure.get("naive", {}).values()]
@@ -410,8 +416,15 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
         if separating:
             sep.append(name)
         ok_ref = not _worse(d, r, thr)
-        out[name] = dict(direction=d, threshold=thr, ref_worst=r, mid_best=m_best, separating=separating,
-                         ref_passes=ok_ref, naive_capped=naive_capped)
+        noise_scale_warning = bool(
+            d == "<=" and not at_floor and 0 < thr < 1e-7
+            and n_best is not None and n_best >= 1e-3
+        )
+        entry = dict(direction=d, threshold=thr, ref_worst=r, mid_best=m_best, separating=separating,
+                     ref_passes=ok_ref, naive_capped=naive_capped)
+        if noise_scale_warning:
+            entry["noise_scale_warning"] = True
+        out[name] = entry
     # v2.2: the 1..2 "near miss" rule counts failed criteria, not metric names: the same quantity measured on public
     # and on hidden data (public_X / hidden_X / X_public ...) is one criterion (e2e-iter1 RCESPP: mid failed
     # public_optimal_frac + hidden_optimal_frac + hidden_mean_rel_gap = 2 criteria, was counted as 3 and dropped)

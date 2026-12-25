@@ -17,8 +17,8 @@ from test_s5g_spec_check import _image_spec
 
 
 def test_default_contract():
-    assert hashlib.sha256(prompts_code.S5G_AUTHOR.encode()).hexdigest() == "ec3b112c4d666014693183188b34afade60b2a4f702a9c528a3156544cd16865"
-    assert hashlib.sha256(prompts_code.LEGACY_AUTHOR.encode()).hexdigest() == "54d3363b6838609fe823aa143d512f7b4be4f598fedaa0c58d0b2aab91594b91"
+    assert hashlib.sha256(prompts_code.S5G_AUTHOR.encode()).hexdigest() == "264f264eb7aa44148e5df344ef1cad923606d15a762b05164e0f85a8d1889295"
+    assert hashlib.sha256(prompts_code.LEGACY_AUTHOR.encode()).hexdigest() == "dc13bf0ddbc321a2ff19d18043e85afc8573c7dead9b95d9692e840eefec2bd2"
 
 
 @pytest.mark.parametrize("error", [BudgetStop("daily"), ModelError("server", "503"), None])
@@ -83,7 +83,7 @@ def test_staged_author_opt_ins(tmp_path, monkeypatch, images, enabled):
     active = images and enabled
     assert (tree / "environment/work/contract/stop_check.py").is_file() == active
     assert ("Context and token hygiene" in (tree / "instruction.md").read_text()) == active
-    version = "cg-v10.1-lessons-context" if active else (
+    version = "cg-v10.1-lessons-v2-context" if active else (
         prompts_code.CODE_PROMPT_VERSION if images else prompts_code.LEGACY_CODE_PROMPT_VERSION)
     assert rec["prompt_version"] == version
     assert version in (tree / "environment/work/contract/check_spec.py").read_text()

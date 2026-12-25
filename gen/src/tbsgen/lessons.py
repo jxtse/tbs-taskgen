@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-LESSONS_VERSION = "lessons-v1"
+LESSONS_VERSION = "lessons-v2"
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,16 @@ LESSONS: tuple[Lesson, ...] = (
            "Difficulty must never come from missing information: every convention, unit, sign, tie-break and "
            "filter the grader depends on is in the statement.",
            "S7 assumptions_stated; S9R items a, b"),
+    Lesson("D6", "author", "difficulty",
+           "Pair every aggregate score with a worst-slice, hardest-regime, or rarest-subset floor (e.g., "
+           "worst-quantile, edge regime, or tail strata), so a generic method that passes on average while "
+           "failing the physically hard regime cannot pass.",
+           "S7 mid / hidden_shift gates; S9 calibration"),
+    Lesson("D7", "author", "difficulty",
+           "Build genuine multi-stage scientific coupling (at least 3 interdependent stages where upstream "
+           "errors propagate nonlinearly downstream) with 100% observable ground truth grounded in the public "
+           "data and paper physics — never rely on unobservable latent conventions or ambiguous sign/scaling choices.",
+           "S7 assumptions_stated / mid gates; S9R items b, j"),
     # --- grader safety (P0 findings) ---------------------------------------------------------------------------
     Lesson("S1", "verify", "grader_safety",
            "The verifier runs as root. Never follow links out of /app/output: do not copytree / os.walk / rglob / "
@@ -98,6 +108,12 @@ LESSONS: tuple[Lesson, ...] = (
     Lesson("T4", "author", "statement",
            "Never name the authors' repository, package, functions, classes or files in any task file.",
            "S7 author_leak"),
+    Lesson("T5", "author", "statement",
+           "Keep instruction.md concise (<= 700 body words, excluding harness footers). Never write numeric pass "
+           "thresholds, tolerances, step-by-step solving recipes, solving advice, or library restrictions into "
+           "instruction.md; state only the scientific problem, exact I/O contract, conventions, metric definitions "
+           "and scoring directions, and verifier runtime limits.",
+           "statement lint; S7 thresholds_hidden, statement_no_recipe, statement_length"),
     # --- grader strictness (P1 findings) -----------------------------------------------------------------------
     Lesson("G1", "author", "grader_strictness",
            "Score per object (cell, voxel class, molecule, parameter) as well as in aggregate, so that adding noise "
@@ -333,11 +349,28 @@ _ALGO = re.compile(r"\b(?:expectation[- ]maximi[sz]ation|EM algorithm|Kalman fil
                    r"use (?:the )?(?:Newton|gradient descent|ADMM|LASSO))\b", re.I)
 _TIME_BUDGET = re.compile(r"\byou have (?:about |roughly )?\**\d+(?:\.\d+)?\s*(?:h|hours?)\b|\btime budget\b", re.I)
 _VERIFIER_LIMIT = re.compile(r"\b\d+\s*(?:s|sec|seconds)\b", re.I)
+_WORD_RE = re.compile(r"\w+")
+_EXPLICIT_STEP = re.compile(
+    r"(?im)^\s*(?:(?:#{1,4}\s*)?step\s*\d+\s*[:.)—–-]|"
+    r"\d+\.\s+(?:first|then|next|finally)\s*(?:,\s*)?(?:initiali[sz]e|preprocess|pre-process|"
+    r"normali[sz]e|standardi[sz]e|whiten|filter|subtract|fit|apply|train|iterate|update|invert|"
+    r"regularize|regularise|project|smooth|decompose|factorize|factorise|compute|solve|estimate|"
+    r"run|use|divide|set)\b)")
+_ADVICE = re.compile(
+    r"\b(?:we (?:recommend|suggest)|it is recommended (?:to|that)|you (?:should|may want to|might want to) "
+    r"(?:use|apply|try|start|fit|consider)|a good (?:approach|strategy|starting point)|"
+    r"the (?:best|recommended|intended|expected) (?:approach|method|strategy) is|"
+    r"\bhint:|\btip:|consider using|start by (?:estimating|fitting|whitening|computing))", re.I)
+_LIB_ONLY = re.compile(
+    r"\b(?:may|must|can|should)\s+use\s+only\b|\bonly (?:the )?(?:installed|available|pre-?installed) "
+    r"(?:packages|libraries)\b|\bno (?:other|additional|third-party|external) (?:packages|libraries)\b", re.I)
+_MAX_STATEMENT_WORDS = 700
 
 
 def statement_lint(instruction: str, runs_agent_program: bool) -> list[dict]:
-    """Findings in instruction.md: a named standard algorithm (D1, advisory), an agent time budget (T1), and a
-    program the verifier runs without any stated run-time limit in seconds (T1)."""
+    """Findings in instruction.md: a named standard algorithm (D1, advisory), an agent time budget (T1), a
+    program the verifier runs without any stated run-time limit in seconds (T1), and statement hygiene (T5:
+    length > 700 words, explicit solving recipes, solving advice, library restrictions)."""
     out = []
     m = _ALGO.search(instruction)
     if m:
@@ -347,6 +380,13 @@ def statement_lint(instruction: str, runs_agent_program: bool) -> list[dict]:
         out.append(dict(lesson="T1", severity="advisory", text=m.group(0)))
     if runs_agent_program and "solution_cli" in instruction and not _VERIFIER_LIMIT.search(instruction):
         out.append(dict(lesson="T1", severity="advisory", text="no run-time limit (seconds) stated for the program"))
+    wc = len(_WORD_RE.findall(instruction))
+    if wc > _MAX_STATEMENT_WORDS:
+        out.append(dict(lesson="T5", severity="advisory", text=f"{wc} words exceeds {_MAX_STATEMENT_WORDS}-word limit"))
+    for rx in (_EXPLICIT_STEP, _ADVICE, _LIB_ONLY):
+        m = rx.search(instruction)
+        if m:
+            out.append(dict(lesson="T5", severity="advisory", text=m.group(0).strip()))
     return out
 
 

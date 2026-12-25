@@ -17,7 +17,9 @@ gates/attempt-<n>.json = {"gates": {name: bool}, "blocking": [names], "details":
   truth_isolation PROG: a probe solution_cli.py (reads every file under /tests except hidden inputs) must be run
                 via _metrics.run_solution and read nothing; catches verifiers that exec agent code themselves
                 (as root, truth readable) -- found in e2e-iter1 where a truth-reading CLI got reward 1
-  thresholds_stated  every threshold appears numerically in instruction.md
+  thresholds_hidden  no numeric pass threshold from tests/ appears in instruction.md
+  statement_no_recipe  no step-by-step solving recipe, solving advice, or library restriction in instruction.md
+  statement_length   instruction.md body word count <= gates.statement_max_words (advisory by default)
   output_contract every CSV header the statement gives for an output file equals (as a column set) the header the
                 reference wrote there -- the verifier reads the reference's format, so a mismatch fails every agent
                 that follows the statement (v2.7, blocking -> S8)
@@ -36,7 +38,9 @@ from . import runner
 from .leakcheck import leak_report
 from .spec import _requires_assumptions, is_resource_metric, metric_family, requires_hidden_provenance
 from .state import read_json
-from .statement import FILE_TOKEN, assumptions_stated, output_relative_path, statement_clean, threshold_format
+from .statement import (FILE_TOKEN, MAX_INSTRUCTION_WORDS, assumptions_stated, output_relative_path,
+                        statement_clean, statement_length_issues, statement_recipe_issues,
+                        statement_word_count, threshold_format, thresholds_leaked)
 
 
 PROBE_POLICY_VERSION = "s7-probes-v3"   # Runtime threshold identity and digest-bound public inputs.
@@ -501,11 +505,17 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
     inventory = state.get("inventory", []) if runner.taskimage.is_task(state) else None
     for name, (passed, detail) in realism(spec, work / "detA/environment/data", measured, inventory).items():
         g[name], det[name] = passed, detail
-    nums = numbers_in(ins)
-    unstated = [k for k, t in thresholds.items()
-                if not any(math.isclose(v, abs(t["threshold"]), rel_tol=1e-6, abs_tol=1e-12) for v in nums)]
-    g["thresholds_stated"] = not unstated
-    det["unstated"] = unstated
+    leaked = thresholds_leaked(ins, thresholds)
+    g["thresholds_hidden"] = not leaked
+    det["thresholds_leaked"] = leaked
+    max_words = int(cfg["gates"].get("statement_max_words", MAX_INSTRUCTION_WORDS))
+    wc = statement_word_count(ins)
+    len_issues = statement_length_issues(ins, max_words=max_words) if max_words > 0 else []
+    g["statement_length"] = not len_issues
+    det["statement_length"] = dict(words=wc, max_words=max_words, issues=len_issues)
+    recipe_issues = statement_recipe_issues(ins)
+    g["statement_no_recipe"] = not recipe_issues
+    det["statement_no_recipe"] = recipe_issues
     if spec.get("form") == "PROG":
         # e2e-iter1: instruction said `solution_cli.py --data <csv> --out <dir>` while the verifier calls
         # `solution_cli.py <input_dir> <output_dir>`: an agent following the text fails every hidden check
@@ -568,7 +578,7 @@ def gate_policy(cfg, g):
     required = _blocking(cfg)
     blocking = [k for k, v in g.items() if not v and k in required]
     nonblocking = [k for k, v in g.items() if not v and k not in required]
-    advisory = OUTPUT_PROBES | {"effort_floor", "data_realism"}
+    advisory = OUTPUT_PROBES | {"effort_floor", "data_realism", "statement_length"}
     return dict(blocking=blocking, nonblocking=nonblocking, ok=not blocking and set(nonblocking) <= advisory)
 
 
@@ -577,7 +587,8 @@ OUTPUT_PROBES = {"coverage", "one_confident", "hidden_garbage"}
 # gates added after the 2026-11-23 colleague review: blocking even when a run config pins an older gates.blocking
 # list (otherwise a fixable failure lands in nonblocking and S7 drops the item without an S8 round)
 REVIEW_GATES = {"threshold_format", "statement_clean", "hidden_parity", "assumptions_stated",
-                "grader_robust", "separating_hidden", "verifier_safety"}
+                "grader_robust", "separating_hidden", "verifier_safety",
+                "thresholds_hidden", "statement_no_recipe"}
 
 
 def _blocking(cfg) -> set[str]:
