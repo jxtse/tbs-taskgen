@@ -531,10 +531,14 @@ def test_thresholds_leaked_within_direction_and_ranges():
     assert statement.thresholds_leaked("Keep the duration within 50 sec.\n- 100 sec. to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50\nsec.\n- 100 sec. to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 s\n- about 100 s to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- approximately 100 s to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- **about 100 s** to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- ~100 s to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. or more to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. OR MORE to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. TO 100 sec. to pass.\n", th_freq)
     assert statement.thresholds_leaked("Detections are matched within 0.5 s. Process each file separately.\n", th_ge) == []
+    assert statement.thresholds_leaked("Detections are matched within 0.5 s. IDs are unique.\n", th_ge) == []
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the high-frequency reference.\n", th_freq) == []
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the channel-2 reference.\n", th_freq) == []
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the band-2 reference.\n", th_freq) == []
