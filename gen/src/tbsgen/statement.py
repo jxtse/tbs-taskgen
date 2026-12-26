@@ -69,7 +69,7 @@ _SENT_END_SPLIT = re.compile(r"(?:(?<!\.)\.|[!?])\s+(?=[A-Z])")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
 _RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
-_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12})?\s*$", re.I)
+_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12}\.?)?\s*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"

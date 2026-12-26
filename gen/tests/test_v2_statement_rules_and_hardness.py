@@ -528,6 +528,7 @@ def test_thresholds_leaked_within_direction_and_ranges():
     assert statement.thresholds_leaked("The dominant frequency has to lie within 50 Hz ... 100 Hz to pass.\n", th_freq)
     assert statement.thresholds_leaked("The dominant frequency has to lie within **50** Hz\n- 100 Hz.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. – 100 sec. to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec.\n- 100 sec. to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. or more to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. OR MORE to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. TO 100 sec. to pass.\n", th_freq)
