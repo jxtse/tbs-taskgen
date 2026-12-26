@@ -53,17 +53,20 @@ _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
 _MARKUP_MATH = re.compile(r"[*_`$]")
-_SCI_SUFFIX = re.compile(r"^\s*(?:[×x·]|\\times)\s*10\s*\^\s*\{?[-+−]?\d+\}?", re.I)
-_PCT_PREFIX = re.compile(r"^\s*(?:(?:%|percent\b|per\s+cent\b)\s*)?", re.I)
-_UNIT_TOKEN = re.compile(
-    r"^(?!(?:or|to|through|and|max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound|below|above|under|over)\b)"
-    r"[a-zA-Zµμ/²³°]{1,12}\s*", re.I)
-_RANGE_TAIL = re.compile(r"^(?:[-–—−~…]|\.{2,3}|to\b|through\b|and\b)\s*[-+−]?(?:\d|\.\d)", re.I)
+_WITHIN_REQ_CTX = re.compile(
+    r"\b(?:credit|marks?|require[ds]?|must|should|award(?:ed|s)?|earn(?:s|ed|ing)?|reward|valid|invalid|"
+    r"fail(?:s|ed|ing|ure)?|succeed(?:s|ed|ing)?|success\w*|only\s+if|throughput|rate|ratio|fraction)\b", re.I)
+_PROX_UNIT_AFTER = re.compile(
+    r"^\s*(?:s|sec(?:ond)?s?|ms|us|µs|μs|ns|min(?:ute)?s?|h|hr|hours?|days?|years?|"
+    r"hz|khz|mhz|ghz|px|pixels?|voxels?|m|cm|mm|um|µm|μm|nm|km|deg(?:ree)?s?|°|rad(?:ian)?s?|"
+    r"frames?|samples?|bins?|steps?|channels?|stations?)\b\s*"
+    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|[.,;]|$)", re.I)
+_WITHIN_RANGE_OR_COMP = re.compile(
+    r"(?:\b(?:to|through|up\s+to|inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
+    r"greater|fewer|faster|slower|above|below)\b|\band\s+[-+−]?(?:\d|\.\d)|[-–—−~…]|\.{2,3})", re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
-_RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
-_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12})?\s*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -292,15 +295,6 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
     return [value]
 
 
-def _after_value_tails(after_full: str) -> tuple[str, str]:
-    """Normalize markup/whitespace after a matched number, strip sci-notation & percent, and optionally one unit."""
-    norm = " ".join(_MARKUP_MATH.sub("", after_full).split())
-    s = _SCI_SUFFIX.sub("", norm, count=1).lstrip()
-    s = _PCT_PREFIX.sub("", s, count=1).lstrip()
-    s_no_unit = _UNIT_TOKEN.sub("", s, count=1).lstrip()
-    return s, s_no_unit
-
-
 def _slice_around(text: str, pos: int, splitter: re.Pattern) -> str:
     """Return the segment of `text` delimited by `splitter` containing offset `pos`."""
     start = 0
@@ -333,11 +327,7 @@ def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
         j = i + 1
         while j < n:
             nxt = stripped_lines[j]
-            if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt):
-                break
-            if _LIST_START.match(nxt) and not (
-                _RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(_MARKUP_MATH.sub("", stripped_lines[j - 1]))
-            ):
+            if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt) or _LIST_START.match(nxt):
                 break
             j += 1
         parts: list[str] = []
@@ -432,24 +422,28 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                     crit_before = False
                 sentence = _slice_around(para_text, p_start, _SENT_END_SPLIT)
                 sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
-                tail_raw, tail_no_unit = _after_value_tails(after_full)
-                is_within_range = bool(_RANGE_TAIL.match(tail_raw) or _RANGE_TAIL.match(tail_no_unit))
+                sent_after = _MARKUP_MATH.sub("", para_text[p_end:])
+                sent_after = _SENT_END_SPLIT.split(sent_after, maxsplit=1)[0]
                 within_active = crit_before or wrapped_within
                 assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_`$ ]*$", before))
-                crit_after = bool(_CRITERION_AFTER.search(after_full) or _CRITERION_AFTER.search(tail_raw)
-                                  or _CRITERION_AFTER.search(tail_no_unit))
-                other_cue = bool(crit_after or is_table_crit or is_pass_kv
+                other_cue = bool(_CRITERION_AFTER.search(after_full) or is_table_crit or is_pass_kv
                                  or assign_before or wrapped_crit)
-                # Non-range proximity "within X" (e.g. "matched within 0.5 s of origin time") is an
-                # upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
-                if within_active and within_only and not other_cue:
-                    if is_within_range or sent_has_metric or in_pass_section or bool(_PASS_ASSIGN.search(sentence)):
-                        hit_values.update(matched_nt)
-                    else:
-                        matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
-                        if matched_for_cue:
-                            hit_values.update(matched_for_cue)
-                elif crit_before or other_cue:
+                # Positive allowlist: an unambiguous physical proximity window ("within 0.5 s of origin time")
+                # with no evaluation/requirement cues, no metric name, and no range/comparison tail is strictly
+                # an upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
+                is_clean_prox_window = bool(
+                    within_active and within_only and not other_cue
+                    and not in_pass_section and not sent_has_metric
+                    and not _EVAL_CTX.search(sentence) and not _PASS_ASSIGN.search(sentence)
+                    and not _WITHIN_REQ_CTX.search(sentence)
+                    and _PROX_UNIT_AFTER.match(sent_after)
+                    and not _WITHIN_RANGE_OR_COMP.search(sent_after)
+                )
+                if is_clean_prox_window:
+                    matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
+                    if matched_for_cue:
+                        hit_values.update(matched_for_cue)
+                elif within_active or other_cue:
                     hit_values.update(matched_nt)
             if trivial_by_metric and (_TRIVIAL_OP.search(stripped) or is_pass_kv or is_pass_assign or (stripped[:m.start()].lstrip("*_` ") == "" and prev_ends_crit)):
                 for name, tval in trivial_by_metric.items():
