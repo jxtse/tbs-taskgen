@@ -502,12 +502,15 @@ def test_thresholds_leaked_within_direction_and_ranges():
     assert statement.thresholds_leaked("Recall is within `0.91`–`1.0`.\n", th_ge_rec)
     assert statement.thresholds_leaked("Recall is within 9.1 × 10^-1 to 1.0.\n", th_ge_rec)
     assert statement.thresholds_leaked("Recall is within 0.91 … 1.0.\n", th_ge_rec)
-    assert statement.thresholds_leaked("To pass, recall must be within 91%\nor higher.\n", th_ge_rec)
-    assert statement.thresholds_leaked("To pass, recall must be within\n$0.91$–$1.0$.\n", th_ge_rec)
-    assert statement.thresholds_leaked(
-        "Throughput stays within 50 MB/s to 100 MB/s.\n",
-        {"hidden_rate": {"threshold": 50.0, "direction": ">="}},
-    )
+    assert statement.thresholds_leaked("Full credit requires recall within 91%\nor higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within **91%** or higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within $0.91$\nor higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 9.1 × 10^-1\nor higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 9.1 × 10^{-1}\n- 1.0.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within\n$0.91$–$1.0$.\n", th_ge_rec)
+    th_rate = {"hidden_rate": {"threshold": 50.0, "direction": ">="}}
+    assert statement.thresholds_leaked("Throughput stays within 50 MB/s to 100 MB/s.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within 50 MB/s\n- 100 MB/s.\n", th_rate)
     assert statement.thresholds_leaked("Peak spacing is within\n0.91 s across stations.\n", th_ge_rec) == []
     assert statement.thresholds_leaked("To pass, hidden_recall must be within\n91%–100%.\n", th_ge_rec)
     # Directionless threshold dict stays fail-safe for "within"

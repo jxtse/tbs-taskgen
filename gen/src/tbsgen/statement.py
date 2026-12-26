@@ -52,16 +52,17 @@ _DATA_FILTER_CTX = re.compile(
 _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
-_RANGE_AFTER = re.compile(
-    r"^\s*(?:(?:[×x·]|\\times)\s*10\s*\^\s*\{?[-+−]?\d+\}?\s*)?[*_`$ ]*"
-    r"(?:%|percent\b|per\s+cent\b|[a-zA-Zµμ/²³°]{1,12})?\s*[*_`$ ]*"
-    r"(?:[-–—−~…]|\.\.|to\b|through\b)\s*[*_`$ ]*[-+−]?(?:\d|\.\d)",
-    re.I)
+_SCI_SUFFIX = re.compile(r"^\s*(?:[×x·]|\\times)\s*10\s*\^\s*\{?[-+−]?\d+\}?", re.I)
+_PCT_MARKUP = re.compile(r"^\s*[*_`$ ]*(?:(?:%|percent\b|per\s+cent\b)\s*[*_`$ ]*)?", re.I)
+_UNIT_TOKEN = re.compile(
+    r"^(?!(?:or|to|through|max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound|below|above|under|over)\b)"
+    r"[a-zA-Zµμ/²³°]{1,12}\s*[*_`$ ]*", re.I)
+_RANGE_TAIL = re.compile(r"^(?:[-–—−~…]|\.\.|to\b|through\b)\s*[*_`$ ]*[-+−]?(?:\d|\.\d)", re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
 _RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
-_PREV_ENDS_NUM = re.compile(r"(?:\d|%|percent|per\s+cent)[*_`$ ]*$", re.I)
+_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12})?[*_`$ ]*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -290,6 +291,14 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
     return [value]
 
 
+def _after_value_tails(after_full: str) -> tuple[str, str]:
+    """Strip scientific-notation multiplier, percent/markup delimiters, and optionally one unit token."""
+    s = _SCI_SUFFIX.sub("", after_full, count=1)
+    s = _PCT_MARKUP.sub("", s, count=1)
+    s_no_unit = _UNIT_TOKEN.sub("", s, count=1)
+    return s, s_no_unit
+
+
 def _slice_around(text: str, pos: int, splitter: re.Pattern) -> str:
     """Return the segment of `text` delimited by `splitter` containing offset `pos`."""
     start = 0
@@ -420,10 +429,13 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                     crit_before = False
                 sentence = _slice_around(para_text, p_start, _SENT_END_SPLIT)
                 sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
-                is_within_range = bool(_RANGE_AFTER.match(after_full))
+                tail_raw, tail_no_unit = _after_value_tails(after_full)
+                is_within_range = bool(_RANGE_TAIL.match(tail_raw) or _RANGE_TAIL.match(tail_no_unit))
                 within_active = crit_before or wrapped_within
                 assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_`$ ]*$", before))
-                other_cue = bool(_CRITERION_AFTER.search(after_full) or is_table_crit or is_pass_kv
+                crit_after = bool(_CRITERION_AFTER.search(after_full) or _CRITERION_AFTER.search(tail_raw)
+                                  or _CRITERION_AFTER.search(tail_no_unit))
+                other_cue = bool(crit_after or is_table_crit or is_pass_kv
                                  or assign_before or wrapped_crit)
                 # Non-range proximity "within X" (e.g. "matched within 0.5 s of origin time") is an
                 # upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
