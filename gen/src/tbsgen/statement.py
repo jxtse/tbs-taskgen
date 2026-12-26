@@ -53,7 +53,9 @@ _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
 _RANGE_AFTER = re.compile(
-    r"^\s*[*_`$ ]*(?:%|percent\b|per\s+cent\b)?\s*[*_`$ ]*(?:[-–—−~]|to\b|through\b)\s*[*_`$ ]*[-+−]?(?:\d|\.\d)",
+    r"^\s*(?:(?:[×x·]|\\times)\s*10\s*\^\s*\{?[-+−]?\d+\}?\s*)?[*_`$ ]*"
+    r"(?:%|percent\b|per\s+cent\b|[a-zA-Zµμ/²³°]{1,12})?\s*[*_`$ ]*"
+    r"(?:[-–—−~…]|\.\.|to\b|through\b)\s*[*_`$ ]*[-+−]?(?:\d|\.\d)",
     re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
@@ -405,7 +407,7 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                 p_start = para_off + m.start()
                 p_end = para_off + m.end()
                 after_full = para_text[p_end:min(len(para_text), p_end + 48)]
-                leading_before = stripped[:m.start()].lstrip("*_` ")
+                leading_before = stripped[:m.start()].lstrip("*_`$ ")
                 crit_before = bool(_CRITERION_BEFORE.search(before))
                 wrapped_within = bool(leading_before == "" and prev_ends_within)
                 wrapped_crit = bool(leading_before == "" and prev_ends_crit and not wrapped_within)
@@ -420,13 +422,13 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                 sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
                 is_within_range = bool(_RANGE_AFTER.match(after_full))
                 within_active = crit_before or wrapped_within
-                assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_` ]*$", before))
-                other_cue = bool(_CRITERION_AFTER.search(after) or is_table_crit or is_pass_kv
+                assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_`$ ]*$", before))
+                other_cue = bool(_CRITERION_AFTER.search(after_full) or is_table_crit or is_pass_kv
                                  or assign_before or wrapped_crit)
                 # Non-range proximity "within X" (e.g. "matched within 0.5 s of origin time") is an
                 # upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
                 if within_active and within_only and not other_cue:
-                    if is_within_range or sent_has_metric or in_pass_section:
+                    if is_within_range or sent_has_metric or in_pass_section or bool(_PASS_ASSIGN.search(sentence)):
                         hit_values.update(matched_nt)
                     else:
                         matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
