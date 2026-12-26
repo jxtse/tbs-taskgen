@@ -406,6 +406,9 @@ def test_r2_statement_headings_redaction_filters_and_lessons_parity():
     assert statement.thresholds_leaked("## Pass criteria: hidden_err <= 0.042\n", th)
     assert statement.thresholds_leaked("### hidden_recall >= 91%\n", th)
     assert statement.thresholds_leaked("To pass: hidden_err = 0.042\n", th)
+    assert statement.thresholds_leaked("## Pass: HIDDEN_ERR = 0.042\n", th)
+    assert statement.thresholds_leaked("Passing criteria: hidden_err = 0.042\n", th)
+    assert statement.thresholds_leaked("To pass: HIDDEN_ERR =\n**0.042**\n", th)
     assert statement.thresholds_leaked("Coverage must be 100%.\n", th)
     assert statement.thresholds_leaked("To pass, hidden_err must be <=\n**0.042**\n", th)
     # P2-5: Mixed-line redaction masks BOTH private thresholds

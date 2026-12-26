@@ -58,7 +58,9 @@ _CRITERION_AFTER = re.compile(
 _PASS_HEADING = re.compile(
     r"^#{1,4}\s+.*\b(?:pass(?:ing)?|acceptance|success|grading|scoring)\s+(?:criteria|thresholds?|targets?|rules?|requirements?)\b",
     re.I)
-_PASS_ASSIGN = re.compile(r"\b(?:to\s+pass|pass(?:es|ing)?\s+if|must\s+(?:be|reach)|acceptance|pass\s+criteria)\b", re.I)
+_PASS_ASSIGN = re.compile(
+    r"\b(?:to\s+pass|pass(?:es|ed|ing)?(?:\s+(?:if|criteria|line|threshold|target|rule))?|must\s+(?:be|reach)|acceptance)\b",
+    re.I)
 _TABLE_CRIT = re.compile(
     r"(?:<=|>=|≤|≥|\bat (?:least|most)|\bthreshold|\btoleran|\bpass|\btarget|\bcutoff|\bfloor|\bcap\b|\bmust\b)", re.I)
 _TRIVIAL_OP = re.compile(
@@ -317,7 +319,11 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
         is_table_crit = ("|" in stripped) and (bool(_TABLE_CRIT.search(stripped)) or has_metric)
         is_pass_kv = in_pass_section and (has_metric or bool(_TABLE_CRIT.search(stripped)) or ":" in stripped)
         is_pass_assign = bool(_PASS_ASSIGN.search(stripped)) and (has_metric or "=" in stripped)
-        prev_ends_crit = bool(prev_stripped and _CRITERION_BEFORE.search(prev_stripped))
+        prev_has_metric = bool(prev_stripped and any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", prev_stripped, re.I) for name in metric_names))
+        prev_ends_crit = bool(prev_stripped and (
+            _CRITERION_BEFORE.search(prev_stripped)
+            or (re.search(r"[:=]\s*[*_` ]*$", prev_stripped) and (bool(_PASS_ASSIGN.search(prev_stripped)) or prev_has_metric))
+        ))
         hit_values: set[float] = set()
         for m in _NUMBER.finditer(stripped):
             scales = _parse_number_scales(stripped, m)

@@ -1633,7 +1633,6 @@ def _s5g(P, it):
     else:
         it.state.pop("s5g_authored_exploits", None)
         it.state.pop("s5g_authored_digests", None)
-    it.state.pop("regen_6c_full", None)
     it.state["regen_6c"] = True
     try:
         author = json.loads(codeagent.safe_read(out / "_spec" / "author_code.json", root=Path(rec["trial"])) or "")
