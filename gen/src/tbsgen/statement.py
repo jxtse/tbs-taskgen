@@ -60,13 +60,17 @@ _EVAL_CTX = re.compile(
 _PASS_REQ_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|should\b|only\s+if|succeed(?:s|ed|ing)?|valid\s+only|"
     r"accepted|require[ds]?\b|acceptance|credit\b|award(?:ed|s)?\b|verdict|threshold|cutoff|"
-    r"solution|submission|grader|verifier|error|rmse|mae|nrmse)\b", re.I)
+    r"score[ds]?\b|scoring\b|reward\b|fail(?:s|ed|ing|ure)?\b|otherwise\b|invalid\b|reject(?:ed|s)?\b|"
+    r"penal(?:ty|i[sz]\w*)\b|disqualif\w*\b|solution|submission|grader|verifier|error|rmse|mae|nrmse)\b", re.I)
 _RANGE_AFTER = re.compile(
     r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—~]|to\b|through\b)\s*[*_` ]*[-+−]?(?:\d|\.\d)",
     re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
-_CLAUSE_SPLIT = re.compile(r"(?<=[.!?;])\s+")
+_CLAUSE_SPLIT = re.compile(r"(?<=[.!?;])\s+|,\s*(?:and|but|while|whereas|otherwise|or\s+else)\b\s*", re.I)
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
+_MD_TABLE_ROW = re.compile(r"^(?:\|.*\|.*|.*\s\|\s.*)$")
+_RANGE_CONT_LINE = re.compile(r"^\s*[-–—~]\s*[*_` ]*[-+−]?(?:\d|\.\d)")
+_PREV_ENDS_NUM = re.compile(r"(?:\d|%|percent|per\s+cent)[*_` ]*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -320,14 +324,16 @@ def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
         if not s:
             i += 1
             continue
-        if s.startswith("#") or "|" in s:
+        if s.startswith("#") or _MD_TABLE_ROW.match(s):
             res[i] = (s, 0)
             i += 1
             continue
         j = i + 1
         while j < n:
             nxt = stripped_lines[j]
-            if not nxt or nxt.startswith("#") or "|" in nxt or _LIST_START.match(nxt):
+            if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt):
+                break
+            if _LIST_START.match(nxt) and not (_RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(stripped_lines[j - 1])):
                 break
             j += 1
         parts: list[str] = []
