@@ -45,12 +45,34 @@ _CRITERION_BEFORE = re.compile(
     r"\btarget(?:\s+(?:of|is))?|\bmust (?:be|reach))\s*[:=`$*±~|_ ]*$", re.I)
 _FILTER_INEQ_BEFORE = re.compile(
     r"(?:[<>]=?|[≤≥]|\b(?:above|below|over|under|greater than|less than))\s*[:=`$*±~|_ ]*$", re.I)
+_WITHIN_BEFORE = re.compile(r"\bwithin\s*[:=`$*±~|_ ]*$", re.I)
 _DATA_FILTER_CTX = re.compile(
     r"\b(?:include|exclude|filter|keep|retain|select|drop|ignore|discard|mask|observations?|samples?|"
     r"records?|rows?|events?|pixels?|voxels?|points?|reads?|entries)\b", re.I)
 _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
+_MARKUP_MATH = re.compile(r"[*_`$]")
+_WITHIN_REQ_CTX = re.compile(
+    r"\b(?:credit|marks?|require[ds]?|must|should|award(?:ed|s)?|earn(?:s|ed|ing)?|reward|valid|invalid|"
+    r"fail(?:s|ed|ing|ure)?|succeed(?:s|ed|ing)?|success\w*|only\s+if|throughput|rate|ratio|fraction)\b", re.I)
+_PROX_UNIT_AFTER = re.compile(
+    r"^\s*(?:s|sec(?:ond)?s?|ms|us|µs|μs|ns|min(?:ute)?s?|h|hr|hours?|days?|years?|"
+    r"hz|khz|mhz|ghz|px|pixels?|voxels?|m|cm|mm|um|µm|μm|nm|km|deg(?:ree)?s?|°|rad(?:ian)?s?|"
+    r"frames?|samples?|bins?|steps?|channels?|stations?)\b\s*"
+    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|"
+    r"\.(?!\.)(?=\s*$|\s+(?-i:(?!(?:OR|TO|THROUGH|AND|UP)\b)[A-Z]))|[,;]|$)", re.I)
+_WITHIN_RANGE_OR_COMP = re.compile(
+    r"(?:\b(?:inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
+    r"greater|fewer|faster|slower|above|below)\b|"
+    r"(?:\b(?:to|through|up\s+to|and)\b|(?<!\w)-|–|—|−|~|…|\.{2,3})\s*"
+    r"(?:(?:about|approx(?:imately)?\.?|roughly|~)\s+)?[-+−]?(?:\d|\.\d))",
+    re.I)
+_SENT_END_SPLIT = re.compile(r"(?:(?<!\.)\.|[!?])\s+(?=(?!(?:OR|TO|THROUGH|AND|UP)\b)[A-Z])")
+_LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
+_MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
+_DASH_CONT_LINE = re.compile(r"^\s*[-–—−~]")
+_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12}\.?)?\s*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -279,6 +301,59 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
     return [value]
 
 
+def _slice_around(text: str, pos: int, splitter: re.Pattern) -> str:
+    """Return the segment of `text` delimited by `splitter` containing offset `pos`."""
+    start = 0
+    for m in splitter.finditer(text):
+        if m.start() < pos:
+            start = m.end()
+        else:
+            return text[start:m.start()]
+    return text[start:]
+
+
+def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
+    """Map each line index to `(joined_paragraph, line_start_offset)` across soft line wraps.
+
+    Blank lines, Markdown headings, table rows, and list-item starts begin a fresh paragraph so
+    multi-line sentences stay intact while distinct bullets and sections never bleed together.
+    """
+    n = len(stripped_lines)
+    res: list[tuple[str, int]] = [("", 0)] * n
+    i = 0
+    while i < n:
+        s = stripped_lines[i]
+        if not s:
+            i += 1
+            continue
+        if s.startswith("#") or _MD_TABLE_ROW.match(s):
+            res[i] = (s, 0)
+            i += 1
+            continue
+        j = i + 1
+        while j < n:
+            nxt = stripped_lines[j]
+            if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt):
+                break
+            if _LIST_START.match(nxt) and not (
+                _DASH_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(_MARKUP_MATH.sub("", " ".join(stripped_lines[i:j])))
+            ):
+                break
+            j += 1
+        parts: list[str] = []
+        offsets: list[int] = []
+        off = 0
+        for k in range(i, j):
+            offsets.append(off)
+            parts.append(stripped_lines[k])
+            off += len(stripped_lines[k]) + 1
+        para = " ".join(parts)
+        for idx, k in enumerate(range(i, j)):
+            res[k] = (para, offsets[idx])
+        i = j
+    return res
+
+
 def _matches_threshold(scales: list[float], target: float) -> bool:
     return any(math.isclose(v, target, rel_tol=1e-6, abs_tol=1e-12) for v in scales)
 
@@ -295,9 +370,15 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
     """
     if not thresholds:
         return []
-    nontrivial = {abs(float(t["threshold"])) for t in thresholds.values()
-                  if t.get("threshold") is not None and not math.isclose(abs(float(t["threshold"])), 0.0, abs_tol=1e-12)
-                  and not math.isclose(abs(float(t["threshold"])), 1.0, abs_tol=1e-12)}
+    nontrivial_entries = [
+        (abs(float(t["threshold"])), str(t.get("direction") or "").strip())
+        for t in thresholds.values()
+        if t.get("threshold") is not None
+        and not math.isclose(abs(float(t["threshold"])), 0.0, abs_tol=1e-12)
+        and not math.isclose(abs(float(t["threshold"])), 1.0, abs_tol=1e-12)
+    ]
+    nontrivial = {v for v, _ in nontrivial_entries}
+    nontrivial_upper = {v for v, d in nontrivial_entries if d not in (">=", ">")}
     trivial_by_metric = {k: abs(float(t["threshold"])) for k, t in thresholds.items()
                          if t.get("threshold") is not None and (
                              math.isclose(abs(float(t["threshold"])), 0.0, abs_tol=1e-12)
@@ -305,14 +386,16 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
     metric_names = list(thresholds.keys())
     all_threshold_vals = nontrivial | set(trivial_by_metric.values())
     body = statement_body(text)
+    stripped_lines = [ln.strip() for ln in body.splitlines()]
+    para_ctx = _paragraph_context(stripped_lines)
     out, seen = [], set()
     in_pass_section = False
     prev_stripped = ""
-    for raw_line in body.splitlines():
-        stripped = raw_line.strip()
+    for line_idx, stripped in enumerate(stripped_lines):
         if not stripped:
             prev_stripped = ""
             continue
+        para_text, para_off = para_ctx[line_idx]
         if stripped.startswith("#"):
             in_pass_section = bool(_PASS_HEADING.match(stripped))
         has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", stripped, re.I) for name in metric_names)
@@ -320,6 +403,7 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
         is_pass_kv = in_pass_section and (has_metric or bool(_TABLE_CRIT.search(stripped)) or ":" in stripped)
         is_pass_assign = bool(_PASS_ASSIGN.search(stripped)) and (has_metric or "=" in stripped)
         prev_has_metric = bool(prev_stripped and any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", prev_stripped, re.I) for name in metric_names))
+        prev_ends_within = bool(prev_stripped and _WITHIN_BEFORE.search(prev_stripped))
         prev_ends_crit = bool(prev_stripped and (
             _CRITERION_BEFORE.search(prev_stripped)
             or (re.search(r"[:=]\s*[*_` ]*$", prev_stripped) and (bool(_PASS_ASSIGN.search(prev_stripped)) or prev_has_metric))
@@ -332,18 +416,44 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
             matched_nt = [t for t in nontrivial if _matches_threshold(scales, t)]
             if matched_nt:
                 before = stripped[max(0, m.start() - 60):m.start()]
-                after = stripped[m.end():min(len(stripped), m.end() + 40)]
+                p_start = para_off + m.start()
+                p_end = para_off + m.end()
+                after_full = para_text[p_end:min(len(para_text), p_end + 48)]
+                leading_before = stripped[:m.start()].lstrip("*_`$ ")
                 crit_before = bool(_CRITERION_BEFORE.search(before))
+                wrapped_within = bool(leading_before == "" and prev_ends_within)
+                wrapped_crit = bool(leading_before == "" and prev_ends_crit and not wrapped_within)
+                within_only = bool((crit_before and _WITHIN_BEFORE.search(before)) or (not crit_before and wrapped_within))
                 # Pure data-filter phrases ("Only include observations above 0.042 mV" or
                 # "Filter rows with signal >= 0.042 mV") are not pass thresholds
                 if (crit_before and _FILTER_INEQ_BEFORE.search(before)
                         and _DATA_FILTER_CTX.search(stripped) and not has_metric
                         and not _EVAL_CTX.search(stripped) and not in_pass_section):
                     crit_before = False
-                leading_before = stripped[:m.start()].lstrip("*_` ")
-                wrapped_crit = (leading_before == "" and prev_ends_crit)
-                assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_` ]*$", before))
-                if crit_before or _CRITERION_AFTER.search(after) or is_table_crit or is_pass_kv or assign_before or wrapped_crit:
+                sentence = _slice_around(para_text, p_start, _SENT_END_SPLIT)
+                sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
+                para_after = _MARKUP_MATH.sub("", para_text[p_end:])
+                sent_after = _SENT_END_SPLIT.split(para_after, maxsplit=1)[0]
+                within_active = crit_before or wrapped_within
+                assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_`$ ]*$", before))
+                other_cue = bool(_CRITERION_AFTER.search(after_full) or is_table_crit or is_pass_kv
+                                 or assign_before or wrapped_crit)
+                # Positive allowlist: an unambiguous physical proximity window ("within 0.5 s of origin time")
+                # with no evaluation/requirement cues, no metric name, and no range/comparison tail is strictly
+                # an upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
+                is_clean_prox_window = bool(
+                    within_active and within_only and not other_cue
+                    and not in_pass_section and not sent_has_metric
+                    and not _EVAL_CTX.search(sentence) and not _PASS_ASSIGN.search(sentence)
+                    and not _WITHIN_REQ_CTX.search(sentence)
+                    and _PROX_UNIT_AFTER.match(para_after)
+                    and not _WITHIN_RANGE_OR_COMP.search(sent_after)
+                )
+                if is_clean_prox_window:
+                    matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
+                    if matched_for_cue:
+                        hit_values.update(matched_for_cue)
+                elif within_active or other_cue:
                     hit_values.update(matched_nt)
             if trivial_by_metric and (_TRIVIAL_OP.search(stripped) or is_pass_kv or is_pass_assign or (stripped[:m.start()].lstrip("*_` ") == "" and prev_ends_crit)):
                 for name, tval in trivial_by_metric.items():

@@ -458,3 +458,93 @@ def test_r2_p1_4_locked_format_note_threshold_stops_without_burning_repairs(tmp_
                         client=lambda *a: (_ for _ in ()).throw(AssertionError("must not call LLM")))
     stages_b._s8_locked_statement_repair(P, it, gate_log)
     assert finished and finished[0][0] == "parked" and "locked_format_note_threshold" in finished[0][1]
+
+
+def test_thresholds_leaked_within_direction_and_ranges():
+    # Real smoke finding (doi-efbffee2940a76b9): non-range proximity "within 0.5 s of origin time"
+    # is strictly an upper-bound (<=) cue and must NOT falsely collide with a >= 0.5 pass threshold.
+    th_ge = {
+        "public_cc_accuracy": {"threshold": 0.5, "direction": ">="},
+        "hidden_mag_mae_max": {"threshold": 0.017, "direction": "<="},
+    }
+    matching_line = (
+        "## Scoring\n"
+        "Detections are matched one-to-one, closest first, to injected events of their family "
+        "within 0.5 s of origin time.\n"
+    )
+    assert statement.thresholds_leaked(matching_line, th_ge) == []
+    assert statement.thresholds_leaked("Peak spacing is within 0.5 s across stations.\n", th_ge) == []
+    assert statement.thresholds_leaked("Detections are matched within\n**0.5** s of origin time.\n", th_ge) == []
+    assert statement.thresholds_leaked(
+        "Detections are matched one-to-one, closest first,\nto injected events of their family\nwithin 0.5 s of origin time.\n",
+        th_ge,
+    ) == []
+    # Upper-bound (<=) thresholds remain caught without exception (zero bypass surface)
+    th_le = {"hidden_dt_err": {"threshold": 0.5, "direction": "<="}}
+    assert statement.thresholds_leaked("Predicted origin times must be within 0.5 s of ground truth.\n", th_le)
+    assert statement.thresholds_leaked("Full marks are given if detections are matched within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("To pass, minimize | Δt | so that detections\nare matched within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("Detections are matched by ID, with success defined as median latency within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("hidden_dt_err within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("## Pass criteria\n- matched within 0.5 s\n", th_le)
+    assert statement.thresholds_leaked("Estimate errors within 0.5 s of truth.\n", th_le)
+    # Explicit percentage/decimal/math range thresholds & semicolon pass rules must NOT be suppressed
+    th_ge_rec = {"hidden_recall": {"threshold": 0.91, "direction": ">="}}
+    assert statement.thresholds_leaked("To pass, detect all large events; recover ≥ 91% of small events.\n", th_ge_rec)
+    assert statement.thresholds_leaked("To pass, hidden_recall must be within 91%–100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 91% to 100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 91% to\n100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 91%\n- 100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit for recall within 91%\nto 100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 0.91–.99.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 91%−100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within $0.91$−$1.0$.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within `0.91`–`1.0`.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 9.1 × 10^-1 to 1.0.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 0.91 … 1.0.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 0.91 ... 1.0.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 91% and 100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 91% (or higher).\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 91% (inclusive) to 100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 91%\nor higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within **91%** or higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 91% or **higher**.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 91% or  higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within $0.91$\nor higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 9.1 × 10^-1\nor higher.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Full credit requires recall within 9.1 × 10^{-1}\n- 1.0.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within\n$0.91$–$1.0$.\n", th_ge_rec)
+    th_rate = {"hidden_rate": {"threshold": 50.0, "direction": ">="}}
+    assert statement.thresholds_leaked("Throughput stays within 50 MB/s to 100 MB/s.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within 50 requests per second to 100 requests per second.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within 50 MB/s (minimum) to 100 MB/s.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within 50 MB/s or faster.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within 50 MB/s up to 100 MB/s.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within 50 MB/s\n- 100 MB/s.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within **50** MB/s\n- 100 MB/s.\n", th_rate)
+    assert statement.thresholds_leaked("Full credit requires throughput within $50$ MB/s\n- 100 MB/s.\n", th_rate)
+    th_freq = {"hidden_min_freq": {"threshold": 50.0, "direction": ">="}}
+    assert statement.thresholds_leaked("The dominant frequency has to lie within 50 Hz\n- 100 Hz to pass.\n", th_freq)
+    assert statement.thresholds_leaked("The dominant frequency has to lie within 50 Hz ... 100 Hz to pass.\n", th_freq)
+    assert statement.thresholds_leaked("The dominant frequency has to lie within **50** Hz\n- 100 Hz.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec. – 100 sec. to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec.\n- 100 sec. to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50\nsec.\n- 100 sec. to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- about 100 s to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- approximately 100 s to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- **about 100 s** to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 s\n- ~100 s to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec. or more to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec. OR MORE to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec. TO 100 sec. to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Detections are matched within 0.5 s. Process each file separately.\n", th_ge) == []
+    assert statement.thresholds_leaked("Detections are matched within 0.5 s. IDs are unique.\n", th_ge) == []
+    assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the high-frequency reference.\n", th_freq) == []
+    assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the channel-2 reference.\n", th_freq) == []
+    assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the band-2 reference.\n", th_freq) == []
+    assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the S1-2 reference.\n", th_freq) == []
+    assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the reference to remove duplicates.\n", th_freq) == []
+    assert statement.thresholds_leaked("Peak spacing is within\n0.91 s across stations.\n", th_ge_rec) == []
+    assert statement.thresholds_leaked("To pass, hidden_recall must be within\n91%–100%.\n", th_ge_rec)
+    # Directionless threshold dict stays fail-safe for "within"
+    assert statement.thresholds_leaked("Estimate errors within 0.5 of truth.\n", {"m": {"threshold": 0.5}})
