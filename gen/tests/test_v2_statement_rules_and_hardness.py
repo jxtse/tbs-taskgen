@@ -486,8 +486,12 @@ def test_thresholds_leaked_within_direction_and_event_matching_window():
     assert statement.thresholds_leaked("To pass, all detections\nare matched within\n0.5 s.\n", th_le)
     assert statement.thresholds_leaked("To pass, minimize |Δt| so that detections\nare matched within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("To pass, minimize\n|Δt| so that detections are matched within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("To pass, minimize\n|Δt|\nso that detections are matched within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("Full credit is assigned if timing error is within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("Detections are matched by ID; full credit for timing error within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked(
+        "Detections are matched by ID, with success defined as median latency within 0.5 s.\n", th_le
+    )
     assert statement.thresholds_leaked(
         "Detections are matched by ID, and the score is 1 if median latency is within 0.5 s.\n", th_le
     )
@@ -517,6 +521,7 @@ def test_thresholds_leaked_within_direction_and_event_matching_window():
     assert statement.thresholds_leaked("Recall is within 91%\n- 100%.\n", th_ge_rec)
     assert statement.thresholds_leaked("Full credit for recall within 91%\nto 100%.\n", th_ge_rec)
     assert statement.thresholds_leaked("Recall is within 0.91–.99.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 91%−100%.\n", th_ge_rec)
     # Wrapped lines (including multi-line reflowed definitions) carry within/matching context consistently
     assert statement.thresholds_leaked("Detections are matched within\n**0.5** s of origin time.\n", th_le) == []
     assert statement.thresholds_leaked("Detections are matched to references\nwithin 0.5 s of origin time.\n", th_le) == []
