@@ -50,8 +50,8 @@ _DATA_FILTER_CTX = re.compile(
     r"\b(?:include|exclude|filter|keep|retain|select|drop|ignore|discard|mask|observations?|samples?|"
     r"records?|rows?|events?|pixels?|voxels?|points?|reads?|entries)\b", re.I)
 _MATCH_DEF_CTX = re.compile(
-    r"\b(?:(?:are|is)\s+(?:matched|paired|associated|assigned)|"
-    r"(?:matched|paired|associated|assigned)\s+(?:one-to-one|closest\s+first|nearest|"
+    r"\b(?:(?:are|is)\s+(?:matched|paired|associated)|"
+    r"(?:matched|paired|associated)\s+(?:one-to-one|closest\s+first|nearest|"
     r"to\s+(?:injected|true|ground[- ]truth|catalog|reference|observed)\b)|"
     r"count(?:ed|s)?\s+as\s+(?:a\s+)?(?:true\s+positive|hit|match|detection))\b", re.I)
 _EVAL_CTX = re.compile(
@@ -59,11 +59,14 @@ _EVAL_CTX = re.compile(
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
 _PASS_REQ_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|should\b|only\s+if|succeed(?:s|ed|ing)?|valid\s+only|"
-    r"accepted|require[ds]?\b|acceptance|verdict|threshold|cutoff|solution|submission|grader|verifier)\b", re.I)
+    r"accepted|require[ds]?\b|acceptance|credit\b|award(?:ed|s)?\b|verdict|threshold|cutoff|"
+    r"solution|submission|grader|verifier|error|rmse|mae|nrmse)\b", re.I)
 _RANGE_AFTER = re.compile(
-    r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—~]|to\b|through\b)\s*(?:[*_` ]*[-+−]?(?:\d|\.\d)|$)",
+    r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—~]|to\b|through\b)\s*[*_` ]*[-+−]?(?:\d|\.\d)",
     re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_CLAUSE_SPLIT = re.compile(r"(?<=[.!?;])\s+")
+_LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -292,25 +295,53 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
     return [value]
 
 
-def _sentence_for_pos(prev_stripped: str, stripped: str, pos: int) -> str:
-    """Return the sentence containing offset `pos` in `stripped`, including a wrapped continuation
-    from `prev_stripped` when `prev_stripped` did not end a sentence."""
+def _slice_around(text: str, pos: int, splitter: re.Pattern) -> str:
+    """Return the segment of `text` delimited by `splitter` containing offset `pos`."""
     start = 0
-    end = len(stripped)
-    for m in _SENT_END_SPLIT.finditer(stripped):
+    for m in splitter.finditer(text):
         if m.start() < pos:
             start = m.end()
         else:
-            end = m.start()
-            break
-    cur = stripped[start:end]
-    if start == 0 and prev_stripped and not prev_stripped.startswith("#"):
-        tail = prev_stripped.rstrip("*_`\"' )]")
-        if tail and tail[-1] not in ".!?":
-            parts = _SENT_END_SPLIT.split(prev_stripped)
-            prev_tail = parts[-1] if parts else prev_stripped
-            return (prev_tail + " " + cur).strip()
-    return cur
+            return text[start:m.start()]
+    return text[start:]
+
+
+def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
+    """Map each line index to `(joined_paragraph, line_start_offset)` across soft line wraps.
+
+    Blank lines, Markdown headings, table rows, and list-item starts begin a fresh paragraph so
+    multi-line sentences stay intact while distinct bullets and sections never bleed together.
+    """
+    n = len(stripped_lines)
+    res: list[tuple[str, int]] = [("", 0)] * n
+    i = 0
+    while i < n:
+        s = stripped_lines[i]
+        if not s:
+            i += 1
+            continue
+        if s.startswith("#") or "|" in s:
+            res[i] = (s, 0)
+            i += 1
+            continue
+        j = i + 1
+        while j < n:
+            nxt = stripped_lines[j]
+            if not nxt or nxt.startswith("#") or "|" in nxt or _LIST_START.match(nxt):
+                break
+            j += 1
+        parts: list[str] = []
+        offsets: list[int] = []
+        off = 0
+        for k in range(i, j):
+            offsets.append(off)
+            parts.append(stripped_lines[k])
+            off += len(stripped_lines[k]) + 1
+        para = " ".join(parts)
+        for idx, k in enumerate(range(i, j)):
+            res[k] = (para, offsets[idx])
+        i = j
+    return res
 
 
 def _matches_threshold(scales: list[float], target: float) -> bool:
@@ -345,14 +376,16 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
     metric_names = list(thresholds.keys())
     all_threshold_vals = nontrivial | set(trivial_by_metric.values())
     body = statement_body(text)
+    stripped_lines = [ln.strip() for ln in body.splitlines()]
+    para_ctx = _paragraph_context(stripped_lines)
     out, seen = [], set()
     in_pass_section = False
     prev_stripped = ""
-    for raw_line in body.splitlines():
-        stripped = raw_line.strip()
+    for line_idx, stripped in enumerate(stripped_lines):
         if not stripped:
             prev_stripped = ""
             continue
+        para_text, para_off = para_ctx[line_idx]
         if stripped.startswith("#"):
             in_pass_section = bool(_PASS_HEADING.match(stripped))
         has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", stripped, re.I) for name in metric_names)
@@ -374,6 +407,9 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
             if matched_nt:
                 before = stripped[max(0, m.start() - 60):m.start()]
                 after = stripped[m.end():min(len(stripped), m.end() + 40)]
+                p_start = para_off + m.start()
+                p_end = para_off + m.end()
+                after_full = para_text[p_end:min(len(para_text), p_end + 48)]
                 leading_before = stripped[:m.start()].lstrip("*_` ")
                 crit_before = bool(_CRITERION_BEFORE.search(before))
                 wrapped_within = bool(leading_before == "" and prev_ends_within)
@@ -385,14 +421,16 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                         and _DATA_FILTER_CTX.search(stripped) and not has_metric
                         and not _EVAL_CTX.search(stripped) and not in_pass_section):
                     crit_before = False
-                sentence = _sentence_for_pos(prev_stripped, stripped, m.start())
+                sentence = _slice_around(para_text, p_start, _SENT_END_SPLIT)
+                clause = _slice_around(para_text, p_start, _CLAUSE_SPLIT)
                 sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
-                is_within_range = bool(_RANGE_AFTER.match(after))
+                is_within_range = bool(_RANGE_AFTER.match(after_full))
                 has_pass_req = bool(_PASS_REQ_CTX.search(sentence))
                 # Event-matching window definitions ("Detections are matched ... within 0.5 s of origin time")
-                # define TP/FP association, not a numeric pass threshold.
+                # define TP/FP association, not a numeric pass threshold. Exemption is scoped to the
+                # semicolon-bounded clause, while pass/metric vetoes apply across the full logical sentence.
                 within_active = crit_before or wrapped_within
-                if (within_only and within_active and not is_within_range and _MATCH_DEF_CTX.search(sentence)
+                if (within_only and within_active and not is_within_range and _MATCH_DEF_CTX.search(clause)
                         and not sent_has_metric and not has_pass_req and not in_pass_section):
                     crit_before = False
                     within_active = False
