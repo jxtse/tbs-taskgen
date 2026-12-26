@@ -60,10 +60,11 @@ _PROX_UNIT_AFTER = re.compile(
     r"^\s*(?:s|sec(?:ond)?s?|ms|us|µs|μs|ns|min(?:ute)?s?|h|hr|hours?|days?|years?|"
     r"hz|khz|mhz|ghz|px|pixels?|voxels?|m|cm|mm|um|µm|μm|nm|km|deg(?:ree)?s?|°|rad(?:ian)?s?|"
     r"frames?|samples?|bins?|steps?|channels?|stations?)\b\s*"
-    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|\.(?!\.)(?=\s*$|\s+(?-i:[A-Z]))|[,;]|$)", re.I)
+    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|\.\s*$|[,;]|$)", re.I)
 _WITHIN_RANGE_OR_COMP = re.compile(
-    r"(?:\b(?:to|through|up\s+to|inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
-    r"greater|fewer|faster|slower|above|below)\b|(?:\band\b|(?<!\w)-|–|—|−|~|…|\.{2,3})\s*[-+−]?(?:\d|\.\d))", re.I)
+    r"(?:\b(?:inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
+    r"greater|fewer|faster|slower|above|below)\b|"
+    r"(?:\b(?:to|through|up\s+to|and)\b|(?<!\w)-|–|—|−|~|…|\.{2,3})\s*[-+−]?(?:\d|\.\d))", re.I)
 _SENT_END_SPLIT = re.compile(r"(?:(?<!\.)\.|[!?])\s+(?=[A-Z])")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
@@ -428,8 +429,8 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                     crit_before = False
                 sentence = _slice_around(para_text, p_start, _SENT_END_SPLIT)
                 sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
-                sent_after = _MARKUP_MATH.sub("", para_text[p_end:])
-                sent_after = _SENT_END_SPLIT.split(sent_after, maxsplit=1)[0]
+                para_after = _MARKUP_MATH.sub("", para_text[p_end:])
+                sent_after = _SENT_END_SPLIT.split(para_after, maxsplit=1)[0]
                 within_active = crit_before or wrapped_within
                 assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_`$ ]*$", before))
                 other_cue = bool(_CRITERION_AFTER.search(after_full) or is_table_crit or is_pass_kv
@@ -442,7 +443,7 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                     and not in_pass_section and not sent_has_metric
                     and not _EVAL_CTX.search(sentence) and not _PASS_ASSIGN.search(sentence)
                     and not _WITHIN_REQ_CTX.search(sentence)
-                    and _PROX_UNIT_AFTER.match(sent_after)
+                    and _PROX_UNIT_AFTER.match(para_after)
                     and not _WITHIN_RANGE_OR_COMP.search(sent_after)
                 )
                 if is_clean_prox_window:

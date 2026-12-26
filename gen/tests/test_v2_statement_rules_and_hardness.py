@@ -529,10 +529,13 @@ def test_thresholds_leaked_within_direction_and_ranges():
     assert statement.thresholds_leaked("The dominant frequency has to lie within **50** Hz\n- 100 Hz.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. – 100 sec. to pass.\n", th_freq)
     assert statement.thresholds_leaked("Keep the duration within 50 sec. or more to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec. OR MORE to pass.\n", th_freq)
+    assert statement.thresholds_leaked("Keep the duration within 50 sec. TO 100 sec. to pass.\n", th_freq)
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the high-frequency reference.\n", th_freq) == []
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the channel-2 reference.\n", th_freq) == []
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the band-2 reference.\n", th_freq) == []
     assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the S1-2 reference.\n", th_freq) == []
+    assert statement.thresholds_leaked("Peaks are matched within 50 Hz of the reference to remove duplicates.\n", th_freq) == []
     assert statement.thresholds_leaked("Peak spacing is within\n0.91 s across stations.\n", th_ge_rec) == []
     assert statement.thresholds_leaked("To pass, hidden_recall must be within\n91%–100%.\n", th_ge_rec)
     # Directionless threshold dict stays fail-safe for "within"
