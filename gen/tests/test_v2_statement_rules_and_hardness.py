@@ -460,10 +460,9 @@ def test_r2_p1_4_locked_format_note_threshold_stops_without_burning_repairs(tmp_
     assert finished and finished[0][0] == "parked" and "locked_format_note_threshold" in finished[0][1]
 
 
-def test_thresholds_leaked_within_direction_and_event_matching_window():
-    # Real smoke finding (doi-efbffee2940a76b9): event-matching time window ("within 0.5 s of origin time")
-    # must NOT falsely collide with a >= 0.5 pass threshold (direction mismatch) OR with a <= 0.5 threshold
-    # when stating how TP/FP detections are matched.
+def test_thresholds_leaked_within_direction_and_ranges():
+    # Real smoke finding (doi-efbffee2940a76b9): non-range proximity "within 0.5 s of origin time"
+    # is strictly an upper-bound (<=) cue and must NOT falsely collide with a >= 0.5 pass threshold.
     th_ge = {
         "public_cc_accuracy": {"threshold": 0.5, "direction": ">="},
         "hidden_mag_mae_max": {"threshold": 0.017, "direction": "<="},
@@ -474,45 +473,22 @@ def test_thresholds_leaked_within_direction_and_event_matching_window():
         "within 0.5 s of origin time.\n"
     )
     assert statement.thresholds_leaked(matching_line, th_ge) == []
-    # Even without matching context, bare "within 0.5" is an upper-bound cue and cannot leak a >= 0.5 threshold
     assert statement.thresholds_leaked("Peak spacing is within 0.5 s across stations.\n", th_ge) == []
-    # Even if a <= 0.5 threshold exists, pure event-matching association definitions stay clean
+    assert statement.thresholds_leaked("Detections are matched within\n**0.5** s of origin time.\n", th_ge) == []
+    assert statement.thresholds_leaked(
+        "Detections are matched one-to-one, closest first,\nto injected events of their family\nwithin 0.5 s of origin time.\n",
+        th_ge,
+    ) == []
+    # Upper-bound (<=) thresholds remain caught without exception (zero bypass surface)
     th_le = {"hidden_dt_err": {"threshold": 0.5, "direction": "<="}}
-    assert statement.thresholds_leaked(matching_line, th_le) == []
-    # True leaks MUST still be caught: pass requirement, metric name, pass section, or non-matching upper bound
     assert statement.thresholds_leaked("Predicted origin times must be within 0.5 s of ground truth.\n", th_le)
-    assert statement.thresholds_leaked("Detections must be matched within 0.5 s to pass.\n", th_le)
-    assert statement.thresholds_leaked("Detections are matched within 0.5 s\nto pass.\n", th_le)
-    assert statement.thresholds_leaked("To pass, all detections\nare matched within\n0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("To pass, minimize |Δt| so that detections\nare matched within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("To pass, minimize\n|Δt| so that detections are matched within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("To pass, minimize\n|Δt|\nso that detections are matched within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("Full credit is assigned if timing error is within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("Detections are matched by ID; full credit for timing error within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked(
-        "Detections are matched by ID, with success defined as median latency within 0.5 s.\n", th_le
-    )
-    assert statement.thresholds_leaked(
-        "Detections are matched by ID, and the score is 1 if median latency is within 0.5 s.\n", th_le
-    )
-    assert statement.thresholds_leaked(
-        "Detections are matched by ID and the run is successful if median latency is within 0.5 s.\n", th_le
-    )
-    assert statement.thresholds_leaked(
-        "Detections are matched by ID and you earn one point if median latency is within 0.5 s.\n", th_le
-    )
-    assert statement.thresholds_leaked("Detections are matched within 0.5 s, otherwise the run fails.\n", th_le)
-    assert statement.thresholds_leaked("Predictions must match the reference within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("To pass, predictions must\nmatch the reference within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("A solution succeeds only if predictions match the reference within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked("A solution is valid only if predictions match the reference within 0.5 s.\n", th_le)
-    assert statement.thresholds_leaked(
-        "Pair the records by ID. Submissions are accepted only if timing error stays within 0.5 s.\n", th_le
-    )
+    assert statement.thresholds_leaked("Full marks are given if detections are matched within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("To pass, minimize | Δt | so that detections\nare matched within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("Detections are matched by ID, with success defined as median latency within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("hidden_dt_err within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("## Pass criteria\n- matched within 0.5 s\n", th_le)
     assert statement.thresholds_leaked("Estimate errors within 0.5 s of truth.\n", th_le)
-    # Explicit percentage/decimal range thresholds & semicolon pass rules must NOT be suppressed
+    # Explicit percentage/decimal/math range thresholds & semicolon pass rules must NOT be suppressed
     th_ge_rec = {"hidden_recall": {"threshold": 0.91, "direction": ">="}}
     assert statement.thresholds_leaked("To pass, detect all large events; recover ≥ 91% of small events.\n", th_ge_rec)
     assert statement.thresholds_leaked("To pass, hidden_recall must be within 91%–100%.\n", th_ge_rec)
@@ -522,16 +498,10 @@ def test_thresholds_leaked_within_direction_and_event_matching_window():
     assert statement.thresholds_leaked("Full credit for recall within 91%\nto 100%.\n", th_ge_rec)
     assert statement.thresholds_leaked("Recall is within 0.91–.99.\n", th_ge_rec)
     assert statement.thresholds_leaked("Recall is within 91%−100%.\n", th_ge_rec)
-    # Wrapped lines (including multi-line reflowed definitions) carry within/matching context consistently
-    assert statement.thresholds_leaked("Detections are matched within\n**0.5** s of origin time.\n", th_le) == []
-    assert statement.thresholds_leaked("Detections are matched to references\nwithin 0.5 s of origin time.\n", th_le) == []
-    assert statement.thresholds_leaked(
-        "Detections are matched one-to-one, closest first,\nto injected events of their family\nwithin 0.5 s of origin time.\n",
-        th_le,
-    ) == []
+    assert statement.thresholds_leaked("Recall is within $0.91$−$1.0$.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within `0.91`–`1.0`.\n", th_ge_rec)
     assert statement.thresholds_leaked("Peak spacing is within\n0.91 s across stations.\n", th_ge_rec) == []
-    assert statement.thresholds_leaked("To pass, hidden_dt_err must be within\n**0.5** s.\n", th_le)
     assert statement.thresholds_leaked("To pass, hidden_recall must be within\n91%–100%.\n", th_ge_rec)
-    # Directionless threshold dict stays fail-safe for non-matching "within"
+    # Directionless threshold dict stays fail-safe for "within"
     assert statement.thresholds_leaked("Estimate errors within 0.5 of truth.\n", {"m": {"threshold": 0.5}})
 

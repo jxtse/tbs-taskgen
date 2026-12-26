@@ -49,31 +49,17 @@ _WITHIN_BEFORE = re.compile(r"\bwithin\s*[:=`$*±~|_ ]*$", re.I)
 _DATA_FILTER_CTX = re.compile(
     r"\b(?:include|exclude|filter|keep|retain|select|drop|ignore|discard|mask|observations?|samples?|"
     r"records?|rows?|events?|pixels?|voxels?|points?|reads?|entries)\b", re.I)
-_MATCH_DEF_CTX = re.compile(
-    r"\b(?:(?:are|is)\s+(?:matched|paired|associated)|"
-    r"(?:matched|paired|associated)\s+(?:one-to-one|closest\s+first|nearest|"
-    r"to\s+(?:injected|true|ground[- ]truth|catalog|reference|observed)\b)|"
-    r"count(?:ed|s)?\s+as\s+(?:a\s+)?(?:true\s+positive|hit|match|detection))\b", re.I)
 _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
-_PASS_REQ_CTX = re.compile(
-    r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|should\b|only\s+if|succeed(?:s|ed|ing)?|success\w*\b|"
-    r"valid\b|invalid\b|accept(?:ed|s|ance)?\b|require[ds]?\b|credit\b|award(?:ed|s)?\b|earn(?:s|ed|ing)?\b|"
-    r"point[s]?\b|verdict|threshold|cutoff|criteri(?:on|a)\b|qualif(?:y|ies|ied)\b|satisf(?:y|ies|ied)\b|"
-    r"score[ds]?\b|scoring\b|reward\b|fail(?:s|ed|ing|ure)?\b|otherwise\b|reject(?:ed|s)?\b|"
-    r"penal(?:ty|i[sz]\w*)\b|disqualif\w*\b|solution|submission|grader|verifier|error|rmse|mae|nrmse)\b", re.I)
 _RANGE_AFTER = re.compile(
-    r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—−~]|to\b|through\b)\s*[*_` ]*[-+−]?(?:\d|\.\d)",
+    r"^\s*[*_`$ ]*(?:%|percent\b|per\s+cent\b)?\s*[*_`$ ]*(?:[-–—−~]|to\b|through\b)\s*[*_`$ ]*[-+−]?(?:\d|\.\d)",
     re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
-_CLAUSE_SPLIT = re.compile(
-    r"(?<=[.!?;])\s+|,?\s+\b(?:and|but|while|whereas|otherwise|or\s+else)\b\s+|,\s*(?:with|where|if|when|unless)\b\s*",
-    re.I)
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
-_MD_TABLE_ROW = re.compile(r"^(?:\|[^|]+\|[^|]+\|\s*$|.*\s\|\s.*)$")
-_RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_` ]*[-+−]?(?:\d|\.\d)")
-_PREV_ENDS_NUM = re.compile(r"(?:\d|%|percent|per\s+cent)[*_` ]*$", re.I)
+_MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
+_RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
+_PREV_ENDS_NUM = re.compile(r"(?:\d|%|percent|per\s+cent)[*_`$ ]*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -431,25 +417,16 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                         and not _EVAL_CTX.search(stripped) and not in_pass_section):
                     crit_before = False
                 sentence = _slice_around(para_text, p_start, _SENT_END_SPLIT)
-                clause = _slice_around(para_text, p_start, _CLAUSE_SPLIT)
                 sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
                 is_within_range = bool(_RANGE_AFTER.match(after_full))
-                has_pass_req = bool(_PASS_REQ_CTX.search(sentence))
-                # Event-matching window definitions ("Detections are matched ... within 0.5 s of origin time")
-                # define TP/FP association, not a numeric pass threshold. Exemption is scoped to the
-                # semicolon-bounded clause, while pass/metric vetoes apply across the full logical sentence.
                 within_active = crit_before or wrapped_within
-                if (within_only and within_active and not is_within_range and _MATCH_DEF_CTX.search(clause)
-                        and not sent_has_metric and not has_pass_req and not in_pass_section):
-                    crit_before = False
-                    within_active = False
                 assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_` ]*$", before))
                 other_cue = bool(_CRITERION_AFTER.search(after) or is_table_crit or is_pass_kv
                                  or assign_before or wrapped_crit)
-                # Non-range proximity "within X" without explicit metric/pass requirement is strictly an
+                # Non-range proximity "within X" (e.g. "matched within 0.5 s of origin time") is an
                 # upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
                 if within_active and within_only and not other_cue:
-                    if is_within_range or sent_has_metric or has_pass_req or in_pass_section:
+                    if is_within_range or sent_has_metric or in_pass_section:
                         hit_values.update(matched_nt)
                     else:
                         matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
