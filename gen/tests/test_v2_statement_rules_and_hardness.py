@@ -485,10 +485,17 @@ def test_thresholds_leaked_within_direction_and_event_matching_window():
     assert statement.thresholds_leaked("Detections are matched within 0.5 s\nto pass.\n", th_le)
     assert statement.thresholds_leaked("To pass, all detections\nare matched within\n0.5 s.\n", th_le)
     assert statement.thresholds_leaked("To pass, minimize |Δt| so that detections\nare matched within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked("To pass, minimize\n|Δt| so that detections are matched within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("Full credit is assigned if timing error is within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("Detections are matched by ID; full credit for timing error within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked(
         "Detections are matched by ID, and the score is 1 if median latency is within 0.5 s.\n", th_le
+    )
+    assert statement.thresholds_leaked(
+        "Detections are matched by ID and the run is successful if median latency is within 0.5 s.\n", th_le
+    )
+    assert statement.thresholds_leaked(
+        "Detections are matched by ID and you earn one point if median latency is within 0.5 s.\n", th_le
     )
     assert statement.thresholds_leaked("Detections are matched within 0.5 s, otherwise the run fails.\n", th_le)
     assert statement.thresholds_leaked("Predictions must match the reference within 0.5 s.\n", th_le)

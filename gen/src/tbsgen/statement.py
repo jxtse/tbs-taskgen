@@ -58,17 +58,18 @@ _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
 _PASS_REQ_CTX = re.compile(
-    r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|should\b|only\s+if|succeed(?:s|ed|ing)?|valid\s+only|"
-    r"accepted|require[ds]?\b|acceptance|credit\b|award(?:ed|s)?\b|verdict|threshold|cutoff|"
-    r"score[ds]?\b|scoring\b|reward\b|fail(?:s|ed|ing|ure)?\b|otherwise\b|invalid\b|reject(?:ed|s)?\b|"
-    r"penal(?:ty|i[sz]\w*)\b|disqualif\w*\b|solution|submission|grader|verifier|error|rmse|mae|nrmse)\b", re.I)
+    r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|should\b|only\s+if|succeed(?:s|ed|ing)?|successful\w*\b|"
+    r"valid\s+only|accepted|require[ds]?\b|acceptance|credit\b|award(?:ed|s)?\b|earn(?:s|ed|ing)?\b|"
+    r"point[s]?\b|verdict|threshold|cutoff|score[ds]?\b|scoring\b|reward\b|fail(?:s|ed|ing|ure)?\b|"
+    r"otherwise\b|invalid\b|reject(?:ed|s)?\b|penal(?:ty|i[sz]\w*)\b|disqualif\w*\b|"
+    r"solution|submission|grader|verifier|error|rmse|mae|nrmse)\b", re.I)
 _RANGE_AFTER = re.compile(
     r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—~]|to\b|through\b)\s*[*_` ]*[-+−]?(?:\d|\.\d)",
     re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
-_CLAUSE_SPLIT = re.compile(r"(?<=[.!?;])\s+|,\s*(?:and|but|while|whereas|otherwise|or\s+else)\b\s*", re.I)
+_CLAUSE_SPLIT = re.compile(r"(?<=[.!?;])\s+|,?\s+\b(?:and|but|while|whereas|otherwise|or\s+else)\b\s+", re.I)
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
-_MD_TABLE_ROW = re.compile(r"^(?:\|.*\|.*|.*\s\|\s.*)$")
+_MD_TABLE_ROW = re.compile(r"^(?:\|.*\|\s*$|.*\s\|\s.*)$")
 _RANGE_CONT_LINE = re.compile(r"^\s*[-–—~]\s*[*_` ]*[-+−]?(?:\d|\.\d)")
 _PREV_ENDS_NUM = re.compile(r"(?:\d|%|percent|per\s+cent)[*_` ]*$", re.I)
 _CRITERION_AFTER = re.compile(
