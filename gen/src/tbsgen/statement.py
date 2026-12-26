@@ -60,15 +60,16 @@ _PROX_UNIT_AFTER = re.compile(
     r"^\s*(?:s|sec(?:ond)?s?|ms|us|µs|μs|ns|min(?:ute)?s?|h|hr|hours?|days?|years?|"
     r"hz|khz|mhz|ghz|px|pixels?|voxels?|m|cm|mm|um|µm|μm|nm|km|deg(?:ree)?s?|°|rad(?:ian)?s?|"
     r"frames?|samples?|bins?|steps?|channels?|stations?)\b\s*"
-    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|\.\s*$|[,;]|$)", re.I)
+    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|\.(?!\.)(?=\s*$|\s+(?-i:[A-Z][a-z]))|[,;]|$)", re.I)
 _WITHIN_RANGE_OR_COMP = re.compile(
     r"(?:\b(?:inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
     r"greater|fewer|faster|slower|above|below)\b|"
-    r"(?:\b(?:to|through|up\s+to|and)\b|(?<!\w)-|–|—|−|~|…|\.{2,3})\s*[-+−]?(?:\d|\.\d))", re.I)
-_SENT_END_SPLIT = re.compile(r"(?:(?<!\.)\.|[!?])\s+(?=[A-Z])")
+    r"(?:\b(?:to|through|up\s+to|and)\b|(?<!\w)-|–|—|−|~|…|\.{2,3})\s*(?:(?:about|approx\.?|roughly)\s+)?[-+−]?(?:\d|\.\d))",
+    re.I)
+_SENT_END_SPLIT = re.compile(r"(?:(?<!\.)\.|[!?])\s+(?=[A-Z][a-z])")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
-_RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
+_RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*(?:(?:about|approx\.?|roughly)\s+)?[*_`$ ]*[-+−]?(?:\d|\.\d)", re.I)
 _PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12}\.?)?\s*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
@@ -333,7 +334,7 @@ def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
             if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt):
                 break
             if _LIST_START.match(nxt) and not (
-                _RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(_MARKUP_MATH.sub("", stripped_lines[j - 1]))
+                _RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(_MARKUP_MATH.sub("", " ".join(stripped_lines[i:j])))
             ):
                 break
             j += 1
