@@ -45,12 +45,20 @@ _CRITERION_BEFORE = re.compile(
     r"\btarget(?:\s+(?:of|is))?|\bmust (?:be|reach))\s*[:=`$*±~|_ ]*$", re.I)
 _FILTER_INEQ_BEFORE = re.compile(
     r"(?:[<>]=?|[≤≥]|\b(?:above|below|over|under|greater than|less than))\s*[:=`$*±~|_ ]*$", re.I)
+_WITHIN_BEFORE = re.compile(r"\bwithin\s*[:=`$*±~|_ ]*$", re.I)
 _DATA_FILTER_CTX = re.compile(
     r"\b(?:include|exclude|filter|keep|retain|select|drop|ignore|discard|mask|observations?|samples?|"
     r"records?|rows?|events?|pixels?|voxels?|points?|reads?|entries)\b", re.I)
+_MATCH_DEF_CTX = re.compile(
+    r"\b(?:match(?:ed|es|ing)?|pair(?:ed|s|ing)?|associat(?:ed|es|ing)|assign(?:ed|s|ing)|"
+    r"count(?:ed|s)?\s+as\s+(?:a\s+)?(?:true\s+positive|hit|match|detection)|"
+    r"one-to-one|nearest|closest\s+first)\b", re.I)
 _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
+_PASS_REQ_CTX = re.compile(
+    r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\s+(?:be|reach|achieve)|required\s+to|acceptance|"
+    r"verdict|threshold|cutoff)\b", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -295,9 +303,15 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
     """
     if not thresholds:
         return []
-    nontrivial = {abs(float(t["threshold"])) for t in thresholds.values()
-                  if t.get("threshold") is not None and not math.isclose(abs(float(t["threshold"])), 0.0, abs_tol=1e-12)
-                  and not math.isclose(abs(float(t["threshold"])), 1.0, abs_tol=1e-12)}
+    nontrivial_entries = [
+        (abs(float(t["threshold"])), str(t.get("direction") or "").strip())
+        for t in thresholds.values()
+        if t.get("threshold") is not None
+        and not math.isclose(abs(float(t["threshold"])), 0.0, abs_tol=1e-12)
+        and not math.isclose(abs(float(t["threshold"])), 1.0, abs_tol=1e-12)
+    ]
+    nontrivial = {v for v, _ in nontrivial_entries}
+    nontrivial_upper = {v for v, d in nontrivial_entries if d not in (">=", ">")}
     trivial_by_metric = {k: abs(float(t["threshold"])) for k, t in thresholds.items()
                          if t.get("threshold") is not None and (
                              math.isclose(abs(float(t["threshold"])), 0.0, abs_tol=1e-12)
@@ -334,16 +348,29 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                 before = stripped[max(0, m.start() - 60):m.start()]
                 after = stripped[m.end():min(len(stripped), m.end() + 40)]
                 crit_before = bool(_CRITERION_BEFORE.search(before))
+                within_only = bool(crit_before and _WITHIN_BEFORE.search(before))
                 # Pure data-filter phrases ("Only include observations above 0.042 mV" or
                 # "Filter rows with signal >= 0.042 mV") are not pass thresholds
                 if (crit_before and _FILTER_INEQ_BEFORE.search(before)
                         and _DATA_FILTER_CTX.search(stripped) and not has_metric
                         and not _EVAL_CTX.search(stripped) and not in_pass_section):
                     crit_before = False
+                # Event-matching window definitions ("Detections are matched ... within 0.5 s of origin time")
+                # define TP/FP association, not a numeric pass threshold.
+                if (within_only and _MATCH_DEF_CTX.search(stripped) and not has_metric
+                        and not _PASS_REQ_CTX.search(stripped) and not in_pass_section):
+                    crit_before = False
                 leading_before = stripped[:m.start()].lstrip("*_` ")
                 wrapped_crit = (leading_before == "" and prev_ends_crit)
                 assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_` ]*$", before))
-                if crit_before or _CRITERION_AFTER.search(after) or is_table_crit or is_pass_kv or assign_before or wrapped_crit:
+                other_cue = bool(_CRITERION_AFTER.search(after) or is_table_crit or is_pass_kv
+                                 or assign_before or wrapped_crit)
+                # "within X" is strictly an upper-bound proximity cue (<=), never a >= threshold
+                if crit_before and within_only and not other_cue:
+                    matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
+                    if matched_for_cue:
+                        hit_values.update(matched_for_cue)
+                elif crit_before or other_cue:
                     hit_values.update(matched_nt)
             if trivial_by_metric and (_TRIVIAL_OP.search(stripped) or is_pass_kv or is_pass_assign or (stripped[:m.start()].lstrip("*_` ") == "" and prev_ends_crit)):
                 for name, tval in trivial_by_metric.items():
