@@ -60,11 +60,11 @@ _PROX_UNIT_AFTER = re.compile(
     r"^\s*(?:s|sec(?:ond)?s?|ms|us|µs|μs|ns|min(?:ute)?s?|h|hr|hours?|days?|years?|"
     r"hz|khz|mhz|ghz|px|pixels?|voxels?|m|cm|mm|um|µm|μm|nm|km|deg(?:ree)?s?|°|rad(?:ian)?s?|"
     r"frames?|samples?|bins?|steps?|channels?|stations?)\b\s*"
-    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|[.,;]|$)", re.I)
+    r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|\.(?!\.)|[,;]|$)", re.I)
 _WITHIN_RANGE_OR_COMP = re.compile(
     r"(?:\b(?:to|through|up\s+to|inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
-    r"greater|fewer|faster|slower|above|below)\b|(?:and\b|[-–—−~…]|\.{2,3})\s*[-+−]?(?:\d|\.\d))", re.I)
-_SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
+    r"greater|fewer|faster|slower|above|below)\b|(?:and\b|(?<![a-zA-Z])-|–|—|−|~|…|\.{2,3})\s*[-+−]?(?:\d|\.\d))", re.I)
+_SENT_END_SPLIT = re.compile(r"(?:(?<!\.)\.|[!?])\s+")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
 _RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
