@@ -429,7 +429,8 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
     # public_optimal_frac + hidden_optimal_frac + hidden_mean_rel_gap = 2 criteria, was counted as 3 and dropped)
     mid_fail = {s: len({metric_family(k) for k, t in out.items() if k not in ungated
                         and t.get("threshold") is not None
-                        and v.get(k) is not None and _worse(t["direction"], v[k], t["threshold"])})
+                        and v.get(k) is not None and _worse(t["direction"], v[k], t["threshold"])
+                        and (t.get("separating") or not _noise(t["ref_worst"], v[k], floor_abs))})
                 for s, v in measure["mid"].items()}
     naive_fail = {s: sum(1 for k, t in out.items() if k not in ungated and t.get("threshold") is not None
                          and v.get(k) is not None

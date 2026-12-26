@@ -219,9 +219,15 @@ def test_deterministic_s6c_renders_valid_pytest_and_skips_llm(tmp_path, monkeypa
     (task / "baselines/exploit_const.py").write_text("print('shortcut')\n")
 
     advanced = []
-    # Deterministic S6C requires s5g_authored_exploits provenance and top-level def compute() in measure.py
+    # Deterministic S6C requires content-digest provenance (s5g_authored_digests) and zero-arg def compute()
+    import hashlib as _hl
+    digests = {
+        "instruction.md": _hl.sha256((task / "instruction.md").read_bytes()).hexdigest(),
+        "tests/measure.py": _hl.sha256((task / "tests/measure.py").read_bytes()).hexdigest(),
+        "baselines/exploit_const.py": _hl.sha256((task / "baselines/exploit_const.py").read_bytes()).hexdigest(),
+    }
     it = SimpleNamespace(
-        state={"s5g_authored_exploits": ["exploit_const.py"]}, item_id="doi-fast",
+        state={"s5g_authored_exploits": ["exploit_const.py"], "s5g_authored_digests": digests}, item_id="doi-fast",
         p=lambda *a: tmp_path.joinpath(*a),
         save=lambda: None,
         advance=lambda *a: advanced.append(a),
@@ -248,14 +254,19 @@ def test_deterministic_s6c_renders_valid_pytest_and_skips_llm(tmp_path, monkeypa
     # Statement untouched (zero quote drift)
     assert (task / "instruction.md").read_text() == "# Clean instruction\n"
 
-    # P2-9: fails cleanly without s5g_authored_exploits provenance, without compute(), or without exploit file
+    # Round 2 P1-1 / P1-5 / P2-2: digest mismatch after edit, empty statement, or required-arg compute(x) -> False
+    assert stages_b._can_deterministic_s6c(cfg, it, task) is True
+    (task / "baselines/exploit_const.py").write_text("print('edited')\n")
+    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
+    (task / "baselines/exploit_const.py").write_text("print('shortcut')\n")
+    (task / "instruction.md").write_text("   \n\n")
+    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
+    (task / "instruction.md").write_text("# Clean instruction\n")
+    (task / "tests/measure.py").write_text("def compute(out_dir): return {}\n")
+    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
+    (task / "tests/measure.py").write_text("def compute(): return {'hidden_rmse': 0.01, 'hidden_recall': 0.99}\n")
     it_no_prov = SimpleNamespace(state={})
     assert stages_b._can_deterministic_s6c(cfg, it_no_prov, task) is False
-    (task / "tests/measure.py").write_text("def metrics(): return {}\n")
-    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
-    (task / "tests/measure.py").write_text("def compute(): return {}\n")
-    (task / "baselines/exploit_const.py").unlink()
-    assert stages_b._can_deterministic_s6c(cfg, it, task) is False
 
 
 # ------------------------------------------------------------------ staged 2+2 ds4 early-stop & turbo config
@@ -382,3 +393,65 @@ def test_p1_3_gate_policy_version_invalidates_pre_pr_reports():
     assert gates.PROBE_POLICY_VERSION == "s7-probes-v4"
     assert gates.current_probe_report({"probe_policy_version": "s7-probes-v3"}) is False
     assert gates.current_probe_report({"probe_policy_version": "s7-probes-v4"}) is True
+
+
+# ------------------------------------------------------------------ Codex review Round 2 regressions
+def test_r2_statement_headings_redaction_filters_and_lessons_parity():
+    th = {
+        "hidden_err": {"threshold": 0.042, "direction": "<="},
+        "hidden_recall": {"threshold": 0.91, "direction": ">="},
+        "coverage": {"threshold": 1.0, "direction": ">="},
+    }
+    # P1-2: Markdown headings, explicit assignment, case-insensitive metric, wrapped bold number
+    assert statement.thresholds_leaked("## Pass criteria: hidden_err <= 0.042\n", th)
+    assert statement.thresholds_leaked("### hidden_recall >= 91%\n", th)
+    assert statement.thresholds_leaked("To pass: hidden_err = 0.042\n", th)
+    assert statement.thresholds_leaked("Coverage must be 100%.\n", th)
+    assert statement.thresholds_leaked("To pass, hidden_err must be <=\n**0.042**\n", th)
+    # P2-5: Mixed-line redaction masks BOTH private thresholds
+    mixed = statement.thresholds_leaked("Pass if hidden_err <= 0.042 and hidden_recall = 91%.\n", th)
+    assert mixed and "0.042" not in mixed[0] and "91" not in mixed[0], mixed
+    # P2-6: Symbolic data filter stays clean
+    assert statement.thresholds_leaked("Filter rows with signal >= 0.042 mV.\n", th) == []
+    # P2-7: Imperative "Use only NumPy" caught; non-package "available" stays clean
+    assert [f["rule"] for f in statement.statement_recipe_issues("Use only NumPy and SciPy.\n")] == ["library_restriction"]
+    assert statement.statement_recipe_issues("You must use only the data available at inference time.\n") == []
+    # P2-8: Narrow scoring exemption + blank-line-separated 3-step procedural recipe
+    assert [f["rule"] for f in statement.statement_recipe_issues("Step 1: Fit a model maximizing J.\n")] == ["step_recipe"]
+    assert [f["rule"] for f in statement.statement_recipe_issues("Step 1: Fit the data using a robust score function.\n")] == ["step_recipe"]
+    spaced = "1. Filter traces.\n\n2. Normalize channels.\n\n3. Fit the model.\n"
+    assert len(statement.statement_recipe_issues(spaced)) == 3
+    # P2-9: Packaged PROG time note stripped identically by statement.py and lessons.statement_lint
+    cfg = load_config()
+    body695 = " ".join(["science"] * 695)
+    packed = package.instruction_text(cfg, {"form": "PROG"}, body695 + "\n")
+    assert statement.statement_word_count(packed) == 695
+    assert not any(f["lesson"] == "T5" for f in lessons.statement_lint(packed, True))
+
+
+def test_r2_p2_10_below_floor_mid_does_not_count_as_decisive_failure():
+    cfg = load_config(None, {"thresholds": {"noise_floor_abs": 1e-9}})
+    sp = {"metrics": [{"name": "m", "direction": "<="}]}
+    meas = {"ref": {"0": {"m": 0.0}}, "mid": {"0": {"m": 9e-10}}, "naive": {"0": {"m": 1.05e-9}}}
+    res = spec.set_thresholds(sp, meas, cfg)
+    assert res["thresholds"]["m"]["separating"] is False
+    assert res["thresholds"]["m"]["threshold"] < 1.05e-9
+    # Mid (9e-10) is within noise_floor_abs of ref (0.0) -> must NOT count as a decisive mid failure
+    assert res["mid_fail"] == {"0": 0} and res["status"] == "not_separable"
+
+
+def test_r2_p1_4_locked_format_note_threshold_stops_without_burning_repairs(tmp_path):
+    from types import SimpleNamespace
+    finished = []
+    it = SimpleNamespace(
+        state={"thresholds_locked": True, "repair_from": "gates:thresholds_hidden"},
+        item_id="doi-readme",
+        p=lambda *a: tmp_path.joinpath(*a),
+        finish=lambda st, r: finished.append((st, r)),
+    )
+    gate_log = {"blocking": ["thresholds_hidden"],
+                "details": {"thresholds_leaked": ["environment/data/README.md: rmse <= <NUMBER>"]}}
+    P = SimpleNamespace(cfg=load_config(None, {"review": {"allow_human": True}}),
+                        client=lambda *a: (_ for _ in ()).throw(AssertionError("must not call LLM")))
+    stages_b._s8_locked_statement_repair(P, it, gate_log)
+    assert finished and finished[0][0] == "parked" and "locked_format_note_threshold" in finished[0][1]

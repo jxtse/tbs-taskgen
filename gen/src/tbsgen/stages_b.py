@@ -61,10 +61,18 @@ def _measure_has_compute(measure_path: Path) -> bool:
         tree = ast.parse(measure_path.read_text(errors="replace"))
     except (OSError, SyntaxError):
         return False
-    return any(isinstance(n, ast.FunctionDef) and n.name == "compute" for n in tree.body)
+    for n in tree.body:
+        if isinstance(n, ast.FunctionDef) and n.name == "compute":
+            a = n.args
+            req_pos = len(a.posonlyargs) + len(a.args) - len(a.defaults)
+            req_kw = sum(1 for d in a.kw_defaults if d is None)
+            if req_pos == 0 and req_kw == 0:
+                return True
+    return False
 
 
 def _can_deterministic_s6c(cfg: dict, it, task: Path) -> bool:
+    from .statement import statement_body
     if not (cfg.get("gen") or {}).get("deterministic_s6c", False):
         return False
     if it.state.get("regen_6c_full"):
@@ -73,19 +81,36 @@ def _can_deterministic_s6c(cfg: dict, it, task: Path) -> bool:
     meas = task / "tests" / "measure.py"
     if not (ins.is_file() and not ins.is_symlink() and meas.is_file() and not meas.is_symlink()):
         return False
+    if not statement_body(ins.read_text(errors="replace")):
+        return False
     if not _measure_has_compute(meas):
         return False
     authored = it.state.get("s5g_authored_exploits")
-    if not isinstance(authored, list) or not authored:
+    digests = it.state.get("s5g_authored_digests")
+    if not isinstance(authored, list) or not authored or not isinstance(digests, dict):
         return False
     baselines = task / "baselines"
     if not baselines.is_dir():
         return False
+    expected_rels = {"instruction.md", "tests/measure.py"}
     for name in authored:
         if not isinstance(name, str) or "/" in name or ".." in name or not name.startswith("exploit_") or not name.endswith(".py"):
             return False
         p = baselines / name
         if not (p.is_file() and not p.is_symlink() and p.stat().st_size > 0):
+            return False
+        expected_rels.add(f"baselines/{name}")
+    # Any additional/untracked exploit or edited statement/measure/exploit invalidates deterministic provenance
+    actual_exploits = {f"baselines/{p.name}" for p in baselines.glob("exploit_*.py") if p.is_file()}
+    if actual_exploits != {f"baselines/{n}" for n in authored}:
+        return False
+    if set(digests) != expected_rels:
+        return False
+    for rel, expected_sha in digests.items():
+        p = task / rel
+        if not (p.is_file() and not p.is_symlink()):
+            return False
+        if hashlib.sha256(p.read_bytes()).hexdigest() != expected_sha:
             return False
     return True
 
@@ -132,6 +157,8 @@ def s6c(P, it):
         bad = _write_files(task, files, ("tests/test_outputs.py", "instruction.md", "baselines/exploit_"))
         it.state.pop("regen_6c", None)
         it.state.pop("regen_6c_full", None)
+        it.state.pop("s5g_authored_digests", None)
+        it.state.pop("s5g_authored_exploits", None)
         it.state["s6c_mode"] = "llm"
         it.state["s6c_rejected_paths"] = bad
         it.save()
@@ -217,7 +244,7 @@ def s8(P, it):
         # may touch only instruction.md, keeping thresholds, data, reference, and tests locked.
         blocking_gates = set((gate_log or {}).get("blocking") or [])
         stmt_only_gates = {"thresholds_hidden", "statement_no_recipe", "statement_clean",
-                           "threshold_format", "assumptions_stated"}
+                           "threshold_format", "assumptions_stated", "statement_length"}
         if (blocking_gates and blocking_gates <= stmt_only_gates
                 and not it.state.get("post_revision") and not it.state.get("review_revision_pending")):
             return _s8_locked_statement_repair(P, it, gate_log)
@@ -724,16 +751,29 @@ def _s8_exploits(P, it):
     it.goto("S7", f"exploit repair round {n + 1}")
 
 
+def _finish_locked_statement_failure(P, it, reason: str):
+    if (P.cfg.get("review") or {}).get("allow_human", False):
+        return it.finish("parked", reason)
+    return it.finish("dropped", reason)
+
+
 def _s8_locked_statement_repair(P, it, gate_log: dict):
     """Statement-only repair for a locked regated task failing only statement-hygiene gates.
-    Only instruction.md may change; thresholds, code, tests, and data remain strictly locked."""
+    Only instruction.md may change; thresholds, code, tests, and data remain strictly locked.
+    If thresholds_leaked originates from a public format note (environment/data/*), stop immediately
+    without burning repair calls since locked statement repair cannot edit generator-produced notes."""
+    leaked = ((gate_log or {}).get("details") or {}).get("thresholds_leaked") or []
+    note_leaks = [x for x in leaked if isinstance(x, str) and x.startswith("environment/data/")]
+    if note_leaks:
+        return _finish_locked_statement_failure(P, it, "locked_format_note_threshold:" + note_leaks[0][:120])
     rounds = it.state.get("locked_stmt_repair_rounds", 0)
     if rounds >= P.cfg["gates"]["max_repair_rounds"]:
-        return it.finish("dropped", f"locked_statement_repair_limit:{it.state.get('repair_from')}")
+        return _finish_locked_statement_failure(P, it, f"locked_statement_repair_limit:{it.state.get('repair_from')}")
     task = it.p("task")
     spec = read_json(it.p("_spec", "spec.json"))
     slim = json.dumps(_slim(gate_log), default=str)[:20000]
-    ins_text = (task / "instruction.md").read_text(errors="replace") if (task / "instruction.md").is_file() else ""
+    ins_path = task / "instruction.md"
+    ins_text = ins_path.read_text(errors="replace") if ins_path.is_file() else ""
     files = f"=== FILE: instruction.md ===\n{ins_text}\n"
     user = S8_REPAIR.format(gates=slim, depgraph=json.dumps(spec["depgraph"]), files=files, metrics_api="")
     user += ("\nLOCKED REGATE: You may return ONLY `instruction.md` (do NOT return any other file; thresholds, "
@@ -746,14 +786,20 @@ def _s8_locked_statement_repair(P, it, gate_log: dict):
     patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
     d = it.p("repair", f"locked-stmt-{rounds + 1}")
     d.mkdir(parents=True, exist_ok=True)
-    it.state["locked_stmt_repair_rounds"] = rounds + 1
-    it.save()
     if set(patch) != {"instruction.md"} or not str(patch.get("instruction.md") or "").strip():
         write_json(d / "rejected.json", dict(keys=sorted(patch), reason="only non-empty instruction.md is allowed"))
+        it.state["locked_stmt_repair_rounds"] = rounds + 1
+        it.save()
         return it.goto("S8", "locked_statement_repair_rejected")
-    shutil.copy2(task / "instruction.md", d / "before_instruction.md")
+    if ins_path.is_file():
+        shutil.copy2(ins_path, d / "before_instruction.md")
     (d / "patch_instruction.md").write_text(patch["instruction.md"])
-    repair.apply(task, {"instruction.md": patch["instruction.md"]})
+    tmp = ins_path.with_suffix(".md.tmp")
+    tmp.write_text(patch["instruction.md"])
+    tmp.replace(ins_path)
+    it.state.pop("s5g_authored_digests", None)
+    it.state["locked_stmt_repair_rounds"] = rounds + 1
+    it.save()
     return it.goto("S7", f"locked statement repair round {rounds + 1}")
 
 
@@ -1509,8 +1555,9 @@ def _teacher_policy_changed(cfg):
 
 def _surplus_students(P, it, runs):
     c = P.cfg["calib"]
-    if (calib.policy(P.cfg) != "ds4" or c.get("ds4_keep_medium", True)
-            or not c.get("ds4_student_early_stop", False)):
+    early_stop = (not c.get("ds4_keep_medium", True)) and bool(c.get("ds4_student_early_stop", False))
+    batched = c.get("ds4_student_batch_size") is not None
+    if calib.policy(P.cfg) != "ds4" or (not early_stop and not batched):
         return []
     candidates = [r for r in runs if r.get("who") == "glm" and _unstarted(r)
                   and not calib.remote_job(r, P.ledger) and not
@@ -1521,10 +1568,14 @@ def _surplus_students(P, it, runs):
     unsent = [r for r in current if r in candidates]
     if not unsent:
         return []
-    action, what, _ = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
-    if (action == "label" and isinstance(what, str) and not what.startswith("parked")
+    action, what, k = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
+    if (early_stop and action == "label" and isinstance(what, str) and not what.startswith("parked")
             and what not in calib.keep_labels(P.cfg)):
         return unsent
+    if batched:
+        allowed = k if (action == "run" and what == "glm") else 0
+        if len(unsent) > allowed:
+            return unsent[allowed:]
     return []
 
 

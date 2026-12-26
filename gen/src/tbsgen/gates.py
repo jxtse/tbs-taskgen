@@ -39,7 +39,7 @@ from .leakcheck import leak_report
 from .spec import _requires_assumptions, is_resource_metric, metric_family, requires_hidden_provenance
 from .state import read_json
 from .statement import (FILE_TOKEN, MAX_INSTRUCTION_WORDS, assumptions_stated, output_relative_path,
-                        statement_clean, statement_length_issues, statement_recipe_issues,
+                        statement_body, statement_clean, statement_length_issues, statement_recipe_issues,
                         statement_word_count, threshold_format, thresholds_leaked)
 
 
@@ -497,7 +497,10 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         packaged_helper=runner.metrics_helper_text(cfg, spec, item_dir))
     ins = strip_time_note(ins)
     missing_quotes = assumptions_stated(ins, spec.get("generator_assumptions", []), require_long_quote=review_rules)
-    for name, issues in (("threshold_format", threshold_format(ins, thresholds)), ("statement_clean", statement_clean(ins)),
+    clean_issues = list(statement_clean(ins))
+    if not statement_body(ins):
+        clean_issues.append("statement body is empty")
+    for name, issues in (("threshold_format", threshold_format(ins, thresholds)), ("statement_clean", clean_issues),
                          ("assumptions_stated", missing_quotes)):
         g[name], det[name] = not issues, issues
     measured = read_json(item_dir / "S6A_measure.json", {}).get("runs", {})
@@ -507,10 +510,14 @@ def run_gates(cfg: dict, item_dir: Path, spec: dict, thresholds: dict, attempt: 
         g[name], det[name] = passed, detail
     gen0 = work / "detA"
     leaked = thresholds_leaked(ins, thresholds)
-    if (gen0 / "environment/data").is_dir():
-        for rel in runner.format_notes(gen0):
-            note_text = (gen0 / rel).read_text(errors="replace")
-            leaked.extend(f"{rel}: {ex}" for ex in thresholds_leaked(note_text, thresholds))
+    data_dir = gen0 / "environment/data"
+    if data_dir.is_dir():
+        # Recursively check all regular public format notes (top-level and nested README/FORMAT docs)
+        for p in runner.plain_files(data_dir):
+            if runner.is_format_note(p):
+                rel = p.relative_to(gen0).as_posix()
+                note_text = p.read_text(errors="replace")
+                leaked.extend(f"{rel}: {ex}" for ex in thresholds_leaked(note_text, thresholds))
     g["thresholds_hidden"] = not leaked
     det["thresholds_leaked"] = leaked
     max_words = int(cfg["gates"].get("statement_max_words", MAX_INSTRUCTION_WORDS))
