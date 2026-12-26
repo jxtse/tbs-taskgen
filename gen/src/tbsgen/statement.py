@@ -52,17 +52,18 @@ _DATA_FILTER_CTX = re.compile(
 _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
+_MARKUP_MATH = re.compile(r"[*_`$]")
 _SCI_SUFFIX = re.compile(r"^\s*(?:[×x·]|\\times)\s*10\s*\^\s*\{?[-+−]?\d+\}?", re.I)
-_PCT_MARKUP = re.compile(r"^\s*[*_`$ ]*(?:(?:%|percent\b|per\s+cent\b)\s*[*_`$ ]*)?", re.I)
+_PCT_PREFIX = re.compile(r"^\s*(?:(?:%|percent\b|per\s+cent\b)\s*)?", re.I)
 _UNIT_TOKEN = re.compile(
-    r"^(?!(?:or|to|through|max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound|below|above|under|over)\b)"
-    r"[a-zA-Zµμ/²³°]{1,12}\s*[*_`$ ]*", re.I)
-_RANGE_TAIL = re.compile(r"^(?:[-–—−~…]|\.\.|to\b|through\b)\s*[*_`$ ]*[-+−]?(?:\d|\.\d)", re.I)
+    r"^(?!(?:or|to|through|and|max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound|below|above|under|over)\b)"
+    r"[a-zA-Zµμ/²³°]{1,12}\s*", re.I)
+_RANGE_TAIL = re.compile(r"^(?:[-–—−~…]|\.{2,3}|to\b|through\b|and\b)\s*[-+−]?(?:\d|\.\d)", re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
 _RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
-_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12})?[*_`$ ]*$", re.I)
+_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12})?\s*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -292,10 +293,11 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
 
 
 def _after_value_tails(after_full: str) -> tuple[str, str]:
-    """Strip scientific-notation multiplier, percent/markup delimiters, and optionally one unit token."""
-    s = _SCI_SUFFIX.sub("", after_full, count=1)
-    s = _PCT_MARKUP.sub("", s, count=1)
-    s_no_unit = _UNIT_TOKEN.sub("", s, count=1)
+    """Normalize markup/whitespace after a matched number, strip sci-notation & percent, and optionally one unit."""
+    norm = " ".join(_MARKUP_MATH.sub("", after_full).split())
+    s = _SCI_SUFFIX.sub("", norm, count=1).lstrip()
+    s = _PCT_PREFIX.sub("", s, count=1).lstrip()
+    s_no_unit = _UNIT_TOKEN.sub("", s, count=1).lstrip()
     return s, s_no_unit
 
 
@@ -333,7 +335,9 @@ def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
             nxt = stripped_lines[j]
             if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt):
                 break
-            if _LIST_START.match(nxt) and not (_RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(stripped_lines[j - 1])):
+            if _LIST_START.match(nxt) and not (
+                _RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(_MARKUP_MATH.sub("", stripped_lines[j - 1]))
+            ):
                 break
             j += 1
         parts: list[str] = []
@@ -412,7 +416,6 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
             matched_nt = [t for t in nontrivial if _matches_threshold(scales, t)]
             if matched_nt:
                 before = stripped[max(0, m.start() - 60):m.start()]
-                after = stripped[m.end():min(len(stripped), m.end() + 40)]
                 p_start = para_off + m.start()
                 p_end = para_off + m.end()
                 after_full = para_text[p_end:min(len(para_text), p_end + 48)]
