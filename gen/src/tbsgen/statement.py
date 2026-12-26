@@ -50,18 +50,20 @@ _DATA_FILTER_CTX = re.compile(
     r"\b(?:include|exclude|filter|keep|retain|select|drop|ignore|discard|mask|observations?|samples?|"
     r"records?|rows?|events?|pixels?|voxels?|points?|reads?|entries)\b", re.I)
 _MATCH_DEF_CTX = re.compile(
-    r"\b(?:match(?:ed|es|ing)?|pair(?:ed|s|ing)?|associat(?:ed|es|ing)|assign(?:ed|s|ing)|"
-    r"count(?:ed|s)?\s+as\s+(?:a\s+)?(?:true\s+positive|hit|match|detection)|"
-    r"one-to-one|nearest|closest\s+first)\b", re.I)
+    r"\b(?:(?:are|is)\s+(?:matched|paired|associated|assigned)|"
+    r"(?:matched|paired|associated|assigned)\s+(?:one-to-one|closest\s+first|nearest|"
+    r"to\s+(?:injected|true|ground[- ]truth|catalog|reference|observed)\b)|"
+    r"count(?:ed|s)?\s+as\s+(?:a\s+)?(?:true\s+positive|hit|match|detection))\b", re.I)
 _EVAL_CTX = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|scor(?:e|ed|es|ing)|metrics?|error|rmse|mae|nrmse|accuracy|recall|precision|"
     r"f1|auc|correlation|threshold|toleran\w*|cutoff|verdict|grader|verifier|must\s+(?:be|reach))\b", re.I)
 _PASS_REQ_CTX = re.compile(
-    r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|accepted\s+(?:only\s+)?if|require[ds]?\b|acceptance|"
-    r"verdict|threshold|cutoff|submission|grader|verifier)\b", re.I)
+    r"\b(?:pass(?:es|ed|ing)?|to\s+pass|must\b|should\b|only\s+if|succeed(?:s|ed|ing)?|valid\s+only|"
+    r"accepted|require[ds]?\b|acceptance|verdict|threshold|cutoff|solution|submission|grader|verifier)\b", re.I)
 _RANGE_AFTER = re.compile(
-    r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—~]|to\b|through\b)\s*[*_` ]*[-+−]?\d", re.I)
-_SENT_SPLIT = re.compile(r"(?<=[.!?;])\s+")
+    r"^\s*[*_` ]*(?:%|percent\b|per\s+cent\b)?\s*[*_` ]*(?:[-–—~]|to\b|through\b)\s*(?:[*_` ]*[-+−]?(?:\d|\.\d)|$)",
+    re.I)
+_SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -290,20 +292,25 @@ def _parse_number_scales(line: str, m: re.Match) -> list[float]:
     return [value]
 
 
-def _sentence_at(line: str, pos: int) -> str:
-    """Return the sentence/clause slice of `line` containing character offset `pos`."""
+def _sentence_for_pos(prev_stripped: str, stripped: str, pos: int) -> str:
+    """Return the sentence containing offset `pos` in `stripped`, including a wrapped continuation
+    from `prev_stripped` when `prev_stripped` did not end a sentence."""
     start = 0
-    for m in _SENT_SPLIT.finditer(line):
+    end = len(stripped)
+    for m in _SENT_END_SPLIT.finditer(stripped):
         if m.start() < pos:
             start = m.end()
         else:
-            return line[start:m.start()]
-    return line[start:]
-
-
-def _trailing_sentence(line: str) -> str:
-    parts = _SENT_SPLIT.split(line)
-    return parts[-1] if parts else line
+            end = m.start()
+            break
+    cur = stripped[start:end]
+    if start == 0 and prev_stripped and not prev_stripped.startswith("#"):
+        tail = prev_stripped.rstrip("*_`\"' )]")
+        if tail and tail[-1] not in ".!?":
+            parts = _SENT_END_SPLIT.split(prev_stripped)
+            prev_tail = parts[-1] if parts else prev_stripped
+            return (prev_tail + " " + cur).strip()
+    return cur
 
 
 def _matches_threshold(scales: list[float], target: float) -> bool:
@@ -372,22 +379,21 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                 wrapped_within = bool(leading_before == "" and prev_ends_within)
                 wrapped_crit = bool(leading_before == "" and prev_ends_crit and not wrapped_within)
                 within_only = bool((crit_before and _WITHIN_BEFORE.search(before)) or (not crit_before and wrapped_within))
-                clause = ((_trailing_sentence(prev_stripped) + " " + _sentence_at(stripped, m.start())).strip()
-                          if wrapped_within else _sentence_at(stripped, m.start()))
-                clause_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", clause, re.I) for name in metric_names)
                 # Pure data-filter phrases ("Only include observations above 0.042 mV" or
                 # "Filter rows with signal >= 0.042 mV") are not pass thresholds
                 if (crit_before and _FILTER_INEQ_BEFORE.search(before)
-                        and _DATA_FILTER_CTX.search(clause) and not clause_has_metric
-                        and not _EVAL_CTX.search(clause) and not in_pass_section):
+                        and _DATA_FILTER_CTX.search(stripped) and not has_metric
+                        and not _EVAL_CTX.search(stripped) and not in_pass_section):
                     crit_before = False
+                sentence = _sentence_for_pos(prev_stripped, stripped, m.start())
+                sent_has_metric = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sentence, re.I) for name in metric_names)
                 is_within_range = bool(_RANGE_AFTER.match(after))
-                has_pass_req = bool(_PASS_REQ_CTX.search(clause))
+                has_pass_req = bool(_PASS_REQ_CTX.search(sentence))
                 # Event-matching window definitions ("Detections are matched ... within 0.5 s of origin time")
                 # define TP/FP association, not a numeric pass threshold.
                 within_active = crit_before or wrapped_within
-                if (within_only and within_active and not is_within_range and _MATCH_DEF_CTX.search(clause)
-                        and not clause_has_metric and not has_pass_req and not in_pass_section):
+                if (within_only and within_active and not is_within_range and _MATCH_DEF_CTX.search(sentence)
+                        and not sent_has_metric and not has_pass_req and not in_pass_section):
                     crit_before = False
                     within_active = False
                 assign_before = bool(is_pass_assign and re.search(r"[:=]\s*[*_` ]*$", before))
@@ -396,7 +402,7 @@ def thresholds_leaked(text: str, thresholds: dict | None = None) -> list[str]:
                 # Non-range proximity "within X" without explicit metric/pass requirement is strictly an
                 # upper-bound (<=) cue and must not collide with a >= threshold (e.g. cc_accuracy >= 0.5).
                 if within_active and within_only and not other_cue:
-                    if is_within_range or clause_has_metric or has_pass_req or in_pass_section:
+                    if is_within_range or sent_has_metric or has_pass_req or in_pass_section:
                         hit_values.update(matched_nt)
                     else:
                         matched_for_cue = [t for t in matched_nt if t in nontrivial_upper]
