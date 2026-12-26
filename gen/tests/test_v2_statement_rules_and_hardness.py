@@ -482,9 +482,22 @@ def test_thresholds_leaked_within_direction_and_event_matching_window():
     # True leaks MUST still be caught: pass requirement, metric name, pass section, or non-matching upper bound
     assert statement.thresholds_leaked("Predicted origin times must be within 0.5 s of ground truth.\n", th_le)
     assert statement.thresholds_leaked("Detections must be matched within 0.5 s to pass.\n", th_le)
+    assert statement.thresholds_leaked("Predictions must match the reference within 0.5 s.\n", th_le)
+    assert statement.thresholds_leaked(
+        "Pair the records by ID. Submissions are accepted only if timing error stays within 0.5 s.\n", th_le
+    )
     assert statement.thresholds_leaked("hidden_dt_err within 0.5 s.\n", th_le)
     assert statement.thresholds_leaked("## Pass criteria\n- matched within 0.5 s\n", th_le)
     assert statement.thresholds_leaked("Estimate errors within 0.5 s of truth.\n", th_le)
+    # Explicit percentage range thresholds must NOT be suppressed by >= direction filter
+    th_ge_rec = {"hidden_recall": {"threshold": 0.91, "direction": ">="}}
+    assert statement.thresholds_leaked("To pass, hidden_recall must be within 91%–100%.\n", th_ge_rec)
+    assert statement.thresholds_leaked("Recall is within 91% to 100%.\n", th_ge_rec)
+    # Wrapped lines carry within/matching context consistently with single-line text
+    assert statement.thresholds_leaked("Detections are matched within\n**0.5** s of origin time.\n", th_le) == []
+    assert statement.thresholds_leaked("Peak spacing is within\n0.91 s across stations.\n", th_ge_rec) == []
+    assert statement.thresholds_leaked("To pass, hidden_dt_err must be within\n**0.5** s.\n", th_le)
+    assert statement.thresholds_leaked("To pass, hidden_recall must be within\n91%–100%.\n", th_ge_rec)
     # Directionless threshold dict stays fail-safe for non-matching "within"
     assert statement.thresholds_leaked("Estimate errors within 0.5 of truth.\n", {"m": {"threshold": 0.5}})
 
