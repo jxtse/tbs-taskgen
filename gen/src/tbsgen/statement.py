@@ -63,10 +63,12 @@ _PROX_UNIT_AFTER = re.compile(
     r"(?:(?:of|from|across|around|between|before|after|apart|in|on|at)\b|[.,;]|$)", re.I)
 _WITHIN_RANGE_OR_COMP = re.compile(
     r"(?:\b(?:to|through|up\s+to|inclusive|exclusive)\b|\bor\s+(?:more|less|higher|lower|better|worse|"
-    r"greater|fewer|faster|slower|above|below)\b|\band\s+[-+−]?(?:\d|\.\d)|[-–—−~…]|\.{2,3})", re.I)
+    r"greater|fewer|faster|slower|above|below)\b|(?:and\b|[-–—−~…]|\.{2,3})\s*[-+−]?(?:\d|\.\d))", re.I)
 _SENT_END_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _LIST_START = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _MD_TABLE_ROW = re.compile(r"^\|[^|]+\|[^|]+\|\s*$")
+_RANGE_CONT_LINE = re.compile(r"^\s*[-–—−~]\s*[*_`$ ]*[-+−]?(?:\d|\.\d)")
+_PREV_ENDS_NUM = re.compile(r"(?:\d\s*\}?|%|percent|per\s+cent)(?:\s*[a-zA-Zµμ/²³°]{1,12})?\s*$", re.I)
 _CRITERION_AFTER = re.compile(
     r"^\s*(?:%|percent\b|per\s+cent\b|\b[a-zA-Zµμ/²³-]{1,8}\b)?\s*(?:or (?:less|more|better|higher|lower|fewer|greater)|"
     r"(?:max(?:imum)?|min(?:imum)?|threshold|tolerance|cutoff|floor|cap|limit|bound)\b|"
@@ -327,7 +329,11 @@ def _paragraph_context(stripped_lines: list[str]) -> list[tuple[str, int]]:
         j = i + 1
         while j < n:
             nxt = stripped_lines[j]
-            if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt) or _LIST_START.match(nxt):
+            if not nxt or nxt.startswith("#") or _MD_TABLE_ROW.match(nxt):
+                break
+            if _LIST_START.match(nxt) and not (
+                _RANGE_CONT_LINE.match(nxt) and _PREV_ENDS_NUM.search(_MARKUP_MATH.sub("", stripped_lines[j - 1]))
+            ):
                 break
             j += 1
         parts: list[str] = []
