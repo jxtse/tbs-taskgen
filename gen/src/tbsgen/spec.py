@@ -344,7 +344,9 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
         m_best = (min(mm) if d == "<=" else max(mm)) if mm else None
         margin = tc["min_ref_margin"]
         naive_capped = False
-        n_best = None
+        nv = [v.get(name) for v in measure.get("naive", {}).values()]
+        nv = [x for x in nv if x is not None and math.isfinite(x)]
+        n_best = (min(nv) if d == "<=" else max(nv)) if nv else None
         separating = m_best is not None and _worse(d, m_best, r) and \
             abs(m_best - r) > margin * max(abs(r), 1e-12) and not _noise(r, m_best, floor_abs)
         if name in ungated:
@@ -360,12 +362,10 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
             lm = tc.get("resource_loose_margin", 2.0) if name in resource else tc["loose_margin"]
             thr = r * (1 + lm) if (d == "<=") == (r >= 0) else r * (1 - lm)
             if r == 0:
-                thr = 1e-9 if d == "<=" else -1e-9
+                zero_floor = floor_abs if floor_abs > 0 else 1e-9
+                thr = zero_floor if d == "<=" else -zero_floor
             # v2.1: a non-separating metric must still reject the naive baseline when the naive is clearly worse
             # (e2e-iter1: oracle-relative RMSE ratio, ref 1.00, naive 1.48-1.58, loose threshold 1.6 let naive pass)
-            nv = [v.get(name) for v in measure.get("naive", {}).values()]
-            nv = [x for x in nv if x is not None and math.isfinite(x)]
-            n_best = (min(nv) if d == "<=" else max(nv)) if nv else None
             # v2.2: also when naive is worse by less than min_ref_margin (e2e-iter1: Pearson ref 0.996, naive 0.89,
             # loose rule gave 0.49), but never tighter than the reference worsened by min_ref_margin
             if n_best is not None and _worse(d, n_best, r):
@@ -375,7 +375,12 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
                 floor = r * (1 + fm) if (d == "<=") == (r >= 0) else r * (1 - fm)
                 if _worse(d, floor, mid_n):          # midpoint tighter than the reference margin allows
                     mid_n = floor
-                if _worse(d, thr, mid_n):
+                if r == 0 and tc.get("zero_ref_naive_headroom", True) and not _noise(r, n_best, floor_abs):
+                    # Exact-zero reference with non-noise worse naive: always use the midpoint between 0 and
+                    # n_best (never a 1e-9 or floor_abs ceiling that could admit naive) and keep naive_capped=True
+                    # so post-rounding rejection checks hold strictly.
+                    thr, naive_capped = mid_n, True
+                elif _worse(d, thr, mid_n):
                     thr, naive_capped = mid_n, True
         # raw values (None / inf / nan included): a missing or non-finite value is not "at the floor"
         all_vals = r_vals + m_vals + [v.get(name) for v in measure.get("naive", {}).values()]
@@ -410,14 +415,22 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
         if separating:
             sep.append(name)
         ok_ref = not _worse(d, r, thr)
-        out[name] = dict(direction=d, threshold=thr, ref_worst=r, mid_best=m_best, separating=separating,
-                         ref_passes=ok_ref, naive_capped=naive_capped)
+        noise_scale_warning = bool(
+            d == "<=" and not at_floor and 0 < thr < 1e-7
+            and n_best is not None and n_best >= 1e-3
+        )
+        entry = dict(direction=d, threshold=thr, ref_worst=r, mid_best=m_best, separating=separating,
+                     ref_passes=ok_ref, naive_capped=naive_capped)
+        if noise_scale_warning:
+            entry["noise_scale_warning"] = True
+        out[name] = entry
     # v2.2: the 1..2 "near miss" rule counts failed criteria, not metric names: the same quantity measured on public
     # and on hidden data (public_X / hidden_X / X_public ...) is one criterion (e2e-iter1 RCESPP: mid failed
     # public_optimal_frac + hidden_optimal_frac + hidden_mean_rel_gap = 2 criteria, was counted as 3 and dropped)
     mid_fail = {s: len({metric_family(k) for k, t in out.items() if k not in ungated
                         and t.get("threshold") is not None
-                        and v.get(k) is not None and _worse(t["direction"], v[k], t["threshold"])})
+                        and v.get(k) is not None and _worse(t["direction"], v[k], t["threshold"])
+                        and (t.get("separating") or not _noise(t["ref_worst"], v[k], floor_abs))})
                 for s, v in measure["mid"].items()}
     naive_fail = {s: sum(1 for k, t in out.items() if k not in ungated and t.get("threshold") is not None
                          and v.get(k) is not None

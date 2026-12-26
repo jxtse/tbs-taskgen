@@ -1606,12 +1606,33 @@ def _s5g(P, it):
         write_json(receipt, {"history": history})
     else:
         receipt.unlink(missing_ok=True)
-    # S6C products (tests with the thresholds, exploit baselines) are always rebuilt for a new authored version:
-    # an agent that started from an earlier version must not carry its thresholds into the verifier
+    # S6C products (tests with the thresholds) are always rebuilt for a new authored version:
+    # an agent that started from an earlier version must not carry its thresholds into the verifier.
+    # When gen.deterministic_s6c is enabled, preserve regular exploit_*.py files authored by THIS S5G job
+    # (task/ was freshly copied from out/task above) and bind their content digests alongside instruction.md
+    # and tests/measure.py so any subsequent edit/repair/reset invalidates the fast-path provenance.
     if (task / "tests" / "test_outputs.py").exists():
         (task / "tests" / "test_outputs.py").unlink()
-    for x in (task / "baselines").glob("exploit_*") if (task / "baselines").is_dir() else []:
-        x.unlink()
+    kept_exploits: list[str] = []
+    if (task / "baselines").is_dir():
+        det_s6c = bool((P.cfg.get("gen") or {}).get("deterministic_s6c", False))
+        for x in sorted((task / "baselines").glob("exploit_*")):
+            if det_s6c and x.suffix == ".py" and x.is_file() and not x.is_symlink() and x.stat().st_size > 0:
+                kept_exploits.append(x.name)
+            else:
+                x.unlink()
+    if kept_exploits:
+        import hashlib as _hl
+        digests = {}
+        for rel in ["instruction.md", "tests/measure.py", *[f"baselines/{n}" for n in kept_exploits]]:
+            p = task / rel
+            if p.is_file() and not p.is_symlink():
+                digests[rel] = _hl.sha256(p.read_bytes()).hexdigest()
+        it.state["s5g_authored_exploits"] = kept_exploits
+        it.state["s5g_authored_digests"] = digests
+    else:
+        it.state.pop("s5g_authored_exploits", None)
+        it.state.pop("s5g_authored_digests", None)
     it.state["regen_6c"] = True
     try:
         author = json.loads(codeagent.safe_read(out / "_spec" / "author_code.json", root=Path(rec["trial"])) or "")

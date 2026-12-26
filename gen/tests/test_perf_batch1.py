@@ -292,7 +292,8 @@ def test_s5g_spec_repair_saves_structurally_invalid_spec(tmp_path, monkeypatch, 
     P, it, _ = _agent_item(tmp_path, monkeypatch, _s5g_files(bad_spec), stage="S5G")
     P.cfg["taskimage"]["enabled"] = True
     P.cfg["code"]["spec_repair"] = True
-    stages_a.prepare_authored_spec(good_spec, "cg-v10-lessons-v1", True, True)
+    from tbsgen import prompts_code
+    stages_a.prepare_authored_spec(good_spec, prompts_code.CODE_PROMPT_VERSION, True, True)
     fc = FakeClient(P.ledger, P.cfg, [{"stage": "S5G", "text": json.dumps(good_spec)}])
     P._clients["spec"] = fc
     assert P.step(it) == "ok"

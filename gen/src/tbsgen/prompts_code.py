@@ -3,8 +3,8 @@
 from .prompts import ASSUMPTION_RULES, GRADING_RULES
 
 # cg-v6.1: the cg-v6 legacy (no task image) contract plus the lessons catalogue; still < cg-v7 (no image prompt)
-LEGACY_CODE_PROMPT_VERSION = "cg-v6.1-lessons-v1"
-CODE_PROMPT_VERSION = "cg-v10-lessons-v1"
+LEGACY_CODE_PROMPT_VERSION = "cg-v6.1-lessons-v2"
+CODE_PROMPT_VERSION = "cg-v10-lessons-v2"
 
 S4C_RUNNABILITY = """# Runnability check of a paper's published code ({item})
 
@@ -205,11 +205,11 @@ def author_prompt_version(images, lint_contract, context_hygiene=False):
     if not images:
         return LEGACY_CODE_PROMPT_VERSION
     if lint_contract and context_hygiene:
-        return "cg-v10.1-lessons-context-image-lint"
+        return "cg-v10.1-lessons-v2-context-image-lint"
     if lint_contract:
-        return "cg-v10.1-image-lint"
+        return "cg-v10.1-lessons-v2-image-lint"
     if context_hygiene:
-        return "cg-v10.1-lessons-context"
+        return "cg-v10.1-lessons-v2-context"
     return CODE_PROMPT_VERSION
 
 

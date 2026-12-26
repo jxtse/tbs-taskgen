@@ -376,7 +376,17 @@ def ds4_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     if ready:
         return "label", _ds4_label(cnt, c), 0
     if len(cnt["glm"]) < cnt["n_s"]:
-        k = cnt["n_s"] - len(cnt["glm"]) - sum(1 for r in pend if r.get("who") == "glm")
+        done_s = len(cnt["glm"])
+        pend_s = sum(1 for r in pend if r.get("who") == "glm")
+        batch = c.get("ds4_student_batch_size")
+        if batch is not None:
+            b = int(batch)
+            # Staged batch boundary: keep the current logical batch (of size `b`) closed until all its
+            # students settle, so early-stop on 2/2 passes never prematurely launches student #3/#4.
+            target = min(cnt["n_s"], ((done_s // b) + 1) * b)
+            k = target - done_s - pend_s
+        else:
+            k = cnt["n_s"] - done_s - pend_s
         return ("run", "glm", k) if k > 0 else ("wait", None, 0)
     if cnt["ds_pass"] >= cnt["n_s"]:
         return "label", "easy", 0

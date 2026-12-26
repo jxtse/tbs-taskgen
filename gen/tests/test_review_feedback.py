@@ -243,8 +243,6 @@ def wired_gates(tmp_path, monkeypatch):
 def test_gate_wiring(tmp_path, monkeypatch, wired_gates):
     cfg, spec, arms, task = wired_gates
     thresholds = {m["name"]: dict(direction="<=", threshold=1) for m in spec["metrics"]}
-    with (task / "instruction.md").open("a") as f:
-        f.write("Each check requires a score of at most 1.\n")
     cfg["thresholds"]["min_ref_margin_hidden"] = .10   # stricter than the default 0.05: the 7 % margin fails
     rep = gates.run_gates(cfg, tmp_path, spec, thresholds, 1)
     assert rep["blocking"] == ["oracle_margin"]
@@ -1397,7 +1395,7 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     it.save()
     task.rename(it.p("task"))
     write_json(it.p("_spec/spec.json"), spec)
-    # This test exercises statement repair. S6B and the staged verifier must agree on all four checks.
+    # Post-revision statements must not state numeric thresholds; clean statements advance directly to PKG.
     thresholds = {m["name"]: dict(threshold=1, direction="<=") for m in spec["metrics"]}
     thresholds["mae_hidden"]["separating"] = True
     write_json(it.p("thresholds.json"), {"thresholds": thresholds})
@@ -1405,10 +1403,9 @@ def test_s7_revision_rechecks_fixed_statement(tmp_path, wired_gates, attempt):
     it.state.update(stage="S7", post_revision=True, thresholds_locked=True, attempts={"S7": attempt - 1})
     P = SimpleNamespace(store=store, cfg=cfg)
     stages_b.s7(P, it)
-    assert it.load().state["status"] == "active" and it.state["stage"] == "S7"
-    assert it.state["autofix_done_for"] == hashlib.sha256(it.p("task/instruction.md").read_bytes()).hexdigest()
-    stages_b.s7(P, it)
-    assert it.state["stage"] == "PKG" and it.state["gates_attempt"] == attempt + 1
+    assert it.load().state["status"] == "active" and it.state["stage"] == "PKG"
+    assert it.state["gates_attempt"] == attempt
+    assert "## Pass criteria" not in it.p("task/instruction.md").read_text()
 
 
 
@@ -1601,7 +1598,7 @@ def test_separating_hidden_is_measured_on_this_round(tmp_path, monkeypatch, wire
 
 
 def test_probe_policy_regates_v1_reports():
-    assert gates.PROBE_POLICY_VERSION == "s7-probes-v3"
+    assert gates.PROBE_POLICY_VERSION == "s7-probes-v4"
     assert not gates.current_probe_report({"probe_policy_version": "s7-probes-v1"})
 
 

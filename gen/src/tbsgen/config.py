@@ -476,6 +476,10 @@ DEFAULTS: dict[str, Any] = {
         "ref_rewrite_max": 1,
         "prompt_cache": False,
         "continue_calls": 1,                # missing files after a truncated multi-file answer -> 1 continuation
+        # Deterministic S6C fast-path: when S5G already authored instruction.md, tests/measure.py, and at least one
+        # baselines/exploit_*.py, render tests/test_outputs.py mechanically from thresholds.json instead of calling
+        # the teacher model (saves ~60 min + 1 Opus call per item and prevents instruction.md quote drift).
+        "deterministic_s6c": False,
     },
     "thresholds": {
         "frac": 0.5,                        # 待定: threshold position between ref and mid (log-midpoint)
@@ -487,6 +491,9 @@ DEFAULTS: dict[str, Any] = {
         "noise_floor_abs": 1e-9,            # two values both below this are floating-point noise: never "separating"
                                             # or "ref worse than naive"; a "<=" metric where ref, mid and naive are all
                                             # below it gets it as threshold.  0 disables (metrics on a tiny scale)
+        # when ref_worst == 0 on a non-separating metric whose naive baseline is clearly worse (above noise_floor_abs),
+        # give real headroom halfway to naive instead of locking the threshold at 1e-9 floating-point noise
+        "zero_ref_naive_headroom": True,
         "resource_loose_margin": 2.0,       # non-separating resource metrics (runtime/memory, spec.is_resource_metric):
                                             # ref x3 -- run-to-run timing noise (e2e-prod-20261109: 0.58 s -> 0.93 s)
         "timing_budget_sec": 300,           # extra verifier seconds for those repeats (added to the task's verifier
@@ -510,7 +517,9 @@ DEFAULTS: dict[str, Any] = {
                                             # baselines/exploit_*.py are rewritten (allowed with locked thresholds)
         "blocking": ["oracle", "hidden_shift", "leak", "isolation", "infeasible", "determinism", "truth_isolation",
                      "threshold_format", "statement_clean", "hidden_parity",
-                     "assumptions_stated", "cli_contract", "output_contract", "tdm_verbatim", "readymade", "author_leak"],
+                     "assumptions_stated", "cli_contract", "output_contract", "tdm_verbatim", "readymade",
+                     "author_leak", "thresholds_hidden", "statement_no_recipe"],
+        "statement_max_words": 700,
         # readymade (prerelease.readymade_check): the task image installs, or the reference / a baseline imports,
         # the paper's own implementation (code_links repo names, method_names of the S5 spec).  Rules only.
         # TDM terms (Elsevier: quotes <= 200 chars; Wiley: no redistribution): longest verbatim overlap between
@@ -622,6 +631,7 @@ DEFAULTS: dict[str, Any] = {
         # attempt (calib.ds4_infra_park).
         "policy": "sequential",
         "ds4_student_runs": 4,
+        "ds4_student_batch_size": None,     # None = launch all ds4_student_runs at once; e.g. 2 = staged 2+2 waves
         "ds4_teacher_runs": 2,
         "ds4_medium_min": 2,
         # Cost-saving ds4 toggles (conservative defaults preserve legacy tests; in prod set false / true):
@@ -833,6 +843,10 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     for key in ("ds4_student_runs", "ds4_teacher_runs", "ds4_medium_min"):
         if type(calib[key]) is not int or calib[key] < 1:
             raise ValueError(f"calib.{key} must be a positive integer")
+    if calib.get("ds4_student_batch_size") is not None:
+        bs = calib["ds4_student_batch_size"]
+        if type(bs) is not int or bs < 1:
+            raise ValueError("calib.ds4_student_batch_size must be a positive integer or None")
     if calib["ds4_medium_min"] > calib["ds4_student_runs"]:
         raise ValueError("calib.ds4_medium_min exceeds ds4_student_runs")
     for key in ("ds4_keep_medium", "ds4_student_early_stop", "ds4_drop_teacher_all_pass"):

@@ -1976,20 +1976,26 @@ def test_old_probe_contract_gets_free_review(tmp_path, contract, observation):
     assert fresh["review_contract_version"] == review.CURRENT_CONTRACT and fresh["outcome"] is None
 
 
-def test_s7_autofix_once_per_statement(tmp_path, monkeypatch):
+def test_s7_never_appends_thresholds_to_statement(tmp_path, monkeypatch):
+    """Thresholds are never auto-appended to instruction.md; thresholds_hidden routes to S8 repair, and an
+    unfixable nonblocking failure drops without mutating the statement."""
     from tbsgen import stages_b
     P, iid, _ = _env(tmp_path)
     it = P.store.item(iid)
-    monkeypatch.setattr(gates, "run_gates", lambda *args: dict(ok=False, blocking=[], nonblocking=["thresholds_stated"]))
     ins = it.p("task/instruction.md")
-    for version in ("Original", "Updated"):
-        ins.write_text(version)
-        it.goto("S7", "review revision")
-        stages_b.s7(P, it)
-        fixed = ins.read_bytes()
-        assert it.load().state["status"] == "active" and it.state["autofix_done_for"] == hashlib.sha256(fixed).hexdigest()
-        stages_b.s7(P, it)
-        assert it.state["reason"] == "nonblocking_unfixable:thresholds_stated" and ins.read_bytes() == fixed
+    ins.write_text("Original statement without thresholds.\n")
+    monkeypatch.setattr(gates, "run_gates", lambda *args: dict(ok=False, blocking=["thresholds_hidden"], nonblocking=[]))
+    it.goto("S7", "review revision")
+    stages_b.s7(P, it)
+    assert it.load().state["stage"] == "S8" and it.state["repair_from"] == "gates:thresholds_hidden"
+    assert ins.read_text() == "Original statement without thresholds.\n"
+    assert "## Pass criteria" not in ins.read_text()
+    # Nonblocking unfixable drops cleanly without mutating instruction.md
+    monkeypatch.setattr(gates, "run_gates", lambda *args: dict(ok=False, blocking=[], nonblocking=["some_nonblocking"]))
+    it.goto("S7", "retry")
+    stages_b.s7(P, it)
+    assert it.load().state["status"] == "dropped" and it.state["reason"] == "nonblocking_unfixable:some_nonblocking"
+    assert ins.read_text() == "Original statement without thresholds.\n"
 
 
 @pytest.mark.parametrize("stage", ["S9", "S9R"])

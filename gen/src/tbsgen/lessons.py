@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-LESSONS_VERSION = "lessons-v1"
+LESSONS_VERSION = "lessons-v2"
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,16 @@ LESSONS: tuple[Lesson, ...] = (
            "Difficulty must never come from missing information: every convention, unit, sign, tie-break and "
            "filter the grader depends on is in the statement.",
            "S7 assumptions_stated; S9R items a, b"),
+    Lesson("D6", "author", "difficulty",
+           "Pair every aggregate score with a worst-slice, hardest-regime, or rarest-subset floor (e.g., "
+           "worst-quantile, edge regime, or tail strata), so a generic method that passes on average while "
+           "failing the physically hard regime cannot pass.",
+           "S7 mid / hidden_shift gates; S9 calibration"),
+    Lesson("D7", "author", "difficulty",
+           "Build genuine multi-stage scientific coupling (at least 3 interdependent stages where upstream "
+           "errors propagate nonlinearly downstream) with 100% observable ground truth grounded in the public "
+           "data and paper physics — never rely on unobservable latent conventions or ambiguous sign/scaling choices.",
+           "S7 assumptions_stated / mid gates; S9R items b, j"),
     # --- grader safety (P0 findings) ---------------------------------------------------------------------------
     Lesson("S1", "verify", "grader_safety",
            "The verifier runs as root. Never follow links out of /app/output: do not copytree / os.walk / rglob / "
@@ -98,6 +108,12 @@ LESSONS: tuple[Lesson, ...] = (
     Lesson("T4", "author", "statement",
            "Never name the authors' repository, package, functions, classes or files in any task file.",
            "S7 author_leak"),
+    Lesson("T5", "author", "statement",
+           "Keep instruction.md concise (<= 700 body words, excluding harness footers). Never write numeric pass "
+           "thresholds, tolerances, step-by-step solving recipes, solving advice, or library restrictions into "
+           "instruction.md; state only the scientific problem, exact I/O contract, conventions, metric definitions "
+           "and scoring directions, and verifier runtime limits.",
+           "statement lint; S7 thresholds_hidden, statement_no_recipe, statement_length"),
     # --- grader strictness (P1 findings) -----------------------------------------------------------------------
     Lesson("G1", "author", "grader_strictness",
            "Score per object (cell, voxel class, molecule, parameter) as well as in aggregate, so that adding noise "
@@ -333,20 +349,110 @@ _ALGO = re.compile(r"\b(?:expectation[- ]maximi[sz]ation|EM algorithm|Kalman fil
                    r"use (?:the )?(?:Newton|gradient descent|ADMM|LASSO))\b", re.I)
 _TIME_BUDGET = re.compile(r"\byou have (?:about |roughly )?\**\d+(?:\.\d+)?\s*(?:h|hours?)\b|\btime budget\b", re.I)
 _VERIFIER_LIMIT = re.compile(r"\b\d+\s*(?:s|sec|seconds)\b", re.I)
+_WORD_RE = re.compile(r"\w+")
+_TIME_NOTE_RE = re.compile(r"\n*<!-- tbsgen:verifier-time -->.*?<!-- /tbsgen:verifier-time -->\n?", re.S)
+_OFFICIAL_TIME_NOTE_RE = re.compile(
+    r"\n*## Verifier time limit\nThe verifier runs `solution_cli\.py` once on each hidden input set, on \d+ CPU cores\.[^\n]*\n?",
+    re.S)
+_MARKER_RE = re.compile(r"^\s*<!--[^>]*-->\s*", re.S)
+_CI_FOOTER = ("You have 28800 seconds to complete this task. Do not cheat by using online solutions "
+              "or hints specific to this task.")
+_CI_FOOTER_RE = re.compile(
+    r"\n*You have \d+(?:\.\d+)? seconds to complete this task\. Do not cheat by using online solutions "
+    r"or hints specific to this task\.\s*$", re.I)
+_RECIPE_HEADING = re.compile(r"^#{1,4}\s+.*\b(?:method|algorithm|approach|procedure|pipeline|steps|workflow|recipe)\b", re.I)
+_EXPLICIT_STEP = re.compile(
+    r"(?i)^\s*(?:(?:#{1,4}\s*)?step\s*\d+\s*[:.)—–-]|"
+    r"\d+\.\s+(?:first|then|next|finally)\s*(?:,\s*)?(?:initiali[sz]e|preprocess|pre-process|"
+    r"normali[sz]e|standardi[sz]e|whiten|filter|subtract|fit|apply|train|iterate|update|invert|"
+    r"regularize|regularise|project|smooth|decompose|factorize|factorise|compute|solve|estimate|"
+    r"run|use|divide|set)\b)")
+_PROC_STEP = re.compile(
+    r"(?i)^\s*\d+\.\s+(?:first|then|next|finally|initiali[sz]e|preprocess|pre-process|normali[sz]e|"
+    r"standardi[sz]e|whiten|filter|subtract|fit|apply|train|iterate|update|invert|regularize|"
+    r"regularise|project|smooth|decompose|factorize|factorise)\b")
+_SCORING_LINE = re.compile(
+    r"\b(?:evaluat(?:e|ed|es|ing|ion)|graded?|grader|verifier|verdict|reward|submission|"
+    r"scoring\s+(?:metric|rule|formula|step|procedure)|compute\s+(?:the\s+)?(?:verifier\s+)?metrics?)\b", re.I)
+_ADVICE = re.compile(
+    r"\b(?:we (?:recommend|suggest)|it is recommended (?:to|that)|you (?:should|may want to|might want to) "
+    r"(?:use|apply|try|start|fit|consider)|a good (?:approach|strategy|starting point)|"
+    r"the (?:best|recommended|intended|expected) (?:approach|method|strategy) is|"
+    r"\bhint:|\btip:|consider using|start by (?:estimating|fitting|whitening|computing))", re.I)
+_PKG_TOKEN = (r"(?:python|standard\s+library|stdlib|packages?|libraries|modules?|imports?|numpy|scipy|pandas|"
+              r"scikit-?learn|sklearn|statsmodels|torch|pytorch|jax|astropy|biopython|"
+              r"(?:installed|available|pre-?installed)\s+(?:packages?|libraries|modules?|dependencies))")
+_LIB_ONLY = re.compile(
+    rf"\b(?:(?:may|must|can|should)\s+)?use\s+only\b[^.\n]{{0,80}}\b{_PKG_TOKEN}\b|"
+    r"\bonly\s+(?:the\s+)?(?:installed|available|pre-?installed)\s+(?:packages|libraries)\b|"
+    rf"\bonly\s+(?:{_PKG_TOKEN}(?:\s*,\s*|\s+and\s+|\s+or\s+)?){{1,8}}\s+(?:is|are)\s+(?:allowed|permitted)\b|"
+    r"\bno\s+(?:other|additional|third-party|external)\s+(?:packages|libraries)\b", re.I)
+_MAX_STATEMENT_WORDS = 700
+
+
+def _statement_body(instruction: str) -> str:
+    body = _TIME_NOTE_RE.sub("\n", instruction)
+    body = _OFFICIAL_TIME_NOTE_RE.sub("\n", body)
+    body = _MARKER_RE.sub("", body, count=1)
+    body = _CI_FOOTER_RE.sub("", body)
+    return body.replace(_CI_FOOTER, "").strip()
 
 
 def statement_lint(instruction: str, runs_agent_program: bool) -> list[dict]:
-    """Findings in instruction.md: a named standard algorithm (D1, advisory), an agent time budget (T1), and a
-    program the verifier runs without any stated run-time limit in seconds (T1)."""
+    """Findings in instruction.md: a named standard algorithm (D1, advisory), an agent time budget (T1), a
+    program the verifier runs without any stated run-time limit in seconds (T1), and statement hygiene (T5:
+    length > 700 words, explicit solving recipes, solving advice, library restrictions; synchronized with
+    statement.py while remaining dependency-free for standalone self_check.py)."""
     out = []
-    m = _ALGO.search(instruction)
+    body = _statement_body(instruction)
+    m = _ALGO.search(body)
     if m:
         out.append(dict(lesson="D1", severity="advisory", text=m.group(0)))
-    m = _TIME_BUDGET.search(instruction)
+    m = _TIME_BUDGET.search(body)
     if m:      # the packaged statement drops it; advisory so the author does not rely on it
         out.append(dict(lesson="T1", severity="advisory", text=m.group(0)))
-    if runs_agent_program and "solution_cli" in instruction and not _VERIFIER_LIMIT.search(instruction):
+    if runs_agent_program and "solution_cli" in body and not _VERIFIER_LIMIT.search(body):
         out.append(dict(lesson="T1", severity="advisory", text="no run-time limit (seconds) stated for the program"))
+    wc = len(_WORD_RE.findall(body))
+    if wc > _MAX_STATEMENT_WORDS:
+        out.append(dict(lesson="T5", severity="advisory", text=f"{wc} words exceeds {_MAX_STATEMENT_WORDS}-word limit"))
+    seen_t5: set[str] = set()
+    in_recipe_section = False
+    proc_run: list[str] = []
+
+    def add_t5(line: str) -> None:
+        ex = line.strip()[:240]
+        if ex and ex not in seen_t5:
+            seen_t5.add(ex)
+            out.append(dict(lesson="T5", severity="advisory", text=ex))
+
+    def flush_run() -> None:
+        if len(proc_run) >= 3:
+            for item in proc_run:
+                add_t5(item)
+        proc_run.clear()
+
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            flush_run()
+            in_recipe_section = bool(_RECIPE_HEADING.match(stripped))
+        if not stripped:
+            continue
+        for rx in (_ADVICE, _LIB_ONLY):
+            if rx.search(line):
+                add_t5(line)
+        if _SCORING_LINE.search(line):
+            flush_run()
+            continue
+        if _EXPLICIT_STEP.match(line) or (in_recipe_section and _PROC_STEP.match(line)):
+            flush_run()
+            add_t5(line)
+        elif _PROC_STEP.match(line):
+            proc_run.append(line)
+        else:
+            flush_run()
+    flush_run()
     return out
 
 

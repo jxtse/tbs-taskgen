@@ -55,7 +55,10 @@ def test_file(thr: dict, metrics_src: str) -> str:
 
 
 def instruction(thr: dict, leak_text: str = "") -> str:
-    crit = "\n".join(f"- `{k}` {v['direction']} {v['threshold']}" for k, v in thr.items())
+    crit = "\n".join(
+        f"- `{k}` ({'lower is better' if v['direction'] == '<=' else 'higher is better'})"
+        for k, v in thr.items()
+    )
     return f"""# Afterglow decay constants from spiky detector traces
 
 `/app/data/series.csv` holds 48 detector afterglow traces (`series_id`, `t` in µs, `y` in ADC counts).
@@ -65,12 +68,11 @@ plus occasional positive spikes (cosmic-ray hits) that add 30-80% of the local s
 ## Deliverable
 `/app/output/estimates.csv` with columns `series_id,amp,rate`, one row per trace.
 
-## Pass criteria (relative errors against the true parameters; all must hold)
+## Evaluation metrics (evaluated against private pass criteria)
 {crit}
 
 `amp_median_rel_error` is the median over traces of |amp_hat-amp|/amp; `rate_p90_rel_error` is the 90th
 percentile of |rate_hat-rate|/rate; `coverage` is the share of traces with finite estimates.
-Time budget: 2 hours.
 """
 
 

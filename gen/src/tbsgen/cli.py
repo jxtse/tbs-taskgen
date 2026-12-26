@@ -390,7 +390,9 @@ def main(argv=None):
             it.state.update(stage=a.stage, status="active")
             it.state.pop("reason", None)
             if a.regen:
-                it.state["regen_6a"] = it.state["regen_6c"] = True
+                it.state["regen_6a"] = it.state["regen_6c"] = it.state["regen_6c_full"] = True
+                it.state.pop("s5g_authored_digests", None)
+                it.state.pop("s5g_authored_exploits", None)
             it.save()
         P.store.event("manual_reset", item=a.item, stage=a.stage, regen=a.regen)
         print(json.dumps(dict(item=a.item, stage=a.stage, regen=a.regen)))

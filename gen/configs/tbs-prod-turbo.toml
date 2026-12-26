@@ -1,0 +1,42 @@
+# Recommended V2 production throughput & yield accelerator overlay (tbs-prod).
+# Merge these keys into your run's config.toml after deploying feat/v2-statement-rules-and-hardness.
+# Every key below is validated by tbsgen.config.load_config().
+
+[sandbox]
+# tbs-local is loopback 127.0.0.1 (same host filesystem): bind-mount directly instead of per-call rsync
+# roundtrips and cleanup containers (historically ~3,190h across S6A_run + S7).
+local_mounts = true
+
+[gates]
+# Run independent seeds / baselines / probes concurrently inside S7 (default 1 = serial).
+parallel_workers = 4
+# Reuse reference hidden-set outputs across S7 probes instead of recomputing.
+hidden_ref_cache = true
+# Stop immediately instead of running advisory probes when a blocking gate already failed.
+skip_advisory_on_blocking_fail = true
+
+[code]
+# Rescue minor S5G spec.json schema errors (historically 117 paid S5G drops) via 1 cheap call.
+spec_repair = true
+# Pre-exit Stop hook + context/token hygiene + image lint contract (historically 147 budget + 31 S6I drops).
+stop_hook = true
+context_hygiene = true
+image_lint_contract = true
+dockerfile_lint_repair = true
+
+[gen]
+# Render tests/test_outputs.py deterministically from thresholds.json whenever S5G already delivered
+# instruction.md, tests/measure.py, and baselines/exploit_*.py (saves ~60 min + 1 Opus call per item).
+deterministic_s6c = true
+
+[calib]
+# Self-contained hard-only staged 2+2 DeepSeek student waves: 2/2 passes settle immediately as medium
+# (dropped) without launching students #3 and #4 (saves ~50% student compute on the ~70% easy items).
+policy = "ds4"
+ds4_keep_medium = false
+ds4_student_early_stop = true
+ds4_student_batch_size = 2
+
+[review]
+# Deduplicate identical passing student trace digests in the S9R review bundle.
+dedup_pass_student_traces = true

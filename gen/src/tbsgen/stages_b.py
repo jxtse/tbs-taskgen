@@ -18,6 +18,103 @@ from .statement import quote_block
 from .state import item_lock, gate_attempts, latest_gate_report, passed_gate_attempt, passed_gate_report, read_json, write_json
 
 
+def render_test_outputs(thr: dict) -> str:
+    """Deterministically generate tests/test_outputs.py from S6B thresholds without an LLM call."""
+    import re
+    lines = [
+        '"""Auto-generated deterministic verifier test suite (S6C fast-path)."""',
+        "from measure import compute",
+        "from _metrics import check",
+        "",
+        "_CACHED_METRICS = None",
+        "",
+        "",
+        "def _computed_metrics():",
+        "    global _CACHED_METRICS",
+        "    if _CACHED_METRICS is None:",
+        "        _CACHED_METRICS = compute()",
+        "    return _CACHED_METRICS",
+        "",
+    ]
+    used_names: set[str] = set()
+    for name, entry in thr.items():
+        safe = re.sub(r"[^A-Za-z0-9_]+", "_", str(name)).strip("_") or "metric"
+        fn = f"test_{safe}"
+        idx = 2
+        while fn in used_names:
+            fn = f"test_{safe}_{idx}"
+            idx += 1
+        used_names.add(fn)
+        lines += [
+            "",
+            f"def {fn}():",
+            "    m = _computed_metrics()",
+            f"    check({name!r}, m[{name!r}], {entry['threshold']!r}, {entry['direction']!r})",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def _measure_has_compute(measure_path: Path) -> bool:
+    import ast
+    try:
+        tree = ast.parse(measure_path.read_text(errors="replace"))
+    except (OSError, SyntaxError):
+        return False
+    for n in tree.body:
+        if isinstance(n, ast.FunctionDef) and n.name == "compute":
+            a = n.args
+            req_pos = len(a.posonlyargs) + len(a.args) - len(a.defaults)
+            req_kw = sum(1 for d in a.kw_defaults if d is None)
+            if req_pos == 0 and req_kw == 0:
+                return True
+    return False
+
+
+def _can_deterministic_s6c(cfg: dict, it, task: Path) -> bool:
+    from .statement import statement_body
+    if not (cfg.get("gen") or {}).get("deterministic_s6c", False):
+        return False
+    if it.state.get("regen_6c_full"):
+        return False
+    ins = task / "instruction.md"
+    meas = task / "tests" / "measure.py"
+    if not (ins.is_file() and not ins.is_symlink() and meas.is_file() and not meas.is_symlink()):
+        return False
+    if not statement_body(ins.read_text(errors="replace")):
+        return False
+    if not _measure_has_compute(meas):
+        return False
+    authored = it.state.get("s5g_authored_exploits")
+    digests = it.state.get("s5g_authored_digests")
+    if not isinstance(authored, list) or not authored or not isinstance(digests, dict):
+        return False
+    baselines = task / "baselines"
+    if not baselines.is_dir():
+        return False
+    expected_rels = {"instruction.md", "tests/measure.py"}
+    for name in authored:
+        if not isinstance(name, str) or "/" in name or ".." in name or not name.startswith("exploit_") or not name.endswith(".py"):
+            return False
+        p = baselines / name
+        if not (p.is_file() and not p.is_symlink() and p.stat().st_size > 0):
+            return False
+        expected_rels.add(f"baselines/{name}")
+    # Any additional/untracked exploit or edited statement/measure/exploit invalidates deterministic provenance
+    actual_exploits = {f"baselines/{p.name}" for p in baselines.glob("exploit_*.py") if p.is_file()}
+    if actual_exploits != {f"baselines/{n}" for n in authored}:
+        return False
+    if set(digests) != expected_rels:
+        return False
+    for rel, expected_sha in digests.items():
+        p = task / rel
+        if not (p.is_file() and not p.is_symlink()):
+            return False
+        if hashlib.sha256(p.read_bytes()).hexdigest() != expected_sha:
+            return False
+    return True
+
+
 def s6c(P, it):
     spec = read_json(it.p("_spec", "spec.json"))
     th = read_json(it.p("thresholds.json"))
@@ -25,6 +122,20 @@ def s6c(P, it):
     task = it.p("task")
     if not (task / "tests" / "test_outputs.py").exists() or it.state.get("regen_6c"):
         thr = {k: {"threshold": v["threshold"], "direction": v["direction"]} for k, v in th["thresholds"].items()}
+        if _can_deterministic_s6c(P.cfg, it, task):
+            body = render_test_outputs(thr)
+            tests_dir = task / "tests"
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            write_json(it.p("S6C_calls.json"), [dict(mode="deterministic", metrics=sorted(thr),
+                                                     exploits=list(it.state.get("s5g_authored_exploits") or []))])
+            tmp = tests_dir / "test_outputs.py.tmp"
+            tmp.write_text(body)
+            tmp.replace(tests_dir / "test_outputs.py")
+            it.state.pop("regen_6c", None)
+            it.state["s6c_mode"] = "deterministic"
+            it.save()
+            it.advance("S6C", "S7")
+            return
         g = spec["depgraph"]
         user = S6C_TESTS.format(spec=json.dumps(spec, indent=1),
                                 measure=json.dumps({k: meas[k] for k in ("ref", "mid", "naive")}),
@@ -45,6 +156,10 @@ def s6c(P, it):
             return it.finish("dropped", "s6c_missing_files")
         bad = _write_files(task, files, ("tests/test_outputs.py", "instruction.md", "baselines/exploit_"))
         it.state.pop("regen_6c", None)
+        it.state.pop("regen_6c_full", None)
+        it.state.pop("s5g_authored_digests", None)
+        it.state.pop("s5g_authored_exploits", None)
+        it.state["s6c_mode"] = "llm"
         it.state["s6c_rejected_paths"] = bad
         it.save()
     it.advance("S6C", "S7")
@@ -109,19 +224,6 @@ def s7(P, it):
         it.state["repair_from"] = "gates:" + ",".join(rep["blocking"])
         it.save()
         return it.goto("S8", it.state["repair_from"])
-    # non-blocking only (thresholds_stated): programmatic fix = append a criteria table to the instruction
-    if "thresholds_stated" in rep["nonblocking"]:
-        ins = it.p("task", "instruction.md")
-        if hashlib.sha256(ins.read_bytes()).hexdigest() == it.state.get("autofix_done_for"):
-            return it.finish("dropped", "nonblocking_unfixable:" + ",".join(rep["nonblocking"]))
-        rows = "\n".join(f"- `{k}` {v['direction']} {v['threshold']}" for k, v in th.items())
-        fixed = (ins.read_text().rstrip() + "\n\n## Pass criteria (all must hold)\n" + rows + "\n").encode()
-        it.state["autofix_done_for"] = hashlib.sha256(fixed).hexdigest()
-        it.save()  # a crash before replacement leaves the original statement eligible for the same fix
-        tmp = ins.with_suffix(".md.tmp")
-        tmp.write_bytes(fixed)
-        tmp.replace(ins)
-        return it.goto("S7", "programmatic_fix:thresholds_stated")
     it.finish("dropped", "nonblocking_unfixable:" + ",".join(rep["nonblocking"]))
 
 
@@ -137,6 +239,15 @@ def s8(P, it):
     if it.state.get("repair_from") == "gates:exploit_valid":
         return _s8_exploits(P, it)
     if it.state.get("thresholds_locked"):
+        # A locked regate (not a post-revision S9R round) that fails ONLY statement-hygiene gates
+        # (e.g. legacy tasks migrated onto s7-probes-v4) gets a bounded statement-only S8 repair that
+        # may touch only instruction.md, keeping thresholds, data, reference, and tests locked.
+        blocking_gates = set((gate_log or {}).get("blocking") or [])
+        stmt_only_gates = {"thresholds_hidden", "statement_no_recipe", "statement_clean",
+                           "threshold_format", "assumptions_stated", "statement_length"}
+        if (blocking_gates and blocking_gates <= stmt_only_gates
+                and not it.state.get("post_revision") and not it.state.get("review_revision_pending")):
+            return _s8_locked_statement_repair(P, it, gate_log)
         # a gate failed after a review revision or a regate: the ordinary S8 may change the reference / baselines
         # and is not bound by the revision limit, so it must not run — the review revision is retried (feedback)
         # while rounds remain, else the item is dropped (review.allow_human restores the old park)
@@ -640,44 +751,110 @@ def _s8_exploits(P, it):
     it.goto("S7", f"exploit repair round {n + 1}")
 
 
+def _finish_locked_statement_failure(P, it, reason: str):
+    if (P.cfg.get("review") or {}).get("allow_human", False):
+        return it.finish("parked", reason)
+    return it.finish("dropped", reason)
+
+
+def _s8_locked_statement_repair(P, it, gate_log: dict):
+    """Statement-only repair for a locked regated task failing only statement-hygiene gates.
+    Only instruction.md may change; thresholds, code, tests, and data remain strictly locked.
+    If thresholds_leaked originates from a public format note (environment/data/*), stop immediately
+    without burning repair calls since locked statement repair cannot edit generator-produced notes."""
+    leaked = ((gate_log or {}).get("details") or {}).get("thresholds_leaked") or []
+    note_leaks = [x for x in leaked if isinstance(x, str) and x.startswith("environment/data/")]
+    if note_leaks:
+        return _finish_locked_statement_failure(P, it, "locked_format_note_threshold:" + note_leaks[0][:120])
+    rounds = it.state.get("locked_stmt_repair_rounds", 0)
+    if rounds >= P.cfg["gates"]["max_repair_rounds"]:
+        return _finish_locked_statement_failure(P, it, f"locked_statement_repair_limit:{it.state.get('repair_from')}")
+    task = it.p("task")
+    spec = read_json(it.p("_spec", "spec.json"))
+    slim = json.dumps(_slim(gate_log), default=str)[:20000]
+    ins_path = task / "instruction.md"
+    ins_text = ins_path.read_text(errors="replace") if ins_path.is_file() else ""
+    files = f"=== FILE: instruction.md ===\n{ins_text}\n"
+    user = S8_REPAIR.format(gates=slim, depgraph=json.dumps(spec["depgraph"]), files=files, metrics_api="")
+    user += ("\nLOCKED REGATE: You may return ONLY `instruction.md` (do NOT return any other file; thresholds, "
+             "tests, reference solution, and data are locked).")
+    if "assumptions_stated" in (gate_log or {}).get("blocking", []):
+        user += quote_block(spec.get("generator_assumptions", []))
+    r = P.client("repair").chat(SYSTEM, user, stage="S8", item=it.item_id,
+                                max_tokens=P.cfg["gen"].get("s6a_max_tokens"))
+    save_raw(it, "S8", r)
+    patch = parse_files(r.text, truncated=r.stop_reason == "max_tokens")
+    d = it.p("repair", f"locked-stmt-{rounds + 1}")
+    d.mkdir(parents=True, exist_ok=True)
+    if set(patch) != {"instruction.md"} or not str(patch.get("instruction.md") or "").strip():
+        write_json(d / "rejected.json", dict(keys=sorted(patch), reason="only non-empty instruction.md is allowed"))
+        it.state["locked_stmt_repair_rounds"] = rounds + 1
+        it.save()
+        return it.goto("S8", "locked_statement_repair_rejected")
+    if ins_path.is_file():
+        shutil.copy2(ins_path, d / "before_instruction.md")
+    (d / "patch_instruction.md").write_text(patch["instruction.md"])
+    tmp = ins_path.with_suffix(".md.tmp")
+    tmp.write_text(patch["instruction.md"])
+    tmp.replace(ins_path)
+    it.state.pop("s5g_authored_digests", None)
+    it.state["locked_stmt_repair_rounds"] = rounds + 1
+    it.save()
+    return it.goto("S7", f"locked statement repair round {rounds + 1}")
+
+
 def _slim(g):
     if not isinstance(g, dict):
         return g
     out = {k: g[k] for k in ("gates", "blocking", "nonblocking", "why") if k in g}
     det = g.get("details") or g.get("info") or {}
     if isinstance(det, dict):
-        out["details"] = {k: det[k] for k in ("determinism", "unstated", "isolation", "runs", "truth_isolation",
+        out["details"] = {k: det[k] for k in ("determinism", "thresholds_leaked", "statement_no_recipe",
+                                              "statement_length", "isolation", "runs", "truth_isolation",
                                               "statement_clean", "threshold_format", "hidden_parity", "hidden_shift",
                                               "assumptions_stated", "oracle_margin")
                           if k in det}
-        if "exploit_valid" in out.get("blocking", []):
-            out["fix_hint"] = ("an exploit baseline did not really run (details.seeds.<seed>.exploit_*.valid.why): fix "
-                               "baselines/exploit_*.py so it completes under the verifier's exact invocation (PROG: "
-                               "the verifier calls `python /app/output/solution_cli.py <input_dir> <output_dir>` once "
-                               "per hidden set, and a set may hold a single case) and writes every deliverable, "
-                               "still taking the shortcut.  A crashing exploit tests nothing.")
-        if "tdm_verbatim" in out.get("blocking", []):
+        hints: list[str] = []
+        blocking = out.get("blocking", [])
+        if "thresholds_hidden" in blocking:
+            hints.append("instruction.md (or public format notes) exposes numeric pass thresholds "
+                         "(details.thresholds_leaked): remove all numeric pass lines, tolerances, and cutoffs "
+                         "from public text. Keep metric names, mathematical definitions, and scoring directions; "
+                         "numeric thresholds stay only inside tests/test_outputs.py.")
+        if "statement_no_recipe" in blocking:
+            hints.append("instruction.md contains a step-by-step solving recipe, solving advice, or library "
+                         "restriction (details.statement_no_recipe): delete the procedural recipe, hints, and "
+                         "package restrictions; state only the scientific problem, conventions, and I/O contract.")
+        if "exploit_valid" in blocking:
+            hints.append("an exploit baseline did not really run (details.seeds.<seed>.exploit_*.valid.why): fix "
+                         "baselines/exploit_*.py so it completes under the verifier's exact invocation (PROG: "
+                         "the verifier calls `python /app/output/solution_cli.py <input_dir> <output_dir>` once "
+                         "per hidden set, and a set may hold a single case) and writes every deliverable, "
+                         "still taking the shortcut.  A crashing exploit tests nothing.")
+        if "tdm_verbatim" in blocking:
             out["details"]["tdm_verbatim"] = det.get("tdm_verbatim")
-            out["fix_hint"] = ("instruction.md / data files copy a passage of the paper's licensed full text verbatim "
-                               "(over the TDM quote limit): paraphrase it in your own words or remove it.")
-        if "truth_isolation" in out.get("blocking", []):
-            out["fix_hint"] = ("tests/measure.py must execute /app/output/solution_cli.py ONLY via "
-                               "`from _metrics import run_solution, hidden_sets` (one call per hidden set dir); "
-                               "never subprocess it directly: run_solution drops privileges and locks /tests/truth.")
-        if "output_contract" in out.get("blocking", []):
+            hints.append("instruction.md / data files copy a passage of the paper's licensed full text verbatim "
+                         "(over the TDM quote limit): paraphrase it in your own words or remove it.")
+        if "truth_isolation" in blocking:
+            hints.append("tests/measure.py must execute /app/output/solution_cli.py ONLY via "
+                         "`from _metrics import run_solution, hidden_sets` (one call per hidden set dir); "
+                         "never subprocess it directly: run_solution drops privileges and locks /tests/truth.")
+        if "output_contract" in blocking:
             out["details"]["output_contract"] = det.get("output_contract")
-            out["fix_hint"] = ("instruction.md states a CSV header that differs from what the reference writes and "
-                               "tests/measure.py reads (details.output_contract: file, stated columns, reference "
-                               "columns): make the statement, the reference and the scorer agree on one format.")
-        if "author_leak" in out.get("blocking", []):
+            hints.append("instruction.md states a CSV header that differs from what the reference writes and "
+                         "tests/measure.py reads (details.output_contract: file, stated columns, reference "
+                         "columns): make the statement, the reference and the scorer agree on one format.")
+        if "author_leak" in blocking:
             out["details"]["author_leak"] = det.get("author_leak")
-            out["fix_hint"] = ("instruction.md or a public data file names the authors' repository / package / "
-                               "function (details.author_leak): describe the method scientifically instead.")
-        if "readymade" in out.get("blocking", []):
+            hints.append("instruction.md or a public data file names the authors' repository / package / "
+                         "function (details.author_leak): describe the method scientifically instead.")
+        if "readymade" in blocking:
             out["details"]["readymade"] = det.get("readymade")
-            out["fix_hint"] = ("the task depends on the paper's own published implementation (see details.readymade): "
-                               "remove that dependency / import / vendored code and implement the method in the "
-                               "reference solution, so the agent has to do the work the task tests.")
+            hints.append("the task depends on the paper's own published implementation (see details.readymade): "
+                         "remove that dependency / import / vendored code and implement the method in the "
+                         "reference solution, so the agent has to do the work the task tests.")
+        if hints:
+            out["fix_hint"] = "\n".join(hints)
         if "leak" in det:
             out["details"]["leak"] = dict(classes=det["leak"].get("classes"), findings=det["leak"].get("findings", [])[:8])
         if "seeds" in det:
@@ -1378,8 +1555,9 @@ def _teacher_policy_changed(cfg):
 
 def _surplus_students(P, it, runs):
     c = P.cfg["calib"]
-    if (calib.policy(P.cfg) != "ds4" or c.get("ds4_keep_medium", True)
-            or not c.get("ds4_student_early_stop", False)):
+    early_stop = (not c.get("ds4_keep_medium", True)) and bool(c.get("ds4_student_early_stop", False))
+    batched = c.get("ds4_student_batch_size") is not None
+    if calib.policy(P.cfg) != "ds4" or (not early_stop and not batched):
         return []
     candidates = [r for r in runs if r.get("who") == "glm" and _unstarted(r)
                   and not calib.remote_job(r, P.ledger) and not
@@ -1390,10 +1568,14 @@ def _surplus_students(P, it, runs):
     unsent = [r for r in current if r in candidates]
     if not unsent:
         return []
-    action, what, _ = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
-    if (action == "label" and isinstance(what, str) and not what.startswith("parked")
+    action, what, k = calib.ds4_plan([r for r in current if r not in unsent], P.cfg)
+    if (early_stop and action == "label" and isinstance(what, str) and not what.startswith("parked")
             and what not in calib.keep_labels(P.cfg)):
         return unsent
+    if batched:
+        allowed = k if (action == "run" and what == "glm") else 0
+        if len(unsent) > allowed:
+            return unsent[allowed:]
     return []
 
 
