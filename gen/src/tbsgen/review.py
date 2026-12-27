@@ -165,11 +165,112 @@ def _short(s, n):
     return s if len(s) <= n else s[:n] + f" …[+{len(s) - n} chars]"
 
 
+def _format_digest(trial_name: str, calls: list[tuple[str, str]], results: list[str], final_lines: list[str],
+                   max_chars: int, body_only: bool) -> str:
+    out = [f"# Trace digest of {trial_name}", "", f"{sum(1 for k, _ in calls if k == 'tool')} tool calls, "
+           f"{sum(1 for k, _ in calls if k == 'say')} assistant texts.", "", "## Steps (in order)"]
+    for k, v in calls:
+        out.append(("- [tool] " if k == "tool" else "- [assistant] ") + v.replace("\n", "\n    "))
+    out += ["", "## Last tool results (up to 30)"]
+    out += [f"- {r}".replace("\n", "\n    ") for r in results[-30:]]
+    if final_lines:
+        out += ["", "## Final result message", *final_lines]
+    txt = "\n".join(out[2:] if body_only else out) + "\n"
+    if len(txt) > max_chars:                    # keep the head (approach) and the tail (outcome)
+        txt = txt[: max_chars // 2] + "\n\n…[digest truncated]…\n\n" + txt[-max_chars // 2:]
+    return txt
+
+
+def _digest_trajectory(trial: Path, path: Path, max_chars: int, body_only: bool) -> str:
+    """Digest a Harbor ATIF trajectory.json (written by AntigravityCli / AgyOAuth and other ATIF agents)."""
+    try:
+        doc = json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return f"(unreadable {path.name} in this trial)\n"
+    calls, results, final_lines = [], [], []
+    steps = doc.get("steps") if isinstance(doc, dict) else []
+    for st in steps if isinstance(steps, list) else []:
+        if not isinstance(st, dict):
+            continue
+        if st.get("source") == "agent":
+            msg = st.get("message")
+            if isinstance(msg, str) and msg.strip():
+                calls.append(("say", _short(msg.strip(), 1500)))
+            for tc in st.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                name = tc.get("function_name") or tc.get("name") or "tool"
+                args = tc.get("arguments")
+                if isinstance(args, dict):
+                    desc = args.get("CommandLine") or args.get("command") or args.get("Path") or \
+                        args.get("file_path") or json.dumps(args, default=str)[:300]
+                else:
+                    desc = str(args or "")
+                calls.append(("tool", f"{name}: {_short(desc, 400)}"))
+        obs = st.get("observation")
+        if isinstance(obs, dict):
+            for r in obs.get("results") or []:
+                if isinstance(r, dict) and r.get("content") is not None:
+                    results.append(_short(r.get("content"), 600))
+    if isinstance(doc, dict) and doc.get("final_metrics"):
+        final_lines.append(json.dumps(doc["final_metrics"], default=str))
+    return _format_digest(trial.name, calls, results, final_lines, max_chars, body_only)
+
+
+def _digest_agy_stream(trial: Path, path: Path, max_chars: int, body_only: bool) -> str:
+    """Digest an Antigravity CLI stream-json trace (agent/antigravity-stream.jsonl)."""
+    calls, results, final_lines = [], [], []
+    seen_tools = set()
+    with path.open(errors="replace") as fh:
+        for line in fh:
+            if not line.lstrip().startswith("{"):
+                continue
+            try:
+                o = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(o, dict):
+                continue
+            su = o.get("step_update")
+            if isinstance(su, dict):
+                st = su.get("step_type")
+                idx = str(su.get("step_index") or "")
+                if st == "tool":
+                    ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    name = su.get("tool_name") or ti.get("name") or "tool"
+                    params = ti.get("parameters") or ti.get("arguments") or ""
+                    key = (idx, name, str(params)[:120])
+                    if key not in seen_tools:
+                        seen_tools.add(key)
+                        calls.append(("tool", f"{name}: {_short(params, 400)}"))
+                    if ti.get("output") or ti.get("result"):
+                        results.append(_short(ti.get("output") or ti.get("result"), 600))
+                elif st == "agent_response":
+                    txt = su.get("text") or su.get("message") or su.get("content")
+                    if isinstance(txt, str) and txt.strip():
+                        calls.append(("say", _short(txt.strip(), 1500)))
+                continue
+            ev = o.get("event") or o.get("type")
+            if ev in ("result", "done", "complete", "completed", "final", "error"):
+                final_lines.append(
+                    f"event={ev} status={o.get('status')} is_error={o.get('is_error')} "
+                    f"{_short(o.get('result') or o.get('message') or o.get('error'), 2000)}"
+                )
+    return _format_digest(trial.name, calls, results, final_lines, max_chars, body_only)
+
+
 def trace_digest(trial: Path, max_chars: int = 150_000, *, body_only: bool = False) -> str:
-    """Readable digest of a Claude Code stream-json trace (agent/claude-code.txt): every tool call (truncated),
-    every assistant text, the last tool results, and the final result message."""
+    """Readable digest of an agent trace (Claude Code `agent/claude-code.txt`, Harbor ATIF
+    `agent/trajectory.json`, or Antigravity CLI `agent/antigravity-stream.jsonl`): every tool call (truncated),
+    assistant text, last tool results, and final result message."""
     f = trial / "agent" / "claude-code.txt"
     if not f.exists():
+        traj = trial / "agent" / "trajectory.json"
+        if traj.exists():
+            return _digest_trajectory(trial, traj, max_chars, body_only)
+        agy = trial / "agent" / "antigravity-stream.jsonl"
+        if agy.exists():
+            return _digest_agy_stream(trial, agy, max_chars, body_only)
         return "(no agent/claude-code.txt in this trial)\n"
     calls, results, final = [], [], None
     seen = set()

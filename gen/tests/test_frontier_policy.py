@@ -300,17 +300,25 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     res_tool = calib.classify_trial(t_tool, "google/gemini-4-neon-xhigh")
     assert res_tool["outcome"] == "fail" and res_tool["api_status"] is None
 
-    # Explicit stderr quota failure & official agy >= 1.2.6 AGY_ERROR marker -> infra
-    t_err = _mk_trial("stderr_quota", err_txt="Error: HTTP 429 RESOURCE_EXHAUSTED: quota exceeded\n")
-    res_err = calib.classify_trial(t_err, "google/gemini-4-neon-xhigh")
-    assert res_err["outcome"] == "infra" and res_err["quota"] is True and res_err["api_status"] == 429
-
+    # Official agy >= 1.2.6 AGY_ERROR markers (including >8KB long payload without truncation!) -> infra
     t_agy_marker = _mk_trial(
         "stderr_agy_marker",
         err_txt='AGY_ERROR: {"short_error":"upstream unavailable","status":"UNAVAILABLE","retryable":true}\n',
     )
     res_agy_marker = calib.classify_trial(t_agy_marker, "google/gemini-4-neon-xhigh")
     assert res_agy_marker["outcome"] == "infra" and res_agy_marker["api_status"] == 503
+
+    t_agy_long = _mk_trial(
+        "stderr_agy_long_payload",
+        err_txt='AGY_ERROR: ' + json.dumps({"status": 503, "detail": "x" * 9000}) + "\n",
+    )
+    res_agy_long = calib.classify_trial(t_agy_long, "google/gemini-4-neon-xhigh")
+    assert res_agy_long["outcome"] == "infra" and res_agy_long["api_status"] == 503
+
+    # Any 5xx structured status (e.g. 501, 507) -> infra
+    for sc in (501, 507):
+        t_5xx = _mk_trial(f"agy_5xx_{sc}", err_txt=f'AGY_ERROR: {{"status": {sc}}}\n')
+        assert calib.classify_trial(t_5xx, "google/gemini-4-neon-xhigh")["outcome"] == "infra"
 
     # Round 2 P0-2 case 1: nested numeric status (not `code`) -> infra
     t_num_status = _mk_trial("nested_num_status", events=[{"event": "error", "error": {"status": 503}}])
@@ -377,7 +385,7 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     ])
     assert calib.classify_trial(t_prose_503, "google/gemini-4-neon-xhigh")["outcome"] == "fail"
 
-    # Round 3 P1-1 & Round 4 P1-1: negated / INFO / bracketed DEBUG stderr -> real fail, NOT infra
+    # Unstructured stderr prose (without AGY_ERROR or Harbor exception_info) NEVER triggers false infra
     for idx, line in enumerate([
         "INFO: no RATE_LIMIT_EXCEEDED errors\n",
         "INFO: no HTTP 429 errors\n",
@@ -386,8 +394,9 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
         "no RPC error: UNAVAILABLE\n",
         "no invalid_grant errors\n",
         "[DEBUG] HTTP 429 retry test\n",
-        "Error: no HTTP 429 errors\n",
-        "Error: no invalid_grant errors\n",
+        "RPC Error: not UNAVAILABLE\n",
+        "Error: no RPC error: RESOURCE_EXHAUSTED\n",
+        "Error: no HTTP status 429\n",
     ]):
         t_neg = _mk_trial(f"neg_err_{idx}", err_txt=line)
         r_neg = calib.classify_trial(t_neg, "google/gemini-4-neon-xhigh")
@@ -409,14 +418,33 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     r_nc = calib.classify_trial(t_named_code, "google/gemini-4-neon-xhigh")
     assert r_nc["outcome"] == "infra" and r_nc["api_status"] == 429
 
-    # Round 4 P0-2: unrelated negated phrase on the same error line MUST NOT discard affirmative HTTP 503
-    for idx, line in enumerate([
-        "Error: HTTP 503, not rate limited\n",
-        "Error: HTTP 503 after 0 HTTP retries\n",
-    ]):
-        t_aff = _mk_trial(f"aff_err_{idx}", err_txt=line)
-        r_aff = calib.classify_trial(t_aff, "google/gemini-4-neon-xhigh")
-        assert r_aff["outcome"] == "infra" and r_aff["api_status"] == 503
+    # Round 5 P1-2: review.trace_digest digests Neon trajectory.json and antigravity-stream.jsonl
+    t_stream = tmp_path / "neon_stream_digest"
+    (t_stream / "agent").mkdir(parents=True)
+    (t_stream / "agent" / "antigravity-stream.jsonl").write_text("\n".join([
+        json.dumps({"event": "step_update", "step_update": {
+            "step_index": "1", "step_type": "tool", "tool_name": "run_command",
+            "tool_info": {"name": "run_command", "parameters": "{'CommandLine': 'pytest -q'}"},
+        }}),
+        json.dumps({"event": "step_update", "step_update": {
+            "step_index": "2", "step_type": "agent_response", "text": "Inspecting hidden video frames.",
+        }}),
+    ]) + "\n")
+    dig_stream = review.trace_digest(t_stream)
+    assert "run_command" in dig_stream and "Inspecting hidden video frames." in dig_stream
+    assert "no agent/claude-code.txt" not in dig_stream
+
+    t_traj = tmp_path / "neon_traj_digest"
+    (t_traj / "agent").mkdir(parents=True)
+    (t_traj / "agent" / "trajectory.json").write_text(json.dumps({
+        "steps": [
+            {"source": "agent", "message": "Checking calibration residuals",
+             "tool_calls": [{"function_name": "run_command", "arguments": {"CommandLine": "python3 solve.py"}}],
+             "observation": {"results": [{"content": "blink_f1=0.72"}]}},
+        ],
+    }))
+    dig_traj = review.trace_digest(t_traj)
+    assert "Checking calibration residuals" in dig_traj and "python3 solve.py" in dig_traj and "blink_f1=0.72" in dig_traj
 
 
 def test_round3_n_attempts_frozen_seq_adoption_and_epoch_exactness(tmp_path):
