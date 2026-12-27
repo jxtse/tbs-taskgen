@@ -426,6 +426,11 @@ DEFAULTS: dict[str, Any] = {
         "image_lint_contract": False,
         # Try one Dockerfile lint repair to rescue an S6I item after its S5G re-authoring jobs are exhausted.
         "dockerfile_lint_repair": False,
+        # S5G difficulty_design_invalid single-call fallback repair before triggering a full S5G re-author.
+        "difficulty_design_repair": False,
+        # S6I image build / offline_imports / verifier_floor / lint lightweight in-place Dockerfile repair
+        # before discarding a finished S5G job and re-authoring from scratch.
+        "dockerfile_build_repair": False,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup
@@ -494,6 +499,10 @@ DEFAULTS: dict[str, Any] = {
         # when ref_worst == 0 on a non-separating metric whose naive baseline is clearly worse (above noise_floor_abs),
         # give real headroom halfway to naive instead of locking the threshold at 1e-9 floating-point noise
         "zero_ref_naive_headroom": True,
+        # near-zero / clamped-floor reference (0 < ref_worst <= near_zero_ref_headroom_max, e.g. measure.py floors
+        # relerr at 1e-6) on a non-separating <= non-resource metric whose naive baseline is orders of magnitude worse
+        # (>= max(100*ref, 1e-3)): widen from ref*(1+loose_margin) to geometric midpoint toward naive (0 disables).
+        "near_zero_ref_headroom_max": 1e-4,
         "resource_loose_margin": 2.0,       # non-separating resource metrics (runtime/memory, spec.is_resource_metric):
                                             # ref x3 -- run-to-run timing noise (e2e-prod-20261109: 0.58 s -> 0.93 s)
         "timing_budget_sec": 300,           # extra verifier seconds for those repeats (added to the task's verifier
@@ -677,6 +686,9 @@ DEFAULTS: dict[str, Any] = {
         "frontier_expand_on_three": True,
         "frontier_expand_runs": 8,
         "frontier_early_stop": True,
+        # When True (and difficulty.harden=true with rounds left), a frontier item labelled neon_easy or opus_easy
+        # enters a hardening round (S5G with previous_version + passing solver feedback) instead of dropping at once.
+        "frontier_harden_easy": False,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
@@ -895,9 +907,12 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         bs = calib.get(key)
         if bs is not None and (type(bs) is not int or bs < 1):
             raise ValueError(f"calib.{key} must be a positive integer or None")
-    for key in ("frontier_expand_on_three", "frontier_early_stop", "neon_available"):
+    for key in ("frontier_expand_on_three", "frontier_early_stop", "frontier_harden_easy", "neon_available"):
         if type(calib[key]) is not bool:
             raise ValueError(f"calib.{key} must be a boolean")
+    nz_max = cfg["thresholds"].get("near_zero_ref_headroom_max", 0.0)
+    if isinstance(nz_max, bool) or not isinstance(nz_max, (int, float)) or nz_max < 0:
+        raise ValueError("thresholds.near_zero_ref_headroom_max must be a non-negative number")
     exp_n = calib["frontier_expand_runs"]
     if type(exp_n) is not int or exp_n < 6 or exp_n % 2 != 0:
         raise ValueError("calib.frontier_expand_runs must be an even integer >= 6")

@@ -1864,7 +1864,9 @@ def _s9_ds4(P, it, runs, pending):
     pol = calib.policy(P.cfg)
     act, what, k = calib.wave_plan(_package_runs(it, runs), P.cfg)
     if it.state.get("harden_pending"):
-        # wave policies have no hardening / variant loop: a stale pending start from another policy is cleared
+        if _frontier_pending_harden_valid(P.cfg, it):
+            return start_hardening(P, it)
+        # wave policies without a matching frontier hardening transaction clear stale pending starts from other policies
         it.state.pop("harden_pending", None)
         it.state.pop("harden_kind", None)
         it.save()
@@ -1958,6 +1960,8 @@ def _s9_label(P, it, what):
             pass
         _write_calib_summary(P, it, runs, what)
         if what not in calib.keep_labels(P.cfg) and not what.startswith("parked"):
+            if difficulty.frontier_should_harden(P.cfg, it, what, runs):
+                return start_hardening(P, it, trigger_who=("neon" if what == "neon_easy" else "teacher"))
             it.state["calib_label"] = what
             it.save()
             return _finish_unkept_label(P, it, what)     # wave policies: unkept drops bypass review overrides
@@ -3849,14 +3853,24 @@ def _difficulty_summary(it) -> dict | None:
                 variant_exhausted=bool(it.state.get("variant_exhausted")))
 
 
-def _first_student_pass(runs: list[dict], cfg: dict) -> dict | None:
+def _first_student_pass(runs: list[dict], cfg: dict, who: str | None = None) -> dict | None:
     real = difficulty.decisive(runs, cfg) or []
+    if who is not None:
+        return next((r for r in real if r["who"] == who and r["outcome"] == "pass"), None)
+    if calib.policy(cfg) == "frontier":
+        return (next((r for r in real if r["who"] == "neon" and r["outcome"] == "pass"), None)
+                or next((r for r in real if r["who"] == "teacher" and r["outcome"] == "pass"), None))
     return next((r for r in real if r["who"] == "glm" and r["outcome"] == "pass"), None)
 
 
-def _last_student_pass(runs: list[dict], cfg: dict) -> dict | None:
+def _last_student_pass(runs: list[dict], cfg: dict, who: str | None = None) -> dict | None:
     """The last decisive student pass (an S9b variant round: the run that made the version easy)."""
     real = difficulty.decisive(runs, cfg) or []
+    if who is not None:
+        return next((r for r in reversed(real) if r["who"] == who and r["outcome"] == "pass"), None)
+    if calib.policy(cfg) == "frontier":
+        return (next((r for r in reversed(real) if r["who"] == "neon" and r["outcome"] == "pass"), None)
+                or next((r for r in reversed(real) if r["who"] == "teacher" and r["outcome"] == "pass"), None))
     return next((r for r in reversed(real) if r["who"] == "glm" and r["outcome"] == "pass"), None)
 
 
@@ -3874,7 +3888,7 @@ def _s5g_base(it, k: int) -> dict:
                 jobs=_jobs_used(it, "S5G"))
 
 
-def start_hardening(P, it, operator: str | None = None, kind: str = "harden"):
+def start_hardening(P, it, operator: str | None = None, kind: str = "harden", trigger_who: str | None = None):
     """Send the current version back to S5G for a hardening round (kind="harden": the student solved it on its
     first attempt; kind="variant": S9b, the student passed both decisive runs and the item was labelled easy).
     Crash-safe and idempotent: the round number, the kind, the trigger and the epoch are persisted
@@ -3888,8 +3902,10 @@ def start_hardening(P, it, operator: str | None = None, kind: str = "harden"):
     pend = st.get("harden_pending")
     if not pend:
         runs = read_json(it.p("calib", "runs.json"), []) or []
+        trig_runs = calib.current_runs(_package_runs(it, runs), P.cfg) if calib.is_wave_policy(P.cfg) else runs
         # a variant round feeds the author the decisive run that solved it; a hardening round its first attempt
-        trig = _last_student_pass(runs, P.cfg) if kind == difficulty.KIND_VARIANT else _first_student_pass(runs, P.cfg)
+        trig = (_last_student_pass(trig_runs, P.cfg, who=trigger_who) if kind == difficulty.KIND_VARIANT
+                else _first_student_pass(trig_runs, P.cfg, who=trigger_who))
         if trig is None:
             raise ValueError("hardening needs a passing student run in the current calibration")
         k = int(st.get("harden_round", 0)) + 1
@@ -3897,7 +3913,8 @@ def start_hardening(P, it, operator: str | None = None, kind: str = "harden"):
         rd = it.p("harden", f"round-{k}")
         rd.mkdir(parents=True, exist_ok=True)
         write_json(rd / "feedback.json", difficulty.feedback(trig, th))
-        pend = dict(round=k, kind=kind, trigger=trig["job_name"], epoch=int(st.get("calib_epoch", 0)),
+        pend = dict(round=k, kind=kind, policy=calib.policy(P.cfg), manual=bool(operator),
+                    trigger=trig["job_name"], epoch=int(st.get("calib_epoch", 0)),
                     operator=operator, from_stage=st.get("stage"), from_status=st.get("status"),
                     base=_s5g_base(it, k), ts=time.time())
         st["harden_pending"] = pend
@@ -3930,8 +3947,9 @@ def start_hardening(P, it, operator: str | None = None, kind: str = "harden"):
         if it.p(f).is_file():
             it.p(f).unlink()
     for key in ("thresholds_locked", "repair_rounds", "back_to_spec", "ref_rewrite", "avoid_mid_drop", "regen_6a",
-                "s6a_feedback", "repair_from", "calib_label", "rescore_pending", "post_revision",
-                "post_regate", "difficulty_reauthored", "harden_built", "harden_pending"):
+                "s6a_feedback", "repair_from", "calib_label", "calib_counts", "rescore_pending", "post_revision",
+                "post_regate", "difficulty_reauthored", "harden_built", "harden_pending",
+                "image_retry_used", "dockerfile_lint_repaired", "dockerfile_build_repaired"):
         st.pop(key, None)
     st.setdefault("attempts", {}).pop("S7", None)
     st["gates_attempt"] = None
@@ -3971,15 +3989,29 @@ def _review_of_version(it) -> list[dict]:
     return [r for r in runs if int(r.get("n") or 0) > int(prev)]
 
 
+def _frontier_pending_harden_valid(cfg: dict, it) -> bool:
+    """True iff `it.state['harden_pending']` belongs to the frontier policy (either automatic frontier_harden_easy
+    or an already-started manual `harden_cmd` transaction under frontier, so a withdrawn release is never stranded)."""
+    if calib.policy(cfg) != "frontier":
+        return False
+    pend = it.state.get("harden_pending")
+    if not isinstance(pend, dict) or pend.get("policy") != "frontier":
+        return False
+    if (pend.get("kind") or difficulty.KIND_HARDEN) != difficulty.KIND_HARDEN:
+        return False
+    return difficulty.frontier_harden_enabled(cfg, it) or bool(pend.get("manual"))
+
+
 def harden_needs_step(it, cfg=None) -> bool:
     """An unfinished hardening / S9b variant transaction (start or revert) that must be completed whatever the
     item's status.  Same eligibility as harden_revert (a version that never reached S9: no review runs of it).
-    Wave policies (ds4 / frontier) have no hardening / S9b loop: a leftover pending start is cleared by S9, not stepped here."""
+    Wave policies without matching frontier hardening clear leftover sequential pending starts in S9."""
     st = it.state
     if _remote_parked(it):
         return False
     if cfg is not None and calib.is_wave_policy(cfg) and st.get("harden_pending"):
-        return bool(st.get("harden_running") or st.get("harden_started"))
+        if not _frontier_pending_harden_valid(cfg, it):
+            return bool(st.get("harden_running") or st.get("harden_started"))
     if st.get("harden_pending") or st.get("harden_revert_pending"):
         return True
     if st.get("stage") == "S6I" and st.get("reason") == "parked:infra":
@@ -3994,7 +4026,7 @@ def harden_step(P, it) -> None:
         it.load()
         if it.state.get("harden_pending"):
             start_hardening(P, it)
-        elif harden_needs_step(it):
+        elif harden_needs_step(it, P.cfg):
             harden_revert(P, it, locked=True)
 
 
@@ -4048,6 +4080,23 @@ def harden_revert(P, it, locked: bool = False) -> bool:
         pend["failed_archived"] = True
         it.save()
     _move_records(it.p("calib", f"epoch-{pend['prev_epoch']}"), it.p("calib"))
+    # Re-bind restored calibration records from prev_epoch to the active calib_epoch (kept monotonic so archive
+    # directories never collide) so wave/frontier _package_runs recognizes them without re-running S9.
+    restored_runs = read_json(it.p("calib", "runs.json"), None)
+    if isinstance(restored_runs, list):
+        cur_epoch = int(st.get("calib_epoch", 0))
+        changed = False
+        for r in restored_runs:
+            if not isinstance(r, dict):
+                continue
+            if r.get("epoch") == pend["prev_epoch"]:
+                r["epoch"] = cur_epoch
+                changed = True
+            if r.get("rescored_epoch") == pend["prev_epoch"]:
+                r["rescored_epoch"] = cur_epoch
+                changed = True
+        if changed:
+            write_json(it.p("calib", "runs.json"), restored_runs, pool_index=it.pool_index)
     for p in it.p("calib").glob("prepare*.json"):
         p.unlink()                                       # a prepared sandbox copy may be of the hardened version
     for key in ("harden_active", "calib_label", "thresholds_locked", "repair_from", "rescore_pending", "harden_base",
@@ -4197,11 +4246,15 @@ def harden_cmd(P, it, reason: str) -> dict:
         runs = read_json(it.p("calib", "runs.json"), []) or []
         if any(r.get("outcome") is None for r in runs):
             raise ValueError("harden: a calibration run is still pending")
+        rev_runs = read_json(it.p("review", "runs.json"), []) or []
+        if any(r.get("outcome") is None for r in rev_runs):
+            raise ValueError("harden: a review run is still pending")
         if st.get("rescore_pending") or st.get("thresholds_locked") or st.get("review_revision_pending"):
             raise ValueError("harden: finish the pending re-score / revision / regate first")
         # a reviewed item is fine: start_hardening records prev_review_round, the new version gets a fresh review
         # round at its label (review.next_round) and a failed build reverts to the reviewed version (as S9b does)
-        if _first_student_pass(runs, P.cfg) is None:
+        trig_runs = calib.current_runs(_package_runs(it, runs), P.cfg) if calib.is_wave_policy(P.cfg) else runs
+        if _first_student_pass(trig_runs, P.cfg) is None:
             raise ValueError("harden: no passing student run in the current calibration")
         start_hardening(P, it, operator=reason)
     return dict(item=it.item_id, stage=it.state["stage"], round=it.state.get("harden_round"))

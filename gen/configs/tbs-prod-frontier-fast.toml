@@ -20,14 +20,24 @@ hidden_ref_cache = true
 skip_advisory_on_blocking_fail = true
 
 [code]
+authoring_timeout_s = 12600
 spec_repair = true
+difficulty_design_repair = true
 stop_hook = true
 context_hygiene = true
 image_lint_contract = true
 dockerfile_lint_repair = true
+dockerfile_build_repair = true
 
 [gen]
 deterministic_s6c = true
+
+[thresholds]
+near_zero_ref_headroom_max = 1e-4
+
+[difficulty]
+harden = true
+harden_max_rounds = 1
 
 [calib]
 policy = "frontier"
@@ -48,6 +58,7 @@ frontier_opus_batch_size = 2
 frontier_expand_on_three = true
 frontier_expand_runs = 8
 frontier_early_stop = true
+frontier_harden_easy = true
 
 [review]
 dedup_pass_student_traces = true
