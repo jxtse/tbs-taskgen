@@ -1374,7 +1374,7 @@ def slot_lock(P, who: str | None = None):
     with open(p, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
-            with pools.hold(P, ("S9:glm", "S9:teacher", "S9R")):
+            with pools.hold(P, ("S9:glm", "S9:neon", "S9:teacher", "S9R")):
                 yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
@@ -1465,9 +1465,11 @@ def _s9(P, it):
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
         if rec.get("outcome") is None and rec.get("state") in ("intent", "reserved"):
-            reconcile_teacher = (rec.get("who") == "teacher" and _teacher_policy_changed(P.cfg)
-                                 and calib.job_started(rec))
-            if not c.get("allow_submit") and not rec.get("launch_attempted") and not reconcile_teacher:
+            reconcile_started = (
+                (rec.get("who") == "teacher" and _teacher_policy_changed(P.cfg))
+                or (rec.get("who") in ("neon", "teacher") and calib.policy(P.cfg) == "frontier")
+            ) and calib.job_started(rec)
+            if not c.get("allow_submit") and not rec.get("launch_attempted") and not reconcile_started:
                 return it.finish("waiting", f"calib {rec['job_name']} in state {rec['state']}; submit disabled")
             started = calib.launch_evidence(c, rec)
             if started is None:
@@ -1572,32 +1574,23 @@ def _surplus_students(P, it, runs):
     c = P.cfg["calib"]
     pol = calib.policy(P.cfg)
     if pol == "frontier":
-        early_stop = bool(c.get("frontier_early_stop", True))
-        batched = (c.get("frontier_neon_batch_size") is not None or c.get("frontier_opus_batch_size") is not None)
-        if not early_stop and not batched:
-            return []
         candidates = [r for r in runs if r.get("who") in ("neon", "teacher") and _unstarted(r)
                       and not calib.remote_job(r, P.ledger) and not
                       (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
         if not candidates:
             return []
         current = calib.current_runs(_package_runs(it, runs), P.cfg)
+        # Any unstarted frontier intent that is no longer current (wrong model/agent/effort/package/policy) is surplus.
+        obsolete = [r for r in candidates if r not in current]
         unsent = [r for r in current if r in candidates]
         if not unsent:
-            return []
+            return obsolete
         action, what, k = calib.frontier_plan([r for r in current if r not in unsent], P.cfg)
-        if (early_stop and action == "label" and isinstance(what, str) and not what.startswith("parked")
-                and what not in calib.keep_labels(P.cfg)):
-            return unsent
-        drop = []
-        for r_who, b_key in (("neon", "frontier_neon_batch_size"), ("teacher", "frontier_opus_batch_size")):
-            if c.get(b_key) is None:
-                continue
-            role_unsent = [r for r in unsent if r.get("who") == r_who]
-            allowed = k if (action == "run" and what == r_who) else 0
-            if len(role_unsent) > allowed:
-                drop.extend(role_unsent[allowed:])
-        return drop
+        keep_ids = set()
+        if action == "run" and k > 0:
+            matching = [r for r in unsent if r.get("who") == what]
+            keep_ids = {r.get("job_name") for r in matching[:k]}
+        return obsolete + [r for r in unsent if r.get("job_name") not in keep_ids]
     early_stop = (not c.get("ds4_keep_medium", True)) and bool(c.get("ds4_student_early_stop", False))
     batched = c.get("ds4_student_batch_size") is not None
     if pol != "ds4" or (not early_stop and not batched):
@@ -1720,10 +1713,28 @@ def _ds4_ineligible_label(P, it) -> str | None:
     if decisive:
         # Decisive current-package plan (kept OR parked:*) takes precedence over any older stored label.
         return what if (what and not what.startswith("parked") and what not in keep) else None
+    if pol == "frontier":
+        # Never drop an S9R item on an obsolete non-frontier stored label (e.g. ds4 medium); _frontier_needs_recalib
+        # routes it back to S9 for fresh frontier verification instead.
+        return None
     eff = calib.effective_label(P.cfg, it.state)
     if eff and not eff.startswith("parked") and eff not in keep:
         return eff
     return None
+
+
+def _frontier_needs_recalib(P, it) -> bool:
+    """True when calib.policy = 'frontier' and an item at S9R lacks decisive current-package frontier evidence
+    (e.g. switched from ds4/sequential or verifier identity changed), so S9R must return it to S9."""
+    if calib.policy(P.cfg) != "frontier":
+        return False
+    decisive, _ = _ds4_plan_decision(P, it)
+    return not decisive
+
+
+def _started_frontier_intents(runs):
+    return [r for r in runs if r.get("who") in ("neon", "teacher") and r.get("outcome") is None
+            and r.get("state") in ("intent", "reserved") and calib.job_started(r)]
 
 
 def _surplus_teachers(P, it, runs):
@@ -1859,7 +1870,8 @@ def _s9_ds4(P, it, runs, pending):
             if launched:
                 it.state["status"] = "waiting"
                 it.save()
-                P.store.event("calib_ds4_launched", item=it.item_id, who=what, n=launched, wave=wave)
+                ev_name = "calib_frontier_launched" if pol == "frontier" else "calib_ds4_launched"
+                P.store.event(ev_name, item=it.item_id, who=what, n=launched, wave=wave, policy=pol)
     runs = read_json(it.p("calib", "runs.json"), []) or []
     pend = [r for r in runs if r.get("outcome") is None]
     if pend:
@@ -2062,13 +2074,16 @@ def manual_launch(P, it, job, attempt):
                 raise ValueError(drain_err)
             _cancel_surplus_teachers(P, it, runs)
             _cancel_surplus_students(P, it, runs)
-        elif _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it):
+        elif _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it):
             for r in runs:
                 if _unstarted(r) and not calib.remote_job(r, P.ledger) and not (
                         r.get("launch_permit") and not Path(r["launch_permit"]).exists()):
                     calib.bind_reservation(r, P.ledger)
                     _cancel_probe_job(P, it, r, _save_review, kind="cancelled_unstarted")
-            raise ValueError("item is ineligible for review under ds4 hard-only policy")
+            pol = calib.policy(P.cfg)
+            if _frontier_needs_recalib(P, it):
+                raise ValueError("item requires current frontier calibration before review")
+            raise ValueError(f"item is ineligible for review under {pol} policy")
         rec = next((r for r in runs if r.get("job_name") == job), runs[-1] if runs else {})
         if (rec.get("job_name") != job or rec.get("attempt", rec.get("n")) != attempt
                 or rec.get("outcome") is not None or rec.get("state") not in ("intent", "reserved")
@@ -2675,9 +2690,11 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     if (P is not None and stage == "S9" and not cfg["calib"].get("allow_submit")
             and ((_teacher_policy_changed(cfg)
                   and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs) or _surplus_students(P, it, runs)))
-                 or (calib.policy(cfg) == "frontier" and _surplus_students(P, it, runs)))):
+                 or (calib.policy(cfg) == "frontier"
+                     and (_started_frontier_intents(runs) or _surplus_students(P, it, runs))))):
         return True
-    if P is not None and stage == "S9R" and (_ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)):
+    if P is not None and stage == "S9R" and (
+            _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it)):
         pending_r = [r for r in runs if r.get("outcome") is None]
         if not any(calib.remote_job(r, P.ledger) for r in pending_r):
             return True
@@ -2688,8 +2705,9 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
                 or calib.policy(cfg) == "frontier"):
             act, who, _ = calib.wave_plan(_package_runs(it, runs), cfg)
             pending = [r for r in runs if r.get("outcome") is None]
-            if not pending and act == "label" and isinstance(who, str) and not who.startswith("parked") and who not in calib.keep_labels(cfg):
-                return True
+            if not pending and act == "label" and isinstance(who, str):
+                if calib.policy(cfg) == "frontier" or (not who.startswith("parked") and who not in calib.keep_labels(cfg)):
+                    return True
             if _wave_early_stop_active(cfg) and act == "label" and _s9_early_drop_ready(cfg, who, pending, P.ledger):
                 return True
         return False
@@ -2719,7 +2737,8 @@ def paused_jobs(P, it):
     if any(calib.pending_launcher(r, P.ledger, include_attempted=True) for r in runs):
         return True
     return (stage == "S9" and not P.cfg["calib"].get("allow_submit")
-            and bool(_surplus_students(P, it, runs)))
+            and (bool(_surplus_students(P, it, runs))
+                 or (calib.policy(P.cfg) == "frontier" and bool(_started_frontier_intents(runs)))))
 
 
 def poll_calibration(P, it):
@@ -2731,10 +2750,61 @@ def poll_calibration(P, it):
         if stage not in ("S9", "S9R") or not (it.state["status"] in ("waiting", "paused") or _remote_parked(it)):
             return None
         runs = _job_runs(P.cfg, it, stage)
-        if (stage == "S9" and it.state["status"] in ("waiting", "paused") and not P.cfg["calib"].get("allow_submit")
-                and _teacher_policy_changed(P.cfg)):
-            return _poll_frozen_teachers(P, it, runs)
+        if stage == "S9" and it.state["status"] in ("waiting", "paused") and not P.cfg["calib"].get("allow_submit"):
+            if _teacher_policy_changed(P.cfg):
+                return _poll_frozen_teachers(P, it, runs)
+            if calib.policy(P.cfg) == "frontier":
+                return _poll_frozen_frontier(P, it, runs)
         return _poll_job_runs(P, it, stage, runs)
+
+
+def _poll_frozen_frontier(P, it, runs):
+    """Reconcile frontier S9 items while allow_submit=false: cancel surplus/unavailable intents, adopt started local
+    intents, ingest finished runs, and finalize terminal labels/parks without starting new jobs."""
+    result = None
+    error = None
+    for rec in _surplus_students(P, it, runs):
+        try:
+            calib.bind_reservation(rec, P.ledger)
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    for rec in _started_frontier_intents(runs):
+        try:
+            calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    cur_runs = _job_runs(P.cfg, it, "S9")
+    result = _poll_job_runs(P, it, "S9", cur_runs) or result
+    it.load()
+    cur_runs = _job_runs(P.cfg, it, "S9")
+    for rec in _surplus_students(P, it, cur_runs):
+        try:
+            calib.bind_reservation(rec, P.ledger)
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    it.load()
+    cur_runs = _job_runs(P.cfg, it, "S9")
+    if (it.state.get("status") == "waiting" and not it.state.get("probe_migration_job_stage")
+            and not it.state.get("pending_job_finish")
+            and not any(r.get("outcome") is None for r in cur_runs)):
+        act, what, _ = calib.frontier_plan(_package_runs(it, cur_runs), P.cfg)
+        if act == "label" and isinstance(what, str):
+            _s9_label(P, it, what)
+            action_name = ("parked" if what.startswith("parked")
+                           else ("kept" if what in calib.keep_labels(P.cfg) else "dropped"))
+            result = dict(item=it.item_id, action=action_name)
+    return error or result
 
 
 def _poll_frozen_teachers(P, it, runs):
@@ -3010,7 +3080,8 @@ def _s9r(P, it):
     review_disabled = not rv.get("enabled")
     ineligible_ds4 = _ds4_ineligible_label(P, it)
     parked_ds4 = None if ineligible_ds4 else _ds4_parked_unreviewable(P, it)
-    stop_s9r_ds4 = ineligible_ds4 or parked_ds4
+    recalib_frontier = False if (ineligible_ds4 or parked_ds4) else _frontier_needs_recalib(P, it)
+    stop_s9r_ds4 = ineligible_ds4 or parked_ds4 or recalib_frontier
     for rec in runs:                                     # reconcile interrupted submissions / dead launches
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
@@ -3070,18 +3141,28 @@ def _s9r(P, it):
             return it.finish("parked", f"remote_unknown: {rec['job_name']}")
     all_rnd = [r for r in read_json(it.p("review", "runs.json"), []) if r.get("n") == rnd]
     pending = [r for r in all_rnd if r.get("outcome") is None]
+    pol = calib.policy(P.cfg)
     if ineligible_ds4:
         if any(calib.remote_job(r, P.ledger) for r in pending):
-            return it.finish("waiting", f"awaiting remote review run before ds4 drop ({ineligible_ds4})")
+            return it.finish("waiting", f"awaiting remote review run before {pol} drop ({ineligible_ds4})")
         it.state["calib_label"] = ineligible_ds4
         it.save()
         return _finish_unkept_label(P, it, ineligible_ds4)
     if parked_ds4:
         if any(calib.remote_job(r, P.ledger) for r in pending):
-            return it.finish("waiting", f"awaiting remote review run before ds4 park ({parked_ds4})")
+            return it.finish("waiting", f"awaiting remote review run before {pol} park ({parked_ds4})")
         it.state["calib_label"] = parked_ds4
         it.save()
         return finish_job_stage(P, it, "parked", parked_ds4)
+    if recalib_frontier:
+        if any(calib.remote_job(r, P.ledger) for r in pending):
+            return it.finish("waiting", "awaiting remote review run before returning to S9 (frontier)")
+        if pending:
+            _abandon_runs(P, it, "active")
+            all_rnd = [r for r in read_json(it.p("review", "runs.json"), []) if r.get("n") == rnd]
+            if any(r.get("outcome") is None for r in all_rnd):
+                return it.finish("waiting", "awaiting local review launcher termination before returning to S9 (frontier)")
+        return _return_to_calibration(P, it)
     decisive_ds4, plan_lbl = _ds4_plan_decision(P, it)
     if decisive_ds4 and plan_lbl and plan_lbl != it.state.get("calib_label") and (
             plan_lbl in calib.keep_labels(P.cfg) or plan_lbl.startswith("parked")):
@@ -3752,11 +3833,11 @@ def _review_of_version(it) -> list[dict]:
 def harden_needs_step(it, cfg=None) -> bool:
     """An unfinished hardening / S9b variant transaction (start or revert) that must be completed whatever the
     item's status.  Same eligibility as harden_revert (a version that never reached S9: no review runs of it).
-    calib.policy ds4 has no hardening / S9b loop: a leftover pending start is cleared by S9, not stepped here."""
+    Wave policies (ds4 / frontier) have no hardening / S9b loop: a leftover pending start is cleared by S9, not stepped here."""
     st = it.state
     if _remote_parked(it):
         return False
-    if cfg is not None and calib.policy(cfg) == "ds4" and st.get("harden_pending"):
+    if cfg is not None and calib.is_wave_policy(cfg) and st.get("harden_pending"):
         return bool(st.get("harden_running") or st.get("harden_started"))
     if st.get("harden_pending") or st.get("harden_revert_pending"):
         return True

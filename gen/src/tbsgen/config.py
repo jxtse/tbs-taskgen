@@ -924,6 +924,13 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         for route, pool in concurrency["routes"].items():
             if not isinstance(pool, str) or pool not in concurrency["pools"]:
                 raise ValueError(f"concurrency route {route} names unknown pool {pool!r}")
+        if (calib.get("policy") == "frontier"
+                and "neon" in norm_order and calib["frontier_neon_runs"] > 0
+                and pools.pool_of(cfg, "S9:neon") is None):
+            raise ValueError(
+                "calib.policy = 'frontier' with active neon stage requires an explicit [concurrency.routes] "
+                "mapping for 'S9:neon' (or 'S9'/'default') when [concurrency] is enabled"
+            )
     validate_package_limits(cfg)
     return cfg
 

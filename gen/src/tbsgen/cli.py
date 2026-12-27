@@ -24,7 +24,7 @@
                                                                  teacher) and S9R (launch the review, route verdict)
   tbsgen review build --run DIR --item ID [--round K] [--out DIR] build the S9R review task of an item (no launch;
                                                                  for replays / manual runs)
-  tbsgen calib prepare --run DIR --item ID [--who glm|teacher]   run calib.prepare_command for one item (retries a
+  tbsgen calib prepare --run DIR --item ID [--who glm|teacher|neon] run calib.prepare_command for one item (retries a
                                                                  failed preparation)
   tbsgen ping    --run DIR --calls N                             real teacher-model connectivity check (needs budget)
   tbsgen harbor-local --run DIR [--item ID]                       local Harbor oracle+nop on packaged items

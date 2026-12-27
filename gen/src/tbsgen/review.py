@@ -606,7 +606,10 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
                 "scratch.  Check that the revision fixed the earlier blocking issues without loosening the task or turning instruction.md into a step-by-step recipe of the reference algorithm, and "
                 "judge the task as it is now.\n").format(rnd=rnd)
     if label == "frontier":
-        prev += FRONTIER_NOTE
+        if calib.policy(cfg) == "frontier":
+            prev += _frontier_policy_note(cfg, runs)
+        else:
+            prev += FRONTIER_NOTE
     from .lessons import review_section
     prompt = REVIEW_PROMPT.replace("\nRun things.  Reproduce", review_section().replace("{", "{{").replace("}", "}}")
                                    + "\nRun things.  Reproduce", 1)
@@ -616,6 +619,30 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
                                 runs="\n".join(lines) or "- (no calibration runs recorded)",
                                 thresholds=_fmt_thresholds(item_dir), verdict_path=VERDICT_PATH,
                                 digests=", ".join(info.get("digests") or []) or "none")
+
+
+def _frontier_policy_note(cfg: dict, runs: list[dict]) -> str:
+    """Evidence-based frontier review note for calib.policy = 'frontier' (reflecting actual counted roles & timeouts)."""
+    ev = calib.frontier_evidence(calib.current_runs(runs, cfg) or runs, cfg)
+    parts = []
+    for label_name, prefix in (("Neon", "neon"), ("teacher", "teacher")):
+        dec = int(ev.get(f"{prefix}_decisive") or 0)
+        to = int(ev.get(f"{prefix}_timeouts") or 0)
+        if dec:
+            to_note = f", including {to} timeout(s)" if to else " (no timeouts)"
+            parts.append(f"{label_name}: 0/{dec} passed{to_note}")
+    ev_summary = "; ".join(parts) if parts else "no configured frontier verifier solved the task"
+    return (
+        f"\n\n**This is a `frontier` candidate under `calib.policy = \"frontier\"` ({ev_summary}).**  "
+        "It is released only if you confirm that the task itself is correct, so be strict here: reproduce the "
+        "reference and report its reward in `reference_check.reward` (must be 1); the statement must be unambiguous "
+        "and complete (a, b `ok`), there must be no shortcut or leak (e `ok`), and the difficulty must be the "
+        "paper's / code's real scientific difficulty, not an artificial one (j `ok`).  Use the traces to explain why "
+        "the evaluated verifier(s) failed (g): if a careful solver following the statement literally could also fail "
+        "because of the task (ambiguity, an unstated convention, a grader problem, or an unreasonable time budget "
+        "causing timeouts), that is a blocking issue, and `label_assessment.trustworthy` must be false.  Set it true "
+        "only when the failures come from the task's genuine difficulty.\n"
+    )
 
 
 FRONTIER_NOTE = """

@@ -345,13 +345,37 @@ def wanted_limits(cfg: dict) -> dict:
     return dict(agent_sec=float(agent_hours(cfg) * 3600), cpus=task_cpus(cfg), memory_mb=task_memory_mb(cfg))
 
 
+def frontier_role_identity(cfg: dict, who: str) -> dict:
+    """Verifier identity bound to every frontier calibration run (model, agent harness, effort)."""
+    c = cfg["calib"]
+    agent = (c.get("neon_agent") or "antigravity-cli") if who == "neon" else (c.get("teacher_agent") or c["harness"])
+    return dict(model=role_model(c, who), agent=agent, effort=agent_effort(cfg, who))
+
+
 def current_runs(runs: list[dict], cfg: dict) -> list[dict]:
-    """The runs the wave policy counts: launched under the active policy on a package with the configured limits.
-    Earlier runs (another rule, a 2 h / 2-CPU package) stay in runs.json and their job dirs are kept, but do not count."""
+    """The runs the wave policy counts: launched under the active policy on a package with the configured limits
+    (and, under calib.policy = 'frontier', matching the configured verifier model / agent / effort identity).
+    Earlier runs (another rule, a 2 h / 2-CPU package, another verifier) stay in runs.json and their job dirs are
+    kept, but do not count."""
     want = wanted_limits(cfg)
     pol = policy(cfg)
-    return [r for r in runs if r.get("policy") == pol and r.get("limits") == want
+    base = [r for r in runs if r.get("policy") == pol and r.get("limits") == want
             and not r.get("obsolete_probe_job")]
+    if pol != "frontier":
+        return base
+    ident = {w: frontier_role_identity(cfg, w) for w in ("neon", "teacher")}
+    out = []
+    for r in base:
+        who = r.get("who")
+        if who not in ident:
+            continue
+        want_id = ident[who]
+        if r.get("model") != want_id["model"]:
+            continue
+        if r.get("verifier_identity") != want_id:
+            continue
+        out.append(r)
+    return out
 
 
 def ds4_counts(runs: list[dict], cfg: dict) -> dict:
@@ -637,9 +661,9 @@ def frontier_summary(cnt: dict, cfg: dict, label: str) -> dict:
     if cnt["opus_timeouts"]:
         flags.append(f"opus_timeouts_{cnt['opus_timeouts']}")
     if cnt["neon_expanded"]:
-        flags.append("neon_expanded_8")
+        flags.append(f"neon_expanded_{cnt['neon_target']}")
     if cnt["opus_expanded"]:
-        flags.append("opus_expanded_8")
+        flags.append(f"opus_expanded_{cnt['opus_target']}")
     return dict(neon_pass=cnt["neon_pass"], neon_n=cnt["neon_n"],
                 opus_pass=cnt["opus_pass"], opus_n=cnt["opus_n"],
                 policy=policy_tag(cfg), flags=flags)
@@ -1043,6 +1067,8 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
                outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
+    if policy(cfg) == "frontier" and who in ("neon", "teacher"):
+        rec["verifier_identity"] = frontier_role_identity(cfg, who)
     if is_wave_policy(cfg):
         copied = Path(rec["task"]).resolve() != (item_dir / "pkg").resolve()
         why = stale_prepared(cfg, item_dir, who, epoch) if copied else None
@@ -1093,12 +1119,13 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
     if (not epoch and not image and not cfg["calib"].get("prepare_command") and not recp.exists()
             and not read_json(item_dir / "state.json", {}).get("require_prepared_receipt")):
         if is_wave_policy(cfg):
+            tag = "DS4" if policy(cfg) == "ds4" else policy(cfg)
             try:
                 matches = (out / "task.toml").is_file() and context_sha256(pkg) == context_sha256(out)
             except (ValueError, OSError) as exc:
-                return f"cannot verify manual prepared DS4 task: {exc}"
+                return f"cannot verify manual prepared {tag} task: {exc}"
             if not matches:
-                return "manual prepared DS4 task differs from the current package"
+                return f"manual prepared {tag} task differs from the current package"
         return None
     if image and not _push_matches(item_dir, prev):
         return "prepared task has no matching verified OCI digest; run calib prepare"
@@ -1986,6 +2013,106 @@ def _load(p: Path):
         return None
 
 
+_AGY_STATUS_CODES = {
+    "RESOURCE_EXHAUSTED": 429,
+    "RATE_LIMIT_EXCEEDED": 429,
+    "MODEL_CAPACITY_EXHAUSTED": 429,
+    "UNAUTHENTICATED": 401,
+    "PERMISSION_DENIED": 403,
+    "UNAVAILABLE": 503,
+    "INTERNAL": 500,
+    "DEADLINE_EXCEEDED": 504,
+}
+
+
+def _agy_int_status(val) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        code = val
+    elif isinstance(val, str) and val.strip().isdigit():
+        code = int(val.strip())
+    else:
+        return None
+    if code in (401, 402, 403, 429) or 500 <= code < 600:
+        return code
+    return None
+
+
+def _agy_match_provider_text(text: str) -> tuple[int | None, str | None]:
+    """Match explicit provider / auth / transport failures only (never benign mentions like 'OAuth token refreshed')."""
+    if not text:
+        return None, None
+    m_http = re.search(
+        r"(?:HTTP(?:/[12](?:\.\d)?)?|status(?:_code)?[:=\s]+)\s*(401|402|403|429|500|502|503|504)\b",
+        text, re.I,
+    )
+    m_tok = re.search(
+        r"\b(RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED)\b",
+        text,
+    )
+    m_rpc = re.search(
+        r"(?:gRPC|RPC|API|upstream|server|backend)\s+error[^\n]{0,120}\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b",
+        text, re.I,
+    )
+    m_quota = re.search(r"rate[ _-]?limit(?:ed|\s+exceeded)|quota\s+exceeded|too\s+many\s+requests", text, re.I)
+    m_auth = re.search(
+        r"\binvalid_grant\b|oauth\s+token\s+(?:expired|invalid|revoked|missing|not\s+found|refresh\s+failed|failed)",
+        text, re.I,
+    )
+    code = None
+    if m_http:
+        code = int(m_http[1])
+    elif m_tok:
+        code = _AGY_STATUS_CODES[m_tok[1]]
+    elif m_rpc:
+        code = _AGY_STATUS_CODES[m_rpc[1].upper()]
+    elif m_quota:
+        code = 429
+    elif m_auth:
+        code = 401
+    if code is None:
+        return None, None
+    return code, text.strip()[-200:]
+
+
+def _extract_agy_event_error(o: dict) -> tuple[int | None, str | None]:
+    """Extract (http_status, message) from a top-level Antigravity CLI error/result event, preserving nested
+    structured provider error payloads even when a generic outer `message` or `result` is present."""
+    objs = [o]
+    err = o.get("error")
+    if isinstance(err, dict):
+        objs.append(err)
+        if isinstance(err.get("error"), dict):
+            objs.append(err["error"])
+    code = None
+    status_tok = None
+    parts = []
+    for cur in objs:
+        for k in ("code", "status_code", "http_status", "api_error_status"):
+            if code is None:
+                code = _agy_int_status(cur.get(k))
+        for k in ("status", "reason", "type"):
+            v = cur.get(k)
+            if isinstance(v, str) and v.strip().upper() in _AGY_STATUS_CODES:
+                status_tok = v.strip().upper()
+                if code is None:
+                    code = _AGY_STATUS_CODES[status_tok]
+        for k in ("message", "short_error", "result", "detail"):
+            v = cur.get(k)
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+    if isinstance(err, str) and err.strip():
+        parts.append(err.strip())
+    joined = " | ".join(dict.fromkeys(parts))
+    if code is not None:
+        summary = joined or status_tok or f"HTTP {code}"
+        if status_tok and status_tok not in summary:
+            summary = f"{status_tok}: {summary}"
+        return code, summary[:200]
+    return _agy_match_provider_text(joined)
+
+
 def _api_status(trial: Path) -> tuple[int | None, str | None]:
     f = trial / "agent" / "claude-code.txt"
     if f.exists():
@@ -2002,19 +2129,15 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
                           or re.match(r"^\s*(?:API\s*Error\b|rate[ _-]?limit exceeded\b)", message, re.I))
                 return o.get("api_error_status"), message if marked else None
         return None, None
-    # Antigravity CLI (Gemini 4 Neon via AgyOAuth): surface quota / auth / transport failures as infra,
-    # never as a false model failure. Inspect stderr and structured error/result JSON events only (never
-    # arbitrary tool stdout).
+    # Antigravity CLI (Gemini 4 Neon via AgyOAuth): surface terminal provider quota / auth / 5xx failures as infra,
+    # while respecting recovered retries (cleared by a later terminal success event) and ignoring tool outputs.
     agy_err = trial / "agent" / "antigravity-cli.err"
     agy_stream = trial / "agent" / "antigravity-stream.jsonl"
-    chunks = []
-    if agy_err.exists():
-        err_txt = agy_err.read_text(errors="replace")[-4000:].strip()
-        if err_txt:
-            chunks.append(err_txt)
+    saw_terminal_ok = False
+    terminal_err: tuple[int | None, str | None] = (None, None)
     if agy_stream.exists():
-        for line in reversed(agy_stream.read_text(errors="replace").splitlines()):
-            if '"error"' not in line and '"is_error"' not in line and '"RESOURCE_EXHAUSTED"' not in line:
+        for line in agy_stream.read_text(errors="replace").splitlines():
+            if not line.strip().startswith("{"):
                 continue
             try:
                 o = json.loads(line)
@@ -2025,20 +2148,38 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
             ev = o.get("event") or o.get("type")
             if ev in ("tool_result", "tool_use"):
                 continue
-            if ev == "error" or (ev == "result" and o.get("is_error")) or isinstance(o.get("error"), (str, dict)):
-                msg_part = o.get("message") or o.get("result") or o.get("error") or ""
-                chunks.append(str(msg_part)[:500])
-                break
-    if not chunks:
-        return None, None
-    combined = "\n".join(chunks)
-    if re.search(r"\b(?:RESOURCE_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED|MODEL_CAPACITY_EXHAUSTED"
-                 r"|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b"
-                 r"|rate[ _-]?limit|quota\s+exceeded|too\s+many\s+requests|oauth\s+token"
-                 r"|\bHTTP\s+(?:401|402|403|429|500|502|503|504)\b", combined, re.I):
-        m_code = re.search(r"\b(401|402|403|429|500|502|503|504)\b", combined)
-        code = int(m_code[1]) if m_code else 429
-        return code, combined.strip()[-200:]
+            is_err_ev = (ev == "error" or (ev == "result" and bool(o.get("is_error")))
+                         or isinstance(o.get("error"), (str, dict)))
+            if is_err_ev:
+                code, msg = _extract_agy_event_error(o)
+                if code is not None:
+                    # Keep the last explicit provider error; a later generic error event without a code
+                    # does not erase an earlier provider failure from the same failed turn.
+                    terminal_err = (code, msg)
+                    saw_terminal_ok = False
+            elif ev in ("result", "done", "complete", "completed", "final", "turn_complete") and not o.get("is_error"):
+                # A terminal success event supersedes any earlier recovered provider retry.
+                terminal_err = (None, None)
+                saw_terminal_ok = True
+    if terminal_err[0] is not None:
+        return terminal_err
+    if not saw_terminal_ok and agy_err.exists():
+        err_txt = agy_err.read_text(errors="replace")[-8000:].strip()
+        if err_txt:
+            # agy >= 1.2.6 writes a structured single-line fatal marker:
+            #   AGY_ERROR: {"short_error":"...","status":"RESOURCE_EXHAUSTED","retryable":true,...}
+            for line in reversed(err_txt.splitlines()):
+                m_agy = re.search(r"AGY_ERROR:\s*(\{.*\})\s*$", line)
+                if m_agy:
+                    try:
+                        payload = json.loads(m_agy[1])
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(payload, dict):
+                        code, msg = _extract_agy_event_error(payload)
+                        if code is not None:
+                            return code, msg
+            return _agy_match_provider_text(err_txt)
     return None, None
 
 

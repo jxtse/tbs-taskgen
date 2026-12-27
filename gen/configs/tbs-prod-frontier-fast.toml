@@ -6,6 +6,10 @@
 #   set frontier_neon_runs = 4, frontier_neon_batch_size = 2
 # To run pure 1x Neon fast-screen (skip Opus in initial screen, matching V3 fast-screen):
 #   set frontier_opus_runs = 0
+# Note on [concurrency] pool mode:
+#   If your base production TOML enables `[concurrency]`, you MUST also map "S9:neon" to a capped pool
+#   (e.g. `[concurrency.pools.neon] cap = 8` and `[concurrency.routes] "S9:neon" = "neon"`), or config loading
+#   will fail fast rather than leaving Neon uncapped.
 
 [sandbox]
 local_mounts = true
