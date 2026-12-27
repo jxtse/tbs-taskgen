@@ -595,6 +595,17 @@ def test_round3_n_attempts_frozen_seq_adoption_and_epoch_exactness(tmp_path):
     with pytest.raises(ValueError, match="n_attempts == 1"):
         calib.check_job_identity(jd, rec)
     assert "n_attempts == 1" in (calib.bind_launch_task(cfg, item, rec, conf_multi) or "")
+    # Explicit null / bool n_attempts is still rejected
+    for bad in (None, True, 0):
+        conf_bad = dict(conf_multi, n_attempts=bad)
+        (jd / "config.json").write_text(json.dumps(conf_bad))
+        with pytest.raises(ValueError, match="n_attempts == 1"):
+            calib.check_job_identity(jd, rec)
+    # Harbor serializes job_dir/config.json with exclude_defaults=True, omitting n_attempts when == 1
+    conf_omitted = dict(conf_multi)
+    conf_omitted.pop("n_attempts", None)
+    (jd / "config.json").write_text(json.dumps(conf_omitted))
+    calib.check_job_identity(jd, rec)
 
     # P1-2: frozen frontier -> sequential adopts started local frontier intent instead of stranding it
     cfg_seq = load_config(None, {
