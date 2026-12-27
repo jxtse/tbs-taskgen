@@ -373,7 +373,7 @@ def _job_runs(cfg, it, stage):
             if not launcher and stage == "S9R":
                 launcher = cfg["review"].get("launcher") or c.get("teacher_launcher")
             elif not launcher:
-                launcher = c.get("student_launcher" if rec.get("who") == "glm" else "teacher_launcher")
+                launcher = calib.role_launcher(c, rec.get("who"))
             rec["remote_route"] = calib.is_remote_launcher(c, launcher)
     return runs
 
@@ -564,8 +564,7 @@ def _abandon_run(P, it, rec, save, stage, status):
     c = P.cfg["calib"]
     finished = (read_json(Path(rec["job_dir"]) / "result.json", {}) or {}).get("finished_at")
     if (stage == "S9" and finished and not calib.remote_job(rec, P.ledger)
-            and calib.policy(P.cfg) == "ds4" and not c.get("ds4_keep_medium", True)
-            and c.get("ds4_student_early_stop", False)):
+            and _wave_early_stop_active(P.cfg)):
         probe = dict(rec)
         try:
             _ingest_finished_local_s9(P, it, probe)
@@ -1119,7 +1118,7 @@ def pkg(P, it):
     if (repaired and pending.get("reason") == "regate" and pending.get("inputs_sha")
             and pending["inputs_sha"] == _timeout_independent_sha(out)):
         # The calibrated inputs survived this regate. The harness timeout alone needs a fresh review.
-        if calib.policy(P.cfg) == "ds4":
+        if calib.is_wave_policy(P.cfg):
             runs = read_json(it.p("calib", "runs.json"), [])
             cohort = _source_cohort(P, it, runs, pending)
             sha = calib.pkg_sha(out)
@@ -1228,7 +1227,7 @@ def _rescore_pending(P, it):
         it.save()
         return None
     cohort = runs
-    if calib.policy(P.cfg) == "ds4":
+    if calib.is_wave_policy(P.cfg):
         cohort = _source_cohort(P, it, runs, pend)
     decisive = [r for r in cohort if r.get("outcome") in ("pass", "fail")]
     if decisive:
@@ -1243,7 +1242,7 @@ def _rescore_pending(P, it):
         P.store.event("review_rescore", item=it.item_id, reason=pend.get("reason"), keep=res["keep"],
                       checked=res["checked"], missing=res["missing"], changed=res["changed"])
         it.state.pop("rescore_pending", None)
-        if res["keep"] and calib.policy(P.cfg) == "ds4":
+        if res["keep"] and calib.is_wave_policy(P.cfg):
             sha = calib.pkg_sha(it.p("pkg"))
             for run in cohort:
                 if run.get("outcome") not in ("pass", "fail", "infra"):
@@ -1405,7 +1404,8 @@ def _save_run(it, rec):
 
 
 def _finish_unkept_label(P, it, label):
-    if calib.policy(P.cfg) == "ds4":
+    pol = calib.policy(P.cfg)
+    if pol == "ds4":
         if label == "easy":
             # Richard 2026-12-10: the student solved every run -> dropped (its trajectories stay in calib-jobs)
             return finish_job_stage(P, it, "dropped", "label:easy (ds4: student solved every run)")
@@ -1413,6 +1413,11 @@ def _finish_unkept_label(P, it, label):
             return finish_job_stage(P, it, "dropped", "label:medium (ds4: ds4_keep_medium=false)")
         if label == "teacher_easy":
             return finish_job_stage(P, it, "dropped", "label:teacher_easy (ds4: teacher solved every run)")
+    if pol == "frontier":
+        if label == "neon_easy":
+            return finish_job_stage(P, it, "dropped", "label:neon_easy (frontier: neon pass rate > 50%)")
+        if label == "opus_easy":
+            return finish_job_stage(P, it, "dropped", "label:opus_easy (frontier: opus pass rate > 50%)")
     if label == "easy":
         reason = "S9b exhausted" if difficulty.variant_enabled(P.cfg, it) else "not kept; S9b variants off"
         return it.finish("done", f"label:easy ({reason})")
@@ -1443,7 +1448,7 @@ def _s9(P, it):
         return None
     if not runs and prereview_flow.start(P, it):
         return
-    if calib.policy(P.cfg) == "ds4" and _ds4_repackage(P, it, runs):
+    if calib.is_wave_policy(P.cfg) and _ds4_repackage(P, it, runs):
         # The package the runs must measure is decided before anything is launched: a leftover intent of another
         # policy / package would be launched on the old package first (money spent on the wrong task).
         return None
@@ -1502,13 +1507,13 @@ def _s9(P, it):
             elif calib.launcher_died(rec, c):
                 _settle_dead_job(P, it, rec)
         if rec.get("state") == "remote_unknown":
-            if calib.policy(P.cfg) == "ds4" and _siblings_live(P, it, "S9", rec):
+            if calib.is_wave_policy(P.cfg) and _siblings_live(P, it, "S9", rec):
                 # one ambiguous run of a wave: the others can still be launched / ingested, so keep going
                 continue
             return it.finish("parked", f"remote_unknown: {rec['job_name']}")
     runs = read_json(it.p("calib", "runs.json"), [])
     pending = [r for r in runs if r.get("outcome") is None]
-    if calib.policy(P.cfg) == "ds4":
+    if calib.is_wave_policy(P.cfg):
         return _s9_ds4(P, it, runs, pending)
     if pending:
         return it.finish("waiting", f"awaiting {pending[-1]['who']} run {pending[-1]['job_name']}")
@@ -1553,11 +1558,49 @@ def _teacher_policy_changed(cfg):
                                             or c.get("ds4_teacher_early_stop", False))
 
 
+def _wave_early_stop_active(cfg) -> bool:
+    c = cfg["calib"]
+    pol = calib.policy(cfg)
+    if pol == "ds4":
+        return (not c.get("ds4_keep_medium", True)) and bool(c.get("ds4_student_early_stop", False))
+    if pol == "frontier":
+        return bool(c.get("frontier_early_stop", True))
+    return False
+
+
 def _surplus_students(P, it, runs):
     c = P.cfg["calib"]
+    pol = calib.policy(P.cfg)
+    if pol == "frontier":
+        early_stop = bool(c.get("frontier_early_stop", True))
+        batched = (c.get("frontier_neon_batch_size") is not None or c.get("frontier_opus_batch_size") is not None)
+        if not early_stop and not batched:
+            return []
+        candidates = [r for r in runs if r.get("who") in ("neon", "teacher") and _unstarted(r)
+                      and not calib.remote_job(r, P.ledger) and not
+                      (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
+        if not candidates:
+            return []
+        current = calib.current_runs(_package_runs(it, runs), P.cfg)
+        unsent = [r for r in current if r in candidates]
+        if not unsent:
+            return []
+        action, what, k = calib.frontier_plan([r for r in current if r not in unsent], P.cfg)
+        if (early_stop and action == "label" and isinstance(what, str) and not what.startswith("parked")
+                and what not in calib.keep_labels(P.cfg)):
+            return unsent
+        drop = []
+        for r_who, b_key in (("neon", "frontier_neon_batch_size"), ("teacher", "frontier_opus_batch_size")):
+            if c.get(b_key) is None:
+                continue
+            role_unsent = [r for r in unsent if r.get("who") == r_who]
+            allowed = k if (action == "run" and what == r_who) else 0
+            if len(role_unsent) > allowed:
+                drop.extend(role_unsent[allowed:])
+        return drop
     early_stop = (not c.get("ds4_keep_medium", True)) and bool(c.get("ds4_student_early_stop", False))
     batched = c.get("ds4_student_batch_size") is not None
-    if calib.policy(P.cfg) != "ds4" or (not early_stop and not batched):
+    if pol != "ds4" or (not early_stop and not batched):
         return []
     candidates = [r for r in runs if r.get("who") == "glm" and _unstarted(r)
                   and not calib.remote_job(r, P.ledger) and not
@@ -1586,17 +1629,15 @@ def _cancel_surplus_students(P, it, runs):
 
 
 def _s9_early_drop_ready(cfg, what, pending, ledger=None) -> bool:
-    """True when ds4_student_early_stop decided an unkept drop label (medium/easy) while surplus local runs are
-    still live, so S9 can route directly into finish_job_stage -> _abandon_runs to stop them."""
-    c = cfg["calib"]
-    return (calib.policy(cfg) == "ds4"
-            and bool(c.get("ds4_student_early_stop", False))
-            and not c.get("ds4_keep_medium", True)
+    """True when early-stop decided an unkept drop label (medium/easy/neon_easy/opus_easy) while surplus local runs
+    are still live, so S9 can route directly into finish_job_stage -> _abandon_runs to stop them."""
+    return (calib.is_wave_policy(cfg)
+            and _wave_early_stop_active(cfg)
             and bool(pending)
             and isinstance(what, str)
             and not what.startswith("parked")
             and what not in calib.keep_labels(cfg)
-            and all(r.get("who") in ("glm", "teacher") and not calib.remote_job(r, ledger) for r in pending))
+            and all(r.get("who") in ("glm", "teacher", "neon") and not calib.remote_job(r, ledger) for r in pending))
 
 
 def _ingest_finished_local_s9(P, it, rec):
@@ -1609,11 +1650,9 @@ def _ingest_finished_local_s9(P, it, rec):
 
 
 def _drain_finished_local_s9(P, it, runs):
-    """Under ds4 hard-only + student early-stop, ingest any already-finished local S9 runs before deciding launches,
+    """Under wave-policy early-stop, ingest any already-finished local S9 runs before deciding launches,
     cancelling surplus intents, or abandoning running siblings.  Returns (runs, err_reason_or_None)."""
-    c = P.cfg["calib"]
-    if (calib.policy(P.cfg) != "ds4" or c.get("ds4_keep_medium", True)
-            or not c.get("ds4_student_early_stop", False)):
+    if not _wave_early_stop_active(P.cfg):
         return runs, None
     ingested = False
     for r in list(runs):
@@ -1633,16 +1672,19 @@ def _drain_finished_local_s9(P, it, runs):
 
 
 def _ds4_plan_decision(P, it) -> tuple[bool, str | None]:
-    """Return (decisive, label) from current-package S9 runs when hard-only switches are active.
+    """Return (decisive, label) from current-package S9 runs when wave hard-only switches are active.
     Preserves the distinction between a decisive parked:* decision and an undecided plan."""
     c = P.cfg["calib"]
-    if calib.policy(P.cfg) != "ds4" or (c.get("ds4_keep_medium", True) and not c.get("ds4_drop_teacher_all_pass", False)):
+    pol = calib.policy(P.cfg)
+    if pol == "ds4" and c.get("ds4_keep_medium", True) and not c.get("ds4_drop_teacher_all_pass", False):
+        return False, None
+    if pol not in ("ds4", "frontier"):
         return False, None
     s9_runs = _job_runs(P.cfg, it, "S9")
     pkg_runs = _package_runs(it, s9_runs)
     if not pkg_runs:
         return False, None
-    act, what, _ = calib.ds4_plan(pkg_runs, P.cfg)
+    act, what, _ = calib.wave_plan(pkg_runs, P.cfg)
     if act == "label" and isinstance(what, str):
         return True, what
     return False, None
@@ -1665,10 +1707,13 @@ def _ds4_parked_unreviewable(P, it) -> str | None:
 
 
 def _ds4_ineligible_label(P, it) -> str | None:
-    """Return an unkept ds4 label when hard-only switches (ds4_keep_medium=False or ds4_drop_teacher_all_pass=True)
-    make an already-labelled S9R item ineligible for review/release under current config, else None."""
+    """Return an unkept wave-policy label when hard-only switches make an already-labelled S9R item ineligible
+    for review/release under current config, else None."""
     c = P.cfg["calib"]
-    if calib.policy(P.cfg) != "ds4" or (c.get("ds4_keep_medium", True) and not c.get("ds4_drop_teacher_all_pass", False)):
+    pol = calib.policy(P.cfg)
+    if pol == "ds4" and c.get("ds4_keep_medium", True) and not c.get("ds4_drop_teacher_all_pass", False):
+        return None
+    if pol not in ("ds4", "frontier"):
         return None
     keep = calib.keep_labels(P.cfg)
     decisive, what = _ds4_plan_decision(P, it)
@@ -1726,8 +1771,9 @@ def _ds4_repackage(P, it, runs) -> bool:
         finish_job_stage(P, it, "parked",
                          f"calib:repackage_failed (task limits {have} -> {want} after {tries} tries)")
         return True
+    pol = calib.policy(P.cfg)
     for rec in runs:
-        if rec.get("outcome") is not None or (rec.get("limits") == want and rec.get("policy") == "ds4"):
+        if rec.get("outcome") is not None or (rec.get("limits") == want and rec.get("policy") == pol):
             continue
         if _unstarted(rec):
             _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
@@ -1736,7 +1782,7 @@ def _ds4_repackage(P, it, runs) -> bool:
             return True
     it.state["calib_repackage_tries"] = tries + 1
     P.store.event("calib_repackage", item=it.item_id, have=have, want=want, tries=tries + 1)
-    it.goto("PKG", f"repackage: task limits {have} -> {want} (ds4)")
+    it.goto("PKG", f"repackage: task limits {have} -> {want} ({pol})")
     return True
 
 
@@ -1751,17 +1797,17 @@ def _s9_skip_prior_easy(P, it, runs) -> bool:
 
 
 def _s9_ds4(P, it, runs, pending):
-    """calib.policy = "ds4": launch every student run the rule needs (up to ds4_student_runs at once, each its own
-    Harbor job; each run waits for a free slot like any S9 job), then the teacher runs, then label."""
+    """Wave-based S9 calibration (calib.policy in ('ds4', 'frontier')): launch the planned wave runs, then label."""
     if not pending and _s9_skip_prior_easy(P, it, runs):
         return None
-    act, what, k = calib.ds4_plan(_package_runs(it, runs), P.cfg)
+    pol = calib.policy(P.cfg)
+    act, what, k = calib.wave_plan(_package_runs(it, runs), P.cfg)
     if it.state.get("harden_pending"):
-        # ds4 has no hardening / variant loop: a stale pending start from another policy is cleared, not stepped
+        # wave policies have no hardening / variant loop: a stale pending start from another policy is cleared
         it.state.pop("harden_pending", None)
         it.state.pop("harden_kind", None)
         it.save()
-        P.store.event("calib_harden_ignored", item=it.item_id, reason="calib.policy ds4 has no hardening loop")
+        P.store.event("calib_harden_ignored", item=it.item_id, reason=f"calib.policy {pol} has no hardening loop")
     if act == "label" and not pending:
         return _s9_label(P, it, what)
     if act == "label":
@@ -1772,9 +1818,9 @@ def _s9_ds4(P, it, runs, pending):
             if drain_err:
                 return it.finish("waiting", f"{drain_err} (then {what})")
             pending = [r for r in runs if r.get("outcome") is None]
-            act, what, k = calib.ds4_plan(_package_runs(it, runs), P.cfg)
+            act, what, k = calib.wave_plan(_package_runs(it, runs), P.cfg)
             if act != "label":
-                return it.finish("waiting", f"calib ds4: {act} {what or ''} queued")
+                return it.finish("waiting", f"calib {pol}: {act} {what or ''} queued")
             if not pending:
                 return _s9_label(P, it, what)
             if not _s9_early_drop_ready(P.cfg, what, pending, P.ledger):
@@ -1782,11 +1828,12 @@ def _s9_ds4(P, it, runs, pending):
             _abandon_runs(P, it, "dropped")
             runs = read_json(it.p("calib", "runs.json"), []) or []
             if any(r.get("abandon_pending") and r.get("outcome") is None for r in runs):
+                drop_rsn = (f"label:{what} ({pol}: early_stop)" if pol == "frontier"
+                            else f"label:{what} (ds4: ds4_keep_medium=false)")
                 it.state["pending_job_finish"] = dict(stage="S9", status="dropped",
-                                                      reason=f"label:{what} (ds4: ds4_keep_medium=false)",
-                                                      info={}, recompute_ds4=True)
+                                                      reason=drop_rsn, info={}, recompute_ds4=True)
                 return it.finish("waiting", "awaiting local launcher termination")
-            act, what, _ = calib.ds4_plan(_package_runs(it, runs), P.cfg)
+            act, what, _ = calib.wave_plan(_package_runs(it, runs), P.cfg)
             return _s9_label(P, it, what)
         # a park / label decided while runs are still out (e.g. an infra streak): let them finish first
         return it.finish("waiting", f"awaiting {pending[-1]['who']} run {pending[-1]['job_name']} (then {what})")
@@ -1817,7 +1864,7 @@ def _s9_ds4(P, it, runs, pending):
     pend = [r for r in runs if r.get("outcome") is None]
     if pend:
         return it.finish("waiting", f"awaiting {len(pend)} run(s): {', '.join(r['job_name'] for r in pend[:4])}")
-    return it.finish("waiting", f"calib ds4: {act} {what or ''} queued")
+    return it.finish("waiting", f"calib {pol}: {act} {what or ''} queued")
 
 
 def _write_calib_summary(P, it, runs, label):
@@ -1839,21 +1886,20 @@ def _write_calib_summary(P, it, runs, label):
 
 
 def _s9_label(P, it, what):
-    c = P.cfg["calib"]
-    if calib.policy(P.cfg) == "ds4":
+    if calib.is_wave_policy(P.cfg):
         runs = read_json(it.p("calib", "runs.json"), []) or []
         try:
             runs = _package_runs(it, runs)
-            cnt = calib.ds4_counts(runs, P.cfg)
-            it.state["calib_counts"] = calib.ds4_summary(cnt, P.cfg, what)
+            cnt = calib.wave_counts(runs, P.cfg)
+            it.state["calib_counts"] = calib.wave_summary(cnt, P.cfg, what)
         except calib._Park:
             pass
         _write_calib_summary(P, it, runs, what)
         if what not in calib.keep_labels(P.cfg) and not what.startswith("parked"):
             it.state["calib_label"] = what
             it.save()
-            return _finish_unkept_label(P, it, what)     # ds4: unkept drops (easy/medium/teacher_easy) bypass review overrides
-        # ds4 has its own scale and no S9b variant loop: kept labels are reviewed below
+            return _finish_unkept_label(P, it, what)     # wave policies: unkept drops bypass review overrides
+        # wave policies have their own scale and no S9b variant loop: kept labels are reviewed below
         it.state["calib_label"] = what
         it.save()
         return _outcome_label(P, it, what)
@@ -2029,9 +2075,9 @@ def manual_launch(P, it, job, attempt):
                 or rec.get("launch_attempted") or calib.job_started(rec) or calib.remote_job(rec, P.ledger)
                 or it.state.get("calib_epoch", 0) != rec.get("calib_epoch" if review_job else "epoch", 0)):
             raise ValueError("job is not the current open attempt")
-        if not review_job and calib.policy(P.cfg) == "ds4" and not calib.current_runs(_package_runs(it, [rec]), P.cfg):
+        if not review_job and calib.is_wave_policy(P.cfg) and not calib.current_runs(_package_runs(it, [rec]), P.cfg):
             _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
-            raise ValueError("job is not a current ds4 attempt")
+            raise ValueError(f"job is not a current {calib.policy(P.cfg)} attempt")
         if review_job and (not P.cfg["review"]["enabled"] or rec["n"] != (it.state.get("review_round") or 1)):
             raise ValueError("review is no longer current")
         if legacy_report_id(it) or (review_job and (review.job_contract(rec) != review.CURRENT_CONTRACT
@@ -2071,7 +2117,7 @@ def manual_launch(P, it, job, attempt):
         rec["command"] = calib.manual_command(it.dir, job, attempt, P.cfg.get("config_path"))
         log = it.p(directory, job + ".log").resolve()
         root = calib.role(c, rec["who"], "harbor_root")
-        launcher = c.get("student_launcher" if rec["who"] == "glm" else "teacher_launcher")
+        launcher = calib.role_launcher(c, rec["who"])
         argv = [f"./{launcher}", "run", rec["config"]] if root and launcher else [
             "harbor", "run", "--config", rec["config"], "--yes"]
         rec.update(state="reserved", launch_attempted=time.time(), log=str(log), tmux=None,
@@ -2263,7 +2309,7 @@ def _after_ingest(P, it, rec, stage):
                 it.state["pending_job_finish"] = finish
                 it.save()
                 return
-            act, what, _ = calib.ds4_plan(_package_runs(it, s9_runs), P.cfg)
+            act, what, _ = calib.wave_plan(_package_runs(it, s9_runs), P.cfg)
             if act == "label":
                 return _s9_label(P, it, what)
             paused = it.state.get("status") == "paused"
@@ -2305,7 +2351,8 @@ def _ingest_run(P, it, rec, stage, jd, *, trial_dirs=None, settlement=None, conf
         _park_missing_trial(P, it, rec, _save_run, e)
     if not trials:
         raise ValueError("no trial results in job dir")
-    t = dict(calib.final_trial(jd, trials, duration_matters=rec.get("policy") != "ds4"), job_dir=str(jd.resolve()))
+    t = dict(calib.final_trial(jd, trials, duration_matters=rec.get("policy") not in ("ds4", "frontier")),
+             job_dir=str(jd.resolve()))
     usd, kind, usage = settlement or calib.job_cost(trials)
     verdict = failclass.classify(jd, rec, trials=trials)
     rec.update(failure_class=verdict.kind, error_signature=verdict.signature,
@@ -2438,14 +2485,15 @@ def review_gate(P, it, scopes=None, current=None) -> str | None:
 
 def _needs_ds4_rescore(P, it):
     runs = _job_runs(P.cfg, it, "S9")
-    return calib.ds4_plan(_package_runs(it, runs), P.cfg) != ("label", it.state.get("calib_label"), 0)
+    return calib.wave_plan(_package_runs(it, runs), P.cfg) != ("label", it.state.get("calib_label"), 0)
 
 
 def _return_to_calibration(P, it):
-    withdraw(P, it.item_id, "current ds4 evidence required")
+    pol = calib.policy(P.cfg)
+    withdraw(P, it.item_id, f"current {pol} evidence required")
     it.state.pop("calib_label", None)
     it.state.pop("calib_counts", None)
-    return it.goto("S9", "current ds4 evidence required")
+    return it.goto("S9", f"current {pol} evidence required")
 
 
 def s10(P, it):
@@ -2461,11 +2509,11 @@ def s10(P, it):
         scopes = _probe_scopes(it)
         previous = _live_release(P, it.item_id)
         label = it.state.get("calib_label")
-        if calib.policy(P.cfg) == "ds4":
+        if calib.is_wave_policy(P.cfg):
             if _needs_ds4_rescore(P, it):
                 return _return_to_calibration(P, it)
-        if calib.policy(P.cfg) == "ds4" and label not in calib.keep_labels(P.cfg):
-            withdraw(P, it.item_id, f"S10 ineligible ds4 label: {label}")
+        if calib.is_wave_policy(P.cfg) and label not in calib.keep_labels(P.cfg):
+            withdraw(P, it.item_id, f"S10 ineligible {calib.policy(P.cfg)} label: {label}")
             return _finish_unkept_label(P, it, label)
         why = None if previous else diversity.admission(P, it, "S10")
         if why:
@@ -2507,10 +2555,10 @@ def _release_reviewed(P, it, previous, scopes):
     epoch = it.state.get("calib_epoch", 0)
     runs = read_json(it.p("calib", "runs.json"), [])
     evidence = runs
-    if calib.policy(P.cfg) == "ds4":
+    if calib.is_wave_policy(P.cfg):
         evidence = calib.current_runs(_package_runs(it, runs), P.cfg)
-        counts = calib.ds4_counts(evidence, P.cfg)
-        runs = counts["glm"] + counts["tea"]
+        counts = calib.wave_counts(evidence, P.cfg)
+        runs = (counts["neon"] + counts["tea"]) if calib.policy(P.cfg) == "frontier" else (counts["glm"] + counts["tea"])
     summ = [x for x in calib.run_summary(runs) if x["outcome"] is not None]
     rv, _ = current
     nv = (rv or {}).get("_normalized") or {}
@@ -2535,8 +2583,8 @@ def _release_reviewed(P, it, previous, scopes):
                   channel="frontier" if label == "frontier" else "main", **extra,
                   calib_runs=summ, result_types=[x["result_type"] for x in summ],
                   pkg_sha=sha, calib_epoch=epoch, review=rev, difficulty=_difficulty_summary(it))
-    if calib.policy(P.cfg) == "ds4":
-        record["calib_counts"] = calib.ds4_summary(counts, P.cfg, label)
+    if calib.is_wave_policy(P.cfg):
+        record["calib_counts"] = calib.wave_summary(counts, P.cfg, label)
     elif it.state.get("calib_counts"):
         record["calib_counts"] = it.state["calib_counts"]
     checked = it.state
@@ -2625,8 +2673,9 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
     disabled = stage == "S9R" and not cfg["review"]["enabled"]
     runs = _job_runs(cfg, it, stage) or []
     if (P is not None and stage == "S9" and not cfg["calib"].get("allow_submit")
-            and _teacher_policy_changed(cfg)
-            and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs) or _surplus_students(P, it, runs))):
+            and ((_teacher_policy_changed(cfg)
+                  and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs) or _surplus_students(P, it, runs)))
+                 or (calib.policy(cfg) == "frontier" and _surplus_students(P, it, runs)))):
         return True
     if P is not None and stage == "S9R" and (_ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)):
         pending_r = [r for r in runs if r.get("outcome") is None]
@@ -2634,25 +2683,27 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
             return True
     if not disabled and not cfg["calib"].get("allow_submit") and not any(
             r.get("launch_attempted") and r.get("state") in ("intent", "reserved") for r in runs):
-        if P is not None and stage == "S9" and calib.policy(cfg) == "ds4" and not cfg["calib"].get("ds4_keep_medium", True):
-            act, who, _ = calib.ds4_plan(_package_runs(it, runs), cfg)
+        if P is not None and stage == "S9" and (
+                (calib.policy(cfg) == "ds4" and not cfg["calib"].get("ds4_keep_medium", True))
+                or calib.policy(cfg) == "frontier"):
+            act, who, _ = calib.wave_plan(_package_runs(it, runs), cfg)
             pending = [r for r in runs if r.get("outcome") is None]
             if not pending and act == "label" and isinstance(who, str) and not who.startswith("parked") and who not in calib.keep_labels(cfg):
                 return True
-            if cfg["calib"].get("ds4_student_early_stop", False) and act == "label" and _s9_early_drop_ready(cfg, who, pending, P.ledger):
+            if _wave_early_stop_active(cfg) and act == "label" and _s9_early_drop_ready(cfg, who, pending, P.ledger):
                 return True
         return False
     if not disabled and runs and calib.preflight_wait(cfg, runs[-1]):
         return False
     if not any(calib.pending_launcher(r) for r in runs):
         return True
-    # ds4 launches a wave per slot: while some runs of the wave are still out, a free slot goes to the runs the
-    # plan still needs (ds4_plan: ("run", who, k) with k > 0 while the plan has more launches); also wake items
-    # whose student early-stop already fixed a dropped label while surplus local runs are still live.
-    if stage == "S9" and P is not None and calib.policy(cfg) == "ds4":
-        act, who, k = calib.ds4_plan(_package_runs(it, runs), cfg)
+    # wave policies launch per slot: while some runs of the wave are still out, a free slot goes to the runs the
+    # plan still needs (wave_plan: ("run", who, k) with k > 0 while the plan has more launches); also wake items
+    # whose early-stop already fixed a dropped label while surplus local runs are still live.
+    if stage == "S9" and P is not None and calib.is_wave_policy(cfg):
+        act, who, k = calib.wave_plan(_package_runs(it, runs), cfg)
         if act == "run" and k > 0:
-            # only the route the plan launches next: a full Opus pool must not hold back a DeepSeek student
+            # only the route the plan launches next: a full Opus pool must not hold back a student/neon run
             return _slots_full(P, who=who) is None
         pending = [r for r in runs if r.get("outcome") is None]
         if act == "label" and _s9_early_drop_ready(cfg, who, pending, P.ledger):

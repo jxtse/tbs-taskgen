@@ -147,7 +147,7 @@ def main(argv=None):
             resolution.add_argument("--not-started", action="store_true")
             s.add_argument("--force-local-gone", action="store_true",
                            help="confirm the local launcher is gone when tmux cannot determine its status")
-            s.add_argument("--who", default="glm", choices=["glm", "teacher"])
+            s.add_argument("--who", default="glm", choices=["glm", "teacher", "neon"])
         if name == "review":
             s.add_argument("action", choices=["build", "summary", "deliverable"])
             s.add_argument("--item", default=None, help="build / deliverable: item id")

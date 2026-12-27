@@ -54,9 +54,10 @@ INDEX_MIN_ITEMS = 64
 RECONCILE_INTERVAL_S = 300.0
 PRUNE_GRACE_S = 10.0
 
-ROLE_OF = {"S4c": "runnability", "S5G": "authoring", "S9:glm": "glm", "S9:teacher": "teacher", "S9R": "review"}
+ROLE_OF = {"S4c": "runnability", "S5G": "authoring", "S9:glm": "glm", "S9:neon": "neon",
+           "S9:teacher": "teacher", "S9R": "review"}
 ALIASES = {"runnability": "S4c", "s4c": "S4c", "authoring": "S5G", "s5g": "S5G",
-           "glm": "S9:glm", "student": "S9:glm", "teacher": "S9:teacher",
+           "glm": "S9:glm", "student": "S9:glm", "neon": "S9:neon", "teacher": "S9:teacher",
            "calibrate_teacher": "S9:teacher", "review": "S9R", "s9r": "S9R"}
 
 #: the documented defaults, used to fill whatever the user's [concurrency] table leaves out

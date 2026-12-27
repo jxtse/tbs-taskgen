@@ -59,14 +59,38 @@ TNO_POLICIES = ("fail", "retry", "park")
 
 
 def role(c: dict, who: str, key: str):
-    """Per-role calib setting: the teacher's `teacher_<key>` when set (not None), else the shared `<key>`.  Lets the
-    teacher run with its own launcher root / environment / allowed hosts / prepared tasks (e.g. a different model
-    route) while the student keeps the shared ones."""
-    if who != "glm":
+    """Per-role calib setting: `<role>_<key>` when set (not None), else the shared `<key>`.  Lets the teacher or
+    neon verifier run with its own launcher root / environment / allowed hosts / prepared tasks (e.g. a different
+    model route) while the student keeps the shared ones."""
+    if who == "neon":
+        v = c.get(f"neon_{key}")
+        if v is not None:
+            return v
+        if key in ("environment", "harbor_root"):
+            tv = c.get(f"teacher_{key}")
+            if tv is not None:
+                return tv
+    elif who != "glm":
         v = c.get(f"teacher_{key}")
         if v is not None:
             return v
     return c.get(key)
+
+
+def role_launcher(c: dict, who: str):
+    if who == "glm":
+        return c.get("student_launcher")
+    if who == "neon":
+        return c.get("neon_launcher")
+    return c.get("teacher_launcher")
+
+
+def role_model(c: dict, who: str) -> str:
+    if who == "glm":
+        return c["student_model"]
+    if who == "neon":
+        return c["neon_model"]
+    return c["teacher_model"]
 
 
 def decisive_runs(runs: list[dict], cfg: dict) -> list[dict]:
@@ -104,13 +128,22 @@ FRONTIER_CHECKS = ("a_consistency", "b_missing_conditions", "e_shortcuts_leaks",
 
 
 def frontier_evidence(runs: list[dict], cfg: dict) -> dict:
-    """Release record of a frontier task: decisive / infra / timeout counts of the teacher runs of this epoch."""
+    """Release record of a frontier task: decisive / infra / timeout counts of the teacher (and neon, under
+    calib.policy = 'frontier') runs of this epoch."""
     tea = [r for r in runs if r.get("who") == "teacher" and r.get("outcome") is not None and
            not r.get("preflight_refused") and not r.get("obsolete_probe_job")]
     dec = [r for r in tea if r["outcome"] != "infra"]
-    return dict(teacher_runs=len(tea), teacher_decisive=len(dec), teacher_infra=len(tea) - len(dec),
-                teacher_timeouts=sum(1 for r in dec if is_timeout(r)),
-                teacher_result_types=[r.get("result_type") for r in dec])
+    out = dict(teacher_runs=len(tea), teacher_decisive=len(dec), teacher_infra=len(tea) - len(dec),
+               teacher_timeouts=sum(1 for r in dec if is_timeout(r)),
+               teacher_result_types=[r.get("result_type") for r in dec])
+    if policy(cfg) == "frontier":
+        neon = [r for r in runs if r.get("who") == "neon" and r.get("outcome") is not None and
+                not r.get("preflight_refused") and not r.get("obsolete_probe_job")]
+        ndec = [r for r in neon if r["outcome"] != "infra"]
+        out.update(neon_runs=len(neon), neon_decisive=len(ndec), neon_infra=len(neon) - len(ndec),
+                   neon_timeouts=sum(1 for r in ndec if is_timeout(r)),
+                   neon_result_types=[r.get("result_type") for r in ndec])
+    return out
 
 
 def next_action(runs: list[dict], cfg: dict, hardened: bool = False) -> tuple[str, str | None]:
@@ -241,7 +274,7 @@ def ds4_infra_park(runs: list[dict], cfg: dict) -> str | None:
 #   >= calib.ds4_medium_min (2) pass -> teacher (Opus) calib.ds4_teacher_runs (2) times -> "medium"
 #   fewer passes                     -> teacher 2 times -> any teacher pass "hard", none "frontier"
 # Infra runs are not attempts (relaunched up to the infra_park limits); every run's job dir is kept.
-POLICIES = ("sequential", "ds4")
+POLICIES = ("sequential", "ds4", "frontier")
 
 
 def policy(cfg: dict) -> str:
@@ -251,17 +284,25 @@ def policy(cfg: dict) -> str:
     return p
 
 
+def is_wave_policy(cfg: dict) -> bool:
+    """True for wave-based multi-run policies ("ds4" and "frontier") that share S9 wave scheduling & summary."""
+    return policy(cfg) in ("ds4", "frontier")
+
+
 DS4_KEEP = ("hard", "medium", "frontier")
 DS4_KEEP_HARD_ONLY = ("hard", "frontier")
+FRONTIER_KEEP = ("hard", "frontier")
 DS4_LEGACY = {"unstable": "medium"}     # an older rule's label has no ds4 meaning
 
 
 def keep_labels(cfg: dict) -> set[str]:
-    """The labels an item is kept for (reviewed at S9R, then S10).  calib.policy = "ds4" has its own scale -- easy is
-    dropped, medium is kept unless calib.ds4_keep_medium is false -- so its keep set does not depend on
-    calib.keep_labels, which stays the sequential policy's setting."""
-    if policy(cfg) == "ds4":
+    """The labels an item is kept for (reviewed at S9R, then S10).  calib.policy = "ds4" and "frontier" have their
+    own scales so their keep sets do not depend on calib.keep_labels (the sequential policy's setting)."""
+    pol = policy(cfg)
+    if pol == "ds4":
         return set(DS4_KEEP if cfg["calib"].get("ds4_keep_medium", True) else DS4_KEEP_HARD_ONLY)
+    if pol == "frontier":
+        return set(FRONTIER_KEEP)
     return set(cfg["calib"].get("keep_labels") or ())
 
 
@@ -305,10 +346,11 @@ def wanted_limits(cfg: dict) -> dict:
 
 
 def current_runs(runs: list[dict], cfg: dict) -> list[dict]:
-    """The runs the ds4 rule counts: launched under policy ds4 on a package with the configured limits.  Earlier
-    runs (another rule, a 2 h / 2-CPU package) stay in runs.json and their job dirs are kept, but do not count."""
+    """The runs the wave policy counts: launched under the active policy on a package with the configured limits.
+    Earlier runs (another rule, a 2 h / 2-CPU package) stay in runs.json and their job dirs are kept, but do not count."""
     want = wanted_limits(cfg)
-    return [r for r in runs if r.get("policy") == "ds4" and r.get("limits") == want
+    pol = policy(cfg)
+    return [r for r in runs if r.get("policy") == pol and r.get("limits") == want
             and not r.get("obsolete_probe_job")]
 
 
@@ -465,6 +507,154 @@ def _ds4_flags(cnt, label):
     if cnt["opus_timeouts"]:
         flags.append(f"opus_timeouts_{cnt['opus_timeouts']}")
     return flags
+
+
+# ------------------------------------------------------------------ calib.policy = "frontier" (Gemini 4 Neon + Opus 5.5)
+# Direct frontier verification without DeepSeek pre-screen: each configured stage in calib.frontier_order
+# ("neon", "teacher" / alias "opus") must stay <= 50% pass rate (passes <= target // 2).
+# - Fast-screen: frontier_neon_runs = 1 (0/1 passes, 1/1 drops immediately as neon_easy).
+# - Official pass@4: runs = 4 with frontier_expand_on_three = true (0-2/4 passes; 3/4 expands to 8 requiring <= 4/8;
+#   4/4 or >= 5/8 drops immediately as neon_easy / opus_easy).
+def frontier_stages(cfg: dict) -> list[tuple[str, int, int | None]]:
+    """Ordered active stages [(who, base_runs, batch_size)] for calib.policy = 'frontier'."""
+    c = cfg["calib"]
+    out = []
+    seen = set()
+    for raw in c.get("frontier_order") or ["neon", "teacher"]:
+        who = "teacher" if raw == "opus" else raw
+        if who in seen or who not in ("neon", "teacher"):
+            continue
+        seen.add(who)
+        n = int(c.get("frontier_neon_runs", 1) if who == "neon" else c.get("frontier_opus_runs", 4))
+        b = c.get("frontier_neon_batch_size") if who == "neon" else c.get("frontier_opus_batch_size")
+        if n > 0:
+            out.append((who, n, int(b) if b is not None else None))
+    return out
+
+
+def _frontier_stage_eval(decisive_who: list[dict], n_base: int, c: dict) -> dict:
+    """Evaluate one frontier role's decisive runs against the <= 50% (3/4 -> expand to 8) rule."""
+    can_expand = bool(c.get("frontier_expand_on_three", True)) and n_base == 4
+    exp_n = int(c.get("frontier_expand_runs", 8))
+    done_base = decisive_who[:n_base]
+    pass_base = sum(r["outcome"] == "pass" for r in done_base)
+    expanded = can_expand and len(done_base) >= 4 and pass_base == 3
+    target = exp_n if expanded else n_base
+    max_pass = target // 2
+    counted = decisive_who[:target]
+    done = len(counted)
+    passes = sum(r["outcome"] == "pass" for r in counted)
+    # Guaranteed easy even before all `target` runs settle:
+    # - expanded (target=8): > 4 passes (i.e. >= 5) cannot stay <= 50%
+    # - expandable n=4: 4 passes (4/4) drops directly without expanding (3/4 must finish #4 to distinguish 3/4 vs 4/4)
+    # - non-expandable: passes > target // 2 cannot stay <= 50%
+    if expanded:
+        guaranteed_easy = passes > max_pass
+    elif can_expand:
+        guaranteed_easy = passes >= 4
+    else:
+        guaranteed_easy = passes > max_pass
+    early_stop = bool(c.get("frontier_early_stop", True))
+    easy = guaranteed_easy and (early_stop or done >= target)
+    passed_gate = (done >= target) and not easy and (passes <= max_pass)
+    return dict(runs=counted, done=done, passes=passes, target=target, max_pass=max_pass,
+                expanded=expanded, easy=easy, passed_gate=passed_gate,
+                timeouts=sum(1 for r in counted if is_timeout(r)))
+
+
+def frontier_counts(runs: list[dict], cfg: dict) -> dict:
+    c = cfg["calib"]
+    real = [r for r in decisive_runs(current_runs(runs, cfg), cfg) if r.get("outcome") is not None]
+    stages = frontier_stages(cfg)
+    by_who = {}
+    for who, n_base, _ in stages:
+        by_who[who] = _frontier_stage_eval([r for r in real if r.get("who") == who], n_base, c)
+    neon = by_who.get("neon") or dict(runs=[], done=0, passes=0, target=0, max_pass=0, expanded=False,
+                                      easy=False, passed_gate=True, timeouts=0)
+    tea = by_who.get("teacher") or dict(runs=[], done=0, passes=0, target=0, max_pass=0, expanded=False,
+                                        easy=False, passed_gate=True, timeouts=0)
+    return dict(stages=stages, by_who=by_who,
+                neon=neon["runs"], tea=tea["runs"],
+                neon_pass=neon["passes"], neon_n=neon["done"], neon_target=neon["target"],
+                neon_timeouts=neon["timeouts"], neon_expanded=neon["expanded"],
+                opus_pass=tea["passes"], opus_n=tea["done"], opus_target=tea["target"],
+                opus_timeouts=tea["timeouts"], opus_expanded=tea["expanded"])
+
+
+def frontier_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
+    """("run", who, k) | ("wait", None, 0) | ("label", label, 0) for calib.policy = 'frontier'."""
+    c = cfg["calib"]
+    try:
+        cnt = frontier_counts(runs, cfg)
+    except _Park as e:
+        return "label", str(e), 0
+    cur = current_runs(runs, cfg)
+    pend = [r for r in cur if r.get("outcome") is None]
+    stages = cnt["stages"]
+    if not stages:
+        return "label", "parked:frontier_no_stages", 0
+    # Check if an earlier stage already settled as easy (drop immediately without running later stages)
+    decided_label = None
+    for who, _, _ in stages:
+        ev = cnt["by_who"][who]
+        if ev["easy"]:
+            decided_label = "neon_easy" if who == "neon" else "opus_easy"
+            break
+        if not ev["passed_gate"]:
+            break
+    else:
+        total_pass = sum(cnt["by_who"][who]["passes"] for who, _, _ in stages)
+        decided_label = "hard" if total_pass > 0 else "frontier"
+    park = None if decided_label else ds4_infra_park(cur, cfg)
+    if park:
+        return ("wait", None, 0) if pend else ("label", park, 0)
+    if decided_label:
+        return "label", decided_label, 0
+    for who, _, batch in stages:
+        ev = cnt["by_who"][who]
+        if ev["passed_gate"]:
+            continue
+        if who == "teacher" and not c.get("teacher_available", True):
+            return "label", "parked:teacher_unavailable", 0
+        if who == "neon" and not c.get("neon_available", True):
+            return "label", "parked:neon_unavailable", 0
+        done = ev["done"]
+        target = ev["target"]
+        pend_w = sum(1 for r in pend if r.get("who") == who)
+        if batch is not None:
+            wave_target = min(target, ((done // batch) + 1) * batch)
+            k = wave_target - done - pend_w
+        else:
+            k = target - done - pend_w
+        return ("run", who, k) if k > 0 else ("wait", None, 0)
+    return "wait", None, 0
+
+
+def frontier_summary(cnt: dict, cfg: dict, label: str) -> dict:
+    flags = []
+    if cnt["neon_timeouts"]:
+        flags.append(f"neon_timeouts_{cnt['neon_timeouts']}")
+    if cnt["opus_timeouts"]:
+        flags.append(f"opus_timeouts_{cnt['opus_timeouts']}")
+    if cnt["neon_expanded"]:
+        flags.append("neon_expanded_8")
+    if cnt["opus_expanded"]:
+        flags.append("opus_expanded_8")
+    return dict(neon_pass=cnt["neon_pass"], neon_n=cnt["neon_n"],
+                opus_pass=cnt["opus_pass"], opus_n=cnt["opus_n"],
+                policy=policy_tag(cfg), flags=flags)
+
+
+def wave_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
+    return frontier_plan(runs, cfg) if policy(cfg) == "frontier" else ds4_plan(runs, cfg)
+
+
+def wave_counts(runs: list[dict], cfg: dict) -> dict:
+    return frontier_counts(runs, cfg) if policy(cfg) == "frontier" else ds4_counts(runs, cfg)
+
+
+def wave_summary(cnt: dict, cfg: dict, label: str) -> dict:
+    return frontier_summary(cnt, cfg, label) if policy(cfg) == "frontier" else ds4_summary(cnt, cfg, label)
 
 
 def _sequential_rule(glm, tea, c, hardened):
@@ -701,12 +891,14 @@ def _ref(import_path: str | None, builtin_key: str, builtin: str) -> dict:
     return {"import_path": import_path} if import_path else {builtin_key: builtin}
 
 
-def agent_effort(cfg: dict, who: str) -> str:
-    """Claude Code --effort of an S9 role: student (glm) calib.student_effort, teacher calib.teacher_effort, review
-    review.effort (None = the teacher's).  Works on the plain cfg and on review_cfg(cfg)."""
+def agent_effort(cfg: dict, who: str) -> str | None:
+    """Agent --effort of an S9 role: student (glm) calib.student_effort, teacher calib.teacher_effort,
+    neon calib.neon_effort (None = default from model name), review review.effort (None = the teacher's)."""
     c = cfg["calib"]
     if who == "glm":
         return c.get("student_effort") or "max"
+    if who == "neon":
+        return c.get("neon_effort")
     if who == "review":
         return (cfg.get("review") or {}).get("effort") or c.get("teacher_effort") or "high"
     return c.get("teacher_effort") or "high"
@@ -715,10 +907,18 @@ def agent_effort(cfg: dict, who: str) -> str:
 def apply_current_effort(cfg: dict, who: str, conf: dict) -> bool:
     """An unsent job config prepared before an effort change takes the current effort.  True if changed."""
     changed = False
+    effort = agent_effort(cfg, who)
     for a in conf.get("agents") or []:
         kw = a.get("kwargs")
-        if isinstance(kw, dict) and "reasoning_effort" in kw and kw["reasoning_effort"] != agent_effort(cfg, who):
-            kw["reasoning_effort"] = agent_effort(cfg, who)
+        if isinstance(kw, dict) and "reasoning_effort" in kw:
+            if effort is None:
+                kw.pop("reasoning_effort", None)
+                changed = True
+            elif kw["reasoning_effort"] != effort:
+                kw["reasoning_effort"] = effort
+                changed = True
+        elif effort is not None and who == "neon":
+            a.setdefault("kwargs", {})["reasoning_effort"] = effort
             changed = True
     return changed
 
@@ -729,6 +929,14 @@ def job_config(cfg: dict, pkg: Path, who: str, job_name: str) -> dict:
         agent = {**_ref(c.get("student_agent"), "name", c["harness"]), "model_name": c["student_model"],
                  "kwargs": {"version": c["cc_version"], "reasoning_effort": agent_effort(cfg, who)},
                  "env": dict(AGENT_ENV)}
+    elif who == "neon":
+        kw = {}
+        if c.get("neon_binary_path"):
+            kw["binary_path"] = str(c["neon_binary_path"])
+        if c.get("neon_effort"):
+            kw["reasoning_effort"] = str(c["neon_effort"])
+        agent = {**_ref(c.get("neon_agent"), "name", "antigravity-cli"), "model_name": c["neon_model"],
+                 **({"kwargs": kw} if kw else {})}
     else:
         agent = {**_ref(c.get("teacher_agent"), "name", c["harness"]), "model_name": c["teacher_model"],
                  "kwargs": {"version": c["cc_version"], "reasoning_effort": agent_effort(cfg, who),
@@ -827,15 +1035,15 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(conf, indent=1))
     p = p.resolve()
-    launcher = c.get("student_launcher") if who == "glm" else c.get("teacher_launcher")
-    model = c["student_model"] if who == "glm" else c["teacher_model"]
+    launcher = role_launcher(c, who)
+    model = role_model(c, who)
     root = role(c, who, "harbor_root")
     command = manual_command(item_dir, job_name, n, cfg.get("config_path"))
     rec = dict(who=who, n=n, item=item_dir.name, model=model, job_name=job_name, config=str(p),
                command=command, state="intent", submitted=False, remote_route=is_remote_launcher(c, launcher),
                ts=time.time(), job_dir=str(Path(c["jobs_dir"]) / job_name), task=conf["tasks"][0]["path"],
                outcome=None, epoch=epoch, policy=policy(cfg), limits=task_limits(Path(conf["tasks"][0]["path"])))
-    if rec["policy"] == "ds4":
+    if is_wave_policy(cfg):
         copied = Path(rec["task"]).resolve() != (item_dir / "pkg").resolve()
         why = stale_prepared(cfg, item_dir, who, epoch) if copied else None
         if why:
@@ -853,8 +1061,9 @@ def prepare(cfg: dict, item_dir: Path, who: str, n: int, epoch: int = 0) -> dict
         # an automatic launch would only burn a sandbox; a printed command is for a human, who can add the host
         rec["blocked" if c.get("allow_submit") else "warning"] = why
     if c.get("allow_submit") and not (launcher and root):
-        rec["blocked"] = (f"calib.allow_submit needs calib.harbor_root and calib.{'student' if who == 'glm' else 'teacher'}"
-                          "_launcher (or set allow_submit=false and run the printed command yourself)")
+        lkey = "student_launcher" if who == "glm" else ("neon_launcher" if who == "neon" else "teacher_launcher")
+        rec["blocked"] = (f"calib.allow_submit needs calib.harbor_root and calib.{lkey}"
+                          " (or set allow_submit=false and run the printed command yourself)")
     return rec
 
 
@@ -883,7 +1092,7 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
     prev = _prepare_receipt(recp)
     if (not epoch and not image and not cfg["calib"].get("prepare_command") and not recp.exists()
             and not read_json(item_dir / "state.json", {}).get("require_prepared_receipt")):
-        if policy(cfg) == "ds4":
+        if is_wave_policy(cfg):
             try:
                 matches = (out / "task.toml").is_file() and context_sha256(pkg) == context_sha256(out)
             except (ValueError, OSError) as exc:
@@ -915,7 +1124,7 @@ def bind_launch_task(cfg, item_dir, rec, conf):
         tasks[0]["path"] = str(current)
         write_json(Path(rec["config"]), conf)
     rec["task"] = str(current)
-    if rec.get("policy") == "ds4" and not rec.get("pkg_sha"):
+    if rec.get("policy") in ("ds4", "frontier") and not rec.get("pkg_sha"):
         rec["pkg_sha"] = pkg_sha(item_dir / "pkg")
     return None
 
@@ -1208,7 +1417,7 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
     crash at any point is recoverable. Resume submits an unsent intent, or reconciles its launch permit."""
     c = cfg["calib"]
 
-    launcher = rec.get("launcher_script") or c.get("student_launcher" if rec["who"] == "glm" else "teacher_launcher")
+    launcher = rec.get("launcher_script") or role_launcher(c, rec["who"])
     rec.setdefault("remote_route", is_remote_launcher(c, launcher))
 
     def reserve_job(send=False):
@@ -1287,7 +1496,7 @@ def _start_launcher(cfg, rec, ledger, save, reserve_job):
     item_dir = Path(rec["config"]).parent.parent
     log = item_dir / "calib" / (rec["job_name"] + ".log")
     log.parent.mkdir(parents=True, exist_ok=True)
-    launcher = rec.get("launcher_script") or c.get("student_launcher" if rec["who"] == "glm" else "teacher_launcher")
+    launcher = rec.get("launcher_script") or role_launcher(c, rec["who"])
     root = rec.get("launcher_root") or role(c, rec["who"], "harbor_root")
     if not (launcher and root):
         err = "no launcher / harbor_root for this role"
@@ -1779,20 +1988,57 @@ def _load(p: Path):
 
 def _api_status(trial: Path) -> tuple[int | None, str | None]:
     f = trial / "agent" / "claude-code.txt"
-    if not f.exists():
+    if f.exists():
+        for line in reversed(f.read_text(errors="replace").splitlines()):
+            if '"type"' in line:
+                try:
+                    o = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(o, dict) or o.get("type") != "result":
+                    continue
+                message = (o.get("result") or "")[:200]
+                marked = (o.get("is_error") or str(o.get("subtype", "")).startswith("error")
+                          or re.match(r"^\s*(?:API\s*Error\b|rate[ _-]?limit exceeded\b)", message, re.I))
+                return o.get("api_error_status"), message if marked else None
         return None, None
-    for line in reversed(f.read_text(errors="replace").splitlines()):
-        if '"type"' in line:
+    # Antigravity CLI (Gemini 4 Neon via AgyOAuth): surface quota / auth / transport failures as infra,
+    # never as a false model failure. Inspect stderr and structured error/result JSON events only (never
+    # arbitrary tool stdout).
+    agy_err = trial / "agent" / "antigravity-cli.err"
+    agy_stream = trial / "agent" / "antigravity-stream.jsonl"
+    chunks = []
+    if agy_err.exists():
+        err_txt = agy_err.read_text(errors="replace")[-4000:].strip()
+        if err_txt:
+            chunks.append(err_txt)
+    if agy_stream.exists():
+        for line in reversed(agy_stream.read_text(errors="replace").splitlines()):
+            if '"error"' not in line and '"is_error"' not in line and '"RESOURCE_EXHAUSTED"' not in line:
+                continue
             try:
                 o = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(o, dict) or o.get("type") != "result":
+            if not isinstance(o, dict):
                 continue
-            message = (o.get("result") or "")[:200]
-            marked = (o.get("is_error") or str(o.get("subtype", "")).startswith("error")
-                      or re.match(r"^\s*(?:API\s*Error\b|rate[ _-]?limit exceeded\b)", message, re.I))
-            return o.get("api_error_status"), message if marked else None
+            ev = o.get("event") or o.get("type")
+            if ev in ("tool_result", "tool_use"):
+                continue
+            if ev == "error" or (ev == "result" and o.get("is_error")) or isinstance(o.get("error"), (str, dict)):
+                msg_part = o.get("message") or o.get("result") or o.get("error") or ""
+                chunks.append(str(msg_part)[:500])
+                break
+    if not chunks:
+        return None, None
+    combined = "\n".join(chunks)
+    if re.search(r"\b(?:RESOURCE_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED|MODEL_CAPACITY_EXHAUSTED"
+                 r"|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b"
+                 r"|rate[ _-]?limit|quota\s+exceeded|too\s+many\s+requests|oauth\s+token"
+                 r"|\bHTTP\s+(?:401|402|403|429|500|502|503|504)\b", combined, re.I):
+        m_code = re.search(r"\b(401|402|403|429|500|502|503|504)\b", combined)
+        code = int(m_code[1]) if m_code else 429
+        return code, combined.strip()[-200:]
     return None, None
 
 
