@@ -377,16 +377,46 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     ])
     assert calib.classify_trial(t_prose_503, "google/gemini-4-neon-xhigh")["outcome"] == "fail"
 
-    # Round 3 P1-1: negated HTTP codes and named tokens in INFO/stderr -> real fail, NOT infra
+    # Round 3 P1-1 & Round 4 P1-1: negated / INFO / bracketed DEBUG stderr -> real fail, NOT infra
     for idx, line in enumerate([
         "INFO: no RATE_LIMIT_EXCEEDED errors\n",
         "INFO: no HTTP 429 errors\n",
         "no HTTP 429 errors observed\n",
         "no RATE_LIMIT_EXCEEDED errors\n",
+        "no RPC error: UNAVAILABLE\n",
+        "no invalid_grant errors\n",
+        "[DEBUG] HTTP 429 retry test\n",
+        "Error: no HTTP 429 errors\n",
+        "Error: no invalid_grant errors\n",
     ]):
         t_neg = _mk_trial(f"neg_err_{idx}", err_txt=line)
         r_neg = calib.classify_trial(t_neg, "google/gemini-4-neon-xhigh")
         assert r_neg["outcome"] == "fail" and r_neg["api_status"] is None
+
+    # Round 4 P0-1: failed terminal status MUST NOT erase earlier provider failure; named `code` detected
+    t_done_failed = _mk_trial(
+        "done_status_failed",
+        err_txt='AGY_ERROR: {"status":503}\n',
+        events=[
+            {"event": "error", "status": 503},
+            {"event": "done", "status": "failed"},
+        ],
+    )
+    r_df = calib.classify_trial(t_done_failed, "google/gemini-4-neon-xhigh")
+    assert r_df["outcome"] == "infra" and r_df["api_status"] == 503
+
+    t_named_code = _mk_trial("result_named_code", events=[{"event": "result", "code": "RESOURCE_EXHAUSTED"}])
+    r_nc = calib.classify_trial(t_named_code, "google/gemini-4-neon-xhigh")
+    assert r_nc["outcome"] == "infra" and r_nc["api_status"] == 429
+
+    # Round 4 P0-2: unrelated negated phrase on the same error line MUST NOT discard affirmative HTTP 503
+    for idx, line in enumerate([
+        "Error: HTTP 503, not rate limited\n",
+        "Error: HTTP 503 after 0 HTTP retries\n",
+    ]):
+        t_aff = _mk_trial(f"aff_err_{idx}", err_txt=line)
+        r_aff = calib.classify_trial(t_aff, "google/gemini-4-neon-xhigh")
+        assert r_aff["outcome"] == "infra" and r_aff["api_status"] == 503
 
 
 def test_round3_n_attempts_frozen_seq_adoption_and_epoch_exactness(tmp_path):

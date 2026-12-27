@@ -2087,6 +2087,25 @@ _AGY_STATUS_CODES = {
     "INTERNAL": 500,
     "DEADLINE_EXCEEDED": 504,
 }
+_AGY_OK_STATUSES = {"OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "COMPLETE", "DONE"}
+_AGY_ERR_LINE_PREFIX = re.compile(
+    r"^(?:Error|Fatal|API\s+Error|gRPC\s+Error|RPC\s+Error|Exception)\s*:\s+", re.I
+)
+_AGY_LOCAL_NEG = re.compile(
+    r"(?:^|[\s,:;(])(?:not|no|never|without|zero|0)(?:\s+(?:being|any))?\s+$", re.I
+)
+_AGY_TEXT_PATTERNS = (
+    (re.compile(r"(?:HTTP(?:/[12](?:\.\d)?)?|status(?:_code)?[:=\s]+)\s*(401|402|403|429|500|502|503|504)\b", re.I),
+     lambda m: int(m[1])),
+    (re.compile(r"\b(RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED)\b"),
+     lambda m: _AGY_STATUS_CODES[m[1]]),
+    (re.compile(r"(?:gRPC|RPC|API|upstream|server|backend)\s+error[^\n]{0,120}\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b", re.I),
+     lambda m: _AGY_STATUS_CODES[m[1].upper()]),
+    (re.compile(r"(?:rate[ _-]?limit(?:ed|\s+exceeded)|quota\s+exceeded|too\s+many\s+requests)", re.I),
+     lambda m: 429),
+    (re.compile(r"\binvalid_grant\b|oauth\s+token\s+(?:expired|invalid|revoked|missing|not\s+found|refresh\s+failed|failed)", re.I),
+     lambda m: 401),
+)
 
 
 def _agy_int_status(val) -> int | None:
@@ -2103,56 +2122,24 @@ def _agy_int_status(val) -> int | None:
     return None
 
 
-def _agy_match_provider_text(text: str) -> tuple[int | None, str | None]:
-    """Match explicit affirmative provider / auth / transport failures in unstructured text only (never INFO/DEBUG
-    logs or negated statements like 'no HTTP 429 errors' / 'not rate limited' / 'OAuth token refreshed')."""
+def _agy_match_provider_text(text: str, *, require_error_prefix: bool = True) -> tuple[int | None, str | None]:
+    """Match affirmative provider / auth / transport failures with per-match local negation.
+    When `require_error_prefix=True` (unstructured stderr lines outside AGY_ERROR), only lines starting with an
+    explicit error prefix (`Error:`, `Fatal:`, etc.) are scanned so INFO/DEBUG/warning/prose lines never trigger."""
     if not text:
         return None, None
-    neg_err = re.compile(
-        r"\b(?:not|no|never|without|zero|0)\s+(?:being\s+)?(?:any\s+)?"
-        r"(?:HTTP\b|status(?:_code)?\b|rate[ _-]?limit|quota|too\s+many\s+requests|"
-        r"RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|"
-        r"UNAUTHENTICATED|PERMISSION_DENIED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)",
-        re.I,
-    )
     for line in reversed(text.splitlines()):
         s = line.strip()
         if not s:
             continue
-        if re.match(r"^(?:INFO|DEBUG)\b[:\s-]", s, re.I) or neg_err.search(s):
+        if require_error_prefix and not _AGY_ERR_LINE_PREFIX.match(s):
             continue
-        m_http = re.search(
-            r"(?:HTTP(?:/[12](?:\.\d)?)?|status(?:_code)?[:=\s]+)\s*(401|402|403|429|500|502|503|504)\b",
-            s, re.I,
-        )
-        m_tok = re.search(
-            r"\b(RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED)\b",
-            s,
-        )
-        m_rpc = re.search(
-            r"(?:gRPC|RPC|API|upstream|server|backend)\s+error[^\n]{0,120}\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b",
-            s, re.I,
-        )
-        m_quota = re.search(
-            r"(?:rate[ _-]?limit(?:ed|\s+exceeded)|quota\s+exceeded|too\s+many\s+requests)", s, re.I
-        )
-        m_auth = re.search(
-            r"\binvalid_grant\b|oauth\s+token\s+(?:expired|invalid|revoked|missing|not\s+found|refresh\s+failed|failed)",
-            s, re.I,
-        )
-        code = None
-        if m_http:
-            code = int(m_http[1])
-        elif m_tok:
-            code = _AGY_STATUS_CODES[m_tok[1]]
-        elif m_rpc:
-            code = _AGY_STATUS_CODES[m_rpc[1].upper()]
-        elif m_quota:
-            code = 429
-        elif m_auth:
-            code = 401
-        if code is not None:
-            return code, s[-200:]
+        for pat, code_fn in _AGY_TEXT_PATTERNS:
+            for m in pat.finditer(s):
+                prefix = s[max(0, m.start() - 28):m.start()]
+                if _AGY_LOCAL_NEG.search(prefix):
+                    continue
+                return code_fn(m), s[-200:]
     return None, None
 
 
@@ -2165,11 +2152,21 @@ def _has_nonempty_error(o: dict) -> bool:
     return False
 
 
+def _terminal_status_failed(o: dict) -> bool:
+    """Positive allowlist: a terminal event carrying a non-OK status/state/outcome string (e.g. 'failed',
+    'error', 'aborted', 'crashed') must be treated as failed, never as a successful completion."""
+    for k in ("status", "state", "outcome"):
+        v = o.get(k)
+        if isinstance(v, str) and v.strip():
+            if v.strip().upper() not in _AGY_OK_STATUSES:
+                return True
+    return False
+
+
 def _extract_agy_event_error(o: dict, *, allow_text: bool = True) -> tuple[int | None, str | None]:
     """Extract (http_status, message) from a top-level Antigravity CLI error/result event or AGY_ERROR payload,
-    preserving nested structured codes/statuses (numeric or named) even when an outer message is present.
-    When `allow_text=False` (non-error terminal events), only structured status/code fields are inspected so
-    ordinary assistant summary prose mentioning HTTP codes cannot trigger a false infra error."""
+    preserving nested structured codes/statuses (numeric or named across all code/status fields) even when an
+    outer message is present.  When `allow_text=False`, only structured code/status fields are inspected."""
     objs = [o]
     err = o.get("error")
     if isinstance(err, dict):
@@ -2183,7 +2180,7 @@ def _extract_agy_event_error(o: dict, *, allow_text: bool = True) -> tuple[int |
         for k in ("code", "status", "status_code", "http_status", "api_error_status"):
             if code is None:
                 code = _agy_int_status(cur.get(k))
-        for k in ("status", "reason", "type"):
+        for k in ("code", "status", "reason", "type"):
             v = cur.get(k)
             if isinstance(v, str) and v.strip().upper() in _AGY_STATUS_CODES:
                 status_tok = v.strip().upper()
@@ -2201,7 +2198,7 @@ def _extract_agy_event_error(o: dict, *, allow_text: bool = True) -> tuple[int |
         if status_tok and status_tok not in summary:
             summary = f"{status_tok}: {summary}"
         return code, summary[:200]
-    return _agy_match_provider_text(joined) if allow_text else (None, None)
+    return _agy_match_provider_text(joined, require_error_prefix=False) if allow_text else (None, None)
 
 
 def _api_status(trial: Path) -> tuple[int | None, str | None]:
@@ -2221,7 +2218,7 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
                 return o.get("api_error_status"), message if marked else None
         return None, None
     # Antigravity CLI (Gemini 4 Neon via AgyOAuth): surface terminal provider quota / auth / 5xx failures as infra,
-    # while respecting recovered retries (cleared by a later terminal success event) and ignoring tool outputs.
+    # while respecting recovered retries (cleared only by an unambiguous terminal OK event) and ignoring tool outputs.
     agy_err = trial / "agent" / "antigravity-cli.err"
     agy_stream = trial / "agent" / "antigravity-stream.jsonl"
     saw_terminal_ok = False
@@ -2239,20 +2236,20 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
             ev = o.get("event") or o.get("type")
             if ev in ("tool_result", "tool_use"):
                 continue
-            explicit_err = (ev == "error" or bool(o.get("is_error")) or _has_nonempty_error(o))
             terminal_ev = ev in ("result", "done", "complete", "completed", "final")
+            explicit_err = (ev == "error" or bool(o.get("is_error")) or _has_nonempty_error(o)
+                            or (terminal_ev and _terminal_status_failed(o)))
             if not explicit_err and not terminal_ev:
                 continue
             code, msg = _extract_agy_event_error(o, allow_text=explicit_err)
             if explicit_err or code is not None:
-                # Any error event (including failed terminal events or structured error statuses on result/done)
-                # invalidates an earlier terminal success so fatal stderr markers (AGY_ERROR) are never suppressed.
+                # Any error or failed terminal status invalidates an earlier terminal success and preserves
+                # earlier explicit provider failures so fatal stderr markers (AGY_ERROR) are never suppressed.
                 saw_terminal_ok = False
                 if code is not None:
                     terminal_err = (code, msg)
             elif terminal_ev:
-                # A definitive process-completion success event supersedes earlier recovered retries.
-                # (Intermediate per-turn events such as turn_complete do NOT suppress fatal stderr markers.)
+                # An unambiguous process-completion success event supersedes earlier recovered retries.
                 terminal_err = (None, None)
                 saw_terminal_ok = True
     if terminal_err[0] is not None:
@@ -2273,7 +2270,7 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
                         code, msg = _extract_agy_event_error(payload)
                         if code is not None:
                             return code, msg
-            return _agy_match_provider_text(err_txt)
+            return _agy_match_provider_text(err_txt, require_error_prefix=True)
     return None, None
 
 
