@@ -1184,12 +1184,17 @@ def _config_verifier_identity(conf: dict) -> dict:
 
 def check_frontier_config(rec: dict, conf: dict, *, partial: bool = False) -> None:
     """Validate that a frontier Harbor config (pre-launch or completed job) matches the intent's persisted
-    verifier_identity (exact single agent, single task, n_attempts == 1, matching model / agent / reasoning_effort)."""
+    verifier_identity (exact single agent, single task, n_attempts == 1, matching model / agent / reasoning_effort).
+
+    Harbor serializes ``job_dir/config.json`` with ``exclude_defaults=True``, omitting ``n_attempts`` when it equals
+    Harbor's default ``1`` (consistent with ``configured_trial_set`` reading ``config.get("n_attempts", 1)``).
+    An explicit non-1 value (including ``None``, ``0``, ``2``, ``True``) is still rejected.
+    """
     if rec.get("policy") != "frontier" or not isinstance(rec.get("verifier_identity"), dict):
         return
     agents = conf.get("agents")
     tasks = conf.get("tasks")
-    n_attempts = conf.get("n_attempts")
+    n_attempts = conf.get("n_attempts", 1)
     if not partial:
         if type(n_attempts) is not int or n_attempts != 1:
             raise ValueError(f"job identity mismatch: frontier requires n_attempts == 1, got {n_attempts!r}")
@@ -1198,8 +1203,10 @@ def check_frontier_config(rec: dict, conf: dict, *, partial: bool = False) -> No
         if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
             raise ValueError("job identity mismatch: frontier requires exactly one task")
     else:
-        if n_attempts is not None and (type(n_attempts) is not int or n_attempts != 1):
-            raise ValueError(f"job identity mismatch: frontier requires n_attempts == 1, got {n_attempts!r}")
+        if "n_attempts" in conf and conf["n_attempts"] is not None and (
+            type(conf["n_attempts"]) is not int or conf["n_attempts"] != 1
+        ):
+            raise ValueError(f"job identity mismatch: frontier requires n_attempts == 1, got {conf['n_attempts']!r}")
         if not isinstance(agents, list) or not agents or not isinstance(agents[0], dict):
             return
     got = _config_verifier_identity(conf)
