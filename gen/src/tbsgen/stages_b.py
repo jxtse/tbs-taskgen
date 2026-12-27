@@ -1756,6 +1756,32 @@ def _frontier_needs_recalib(P, it) -> bool:
     return not decisive
 
 
+def _current_frontier_cohort(P, it) -> dict | None:
+    """Current decisive frontier decision + counted cohort signature, or None when not under a decisive frontier plan."""
+    if calib.policy(P.cfg) != "frontier":
+        return None
+    decisive, what = _ds4_plan_decision(P, it)
+    if not decisive or not what:
+        return None
+    pkg_runs = _package_runs(it, _job_runs(P.cfg, it, "S9"))
+    return calib.frontier_cohort_signature(pkg_runs, P.cfg, what)
+
+
+def _frontier_review_stale(P, it, review_runs: list[dict]) -> bool:
+    """True under calib.policy = 'frontier' when an S9R item's decisive kept label or counted evidence cohort
+    changed since the current review round was entered/prepared, requiring a fresh review round."""
+    if calib.policy(P.cfg) != "frontier":
+        return False
+    decisive, plan_lbl = _ds4_plan_decision(P, it)
+    if not decisive or not plan_lbl or plan_lbl not in calib.keep_labels(P.cfg):
+        return False
+    cur_cohort = _current_frontier_cohort(P, it)
+    if plan_lbl != it.state.get("calib_label"):
+        return True
+    return any(r.get("outcome") in (None, "done") and r.get("frontier_review_cohort") != cur_cohort
+               for r in review_runs)
+
+
 def _started_frontier_intents(runs):
     return [r for r in runs if r.get("who") in ("glm", "neon", "teacher") and r.get("outcome") is None
             and r.get("state") in ("intent", "reserved") and calib.job_started(r)]
@@ -2099,7 +2125,8 @@ def manual_launch(P, it, job, attempt):
             _cancel_surplus_teachers(P, it, runs)
             _cancel_surplus_students(P, it, runs)
             _cancel_obsolete_policy_intents(P, it, runs)
-        elif _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it):
+        elif (_ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)
+              or _frontier_needs_recalib(P, it) or _frontier_review_stale(P, it, runs)):
             for r in runs:
                 if _unstarted(r) and not calib.remote_job(r, P.ledger) and not (
                         r.get("launch_permit") and not Path(r["launch_permit"]).exists()):
@@ -2108,6 +2135,8 @@ def manual_launch(P, it, job, attempt):
             pol = calib.policy(P.cfg)
             if _frontier_needs_recalib(P, it):
                 raise ValueError("item requires current frontier calibration before review")
+            if _frontier_review_stale(P, it, runs):
+                raise ValueError("review was prepared for a different frontier decision/cohort")
             raise ValueError(f"item is ineligible for review under {pol} policy")
         rec = next((r for r in runs if r.get("job_name") == job), runs[-1] if runs else {})
         if (rec.get("job_name") != job or rec.get("attempt", rec.get("n")) != attempt
@@ -2524,6 +2553,10 @@ def review_gate(P, it, scopes=None, current=None) -> str | None:
         fp = review.frontier_problems(norm, _oracle_gate_ok(it))
         if fp:
             return "frontier not confirmed: " + "; ".join(fp)[:200]
+    if calib.policy(P.cfg) == "frontier":
+        cur_cohort = _current_frontier_cohort(P, it)
+        if cur_cohort is not None and v.get("frontier_review_cohort") != cur_cohort:
+            return "frontier review does not match current decision/cohort"
     return None
 
 
@@ -2726,7 +2759,9 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
                      and (_obsolete_policy_intents(P, runs) or _started_obsolete_policy_intents(P, runs))))):
         return True
     if P is not None and stage == "S9R" and (
-            _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it)):
+            _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)
+            or _frontier_needs_recalib(P, it) or _frontier_review_stale(P, it, [
+                r for r in runs if r.get("n") == int(it.state.get("review_round") or 1)])):
         pending_r = [r for r in runs if r.get("outcome") is None]
         if not any(calib.remote_job(r, P.ledger) for r in pending_r):
             return True
@@ -3147,7 +3182,9 @@ def _s9r(P, it):
     ineligible_ds4 = _ds4_ineligible_label(P, it)
     parked_ds4 = None if ineligible_ds4 else _ds4_parked_unreviewable(P, it)
     recalib_frontier = False if (ineligible_ds4 or parked_ds4) else _frontier_needs_recalib(P, it)
-    stop_s9r_ds4 = ineligible_ds4 or parked_ds4 or recalib_frontier
+    stale_frontier_rev = (False if (ineligible_ds4 or parked_ds4 or recalib_frontier)
+                          else _frontier_review_stale(P, it, runs))
+    stop_s9r_ds4 = ineligible_ds4 or parked_ds4 or recalib_frontier or stale_frontier_rev
     for rec in runs:                                     # reconcile interrupted submissions / dead launches
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
@@ -3230,6 +3267,19 @@ def _s9r(P, it):
                 return it.finish("waiting", "awaiting local review launcher termination before returning to S9 (frontier)")
         return _return_to_calibration(P, it)
     decisive_ds4, plan_lbl = _ds4_plan_decision(P, it)
+    if stale_frontier_rev and decisive_ds4 and plan_lbl:
+        if any(calib.remote_job(r, P.ledger) for r in pending):
+            return it.finish("waiting", "awaiting remote review run before fresh frontier review round")
+        if pending:
+            _abandon_runs(P, it, "active")
+            all_rnd = [r for r in read_json(it.p("review", "runs.json"), []) if r.get("n") == rnd]
+            if any(r.get("outcome") is None for r in all_rnd):
+                return it.finish("waiting", "awaiting local review termination before fresh frontier review round")
+        pkg_runs = _package_runs(it, _job_runs(P.cfg, it, "S9"))
+        it.state["calib_label"] = plan_lbl
+        it.state["calib_counts"] = calib.wave_summary(calib.wave_counts(pkg_runs, P.cfg), P.cfg, plan_lbl)
+        it.state["review_round"] = review.next_round(it.dir, it.state)
+        return it.goto("S9R", f"frontier decision/cohort changed -> fresh review ({plan_lbl})")
     if decisive_ds4 and plan_lbl and plan_lbl != it.state.get("calib_label") and (
             plan_lbl in calib.keep_labels(P.cfg) or plan_lbl.startswith("parked")):
         it.state["calib_label"] = plan_lbl
@@ -3292,6 +3342,10 @@ def _s9r(P, it):
         return it.finish("waiting", f"review round {rnd} queued: {full}")
     task = review.build_task(P.cfg, it.dir, it.state, rnd)
     rec = review.prepare(P.cfg, it.dir, task, rnd, len(all_rnd) + 1, epoch=epoch)
+    if calib.policy(P.cfg) == "frontier":
+        cohort = _current_frontier_cohort(P, it)
+        if cohort is not None:
+            rec["frontier_review_cohort"] = cohort
     if rec.get("blocked"):
         return it.finish("waiting", f"review blocked: {rec['blocked']}")
     if not c.get("allow_submit"):
@@ -3364,7 +3418,9 @@ def _ingest_review(P, it, rec, jd, *, remote, trial_dirs=None, settlement=None, 
         body = dict(raw if isinstance(raw, dict) else {"_raw": raw}, _normalized=res["verdict"],
                     verifier_reward=res["verifier_reward"], model=rec.get("model"),
                     review_task_sha=rec.get("review_task_sha"),
-                    pkg_sha=rec.get("pkg_sha"), calib_epoch=rec.get("calib_epoch", 0), job=rec["job_name"])
+                    pkg_sha=rec.get("pkg_sha"), calib_epoch=rec.get("calib_epoch", 0), job=rec["job_name"],
+                    **({"frontier_review_cohort": rec["frontier_review_cohort"]}
+                       if rec.get("frontier_review_cohort") is not None else {}))
         jf = d / f"{rec['job_name']}.verdict.json"           # one immutable verdict per job
         if not jf.exists():
             write_json(jf, body)
@@ -3514,9 +3570,24 @@ def _route_review(P, it, rec: dict, rnd: int):
     if rec.get("outcome") != "done" or rec.get("verdict") != verdict:
         _save_review(it, dict(rec, outcome="done", verdict=verdict))
     # the current verdict (S10's review gate checks round, calibration epoch and package hash)
-    write_json(it.p("review", "verdict.json"), dict(v, _normalized=norm, round=rnd, model=rec.get("model"),
-                                                    calib_epoch=int(rec.get("calib_epoch") or 0),
-                                                    pkg_sha=rec.get("pkg_sha"), job=rec.get("job_name")))
+    write_json(it.p("review", "verdict.json"), dict(
+        v, _normalized=norm, round=rnd, model=rec.get("model"),
+        calib_epoch=int(rec.get("calib_epoch") or 0),
+        pkg_sha=rec.get("pkg_sha"), job=rec.get("job_name"),
+        **({"frontier_review_cohort": rec["frontier_review_cohort"]}
+           if rec.get("frontier_review_cohort") is not None else {}),
+    ))
+    if verdict == "pass" and calib.policy(P.cfg) == "frontier":
+        cur_cohort = _current_frontier_cohort(P, it)
+        if cur_cohort is None:
+            return _return_to_calibration(P, it)
+        if rec.get("frontier_review_cohort") != cur_cohort or cur_cohort["label"] != it.state.get("calib_label"):
+            pkg_runs = _package_runs(it, _job_runs(P.cfg, it, "S9"))
+            plan_lbl = cur_cohort["label"]
+            it.state["calib_label"] = plan_lbl
+            it.state["calib_counts"] = calib.wave_summary(calib.wave_counts(pkg_runs, P.cfg), P.cfg, plan_lbl)
+            it.state["review_round"] = review.next_round(it.dir, it.state)
+            return it.goto("S9R", f"frontier decision/cohort changed -> fresh review ({plan_lbl})")
     if (verdict == "pass" and calib.policy(P.cfg) == "ds4" and it.state.get("calib_label") in calib.DS4_LEGACY
             and _needs_ds4_rescore(P, it)):
         return _return_to_calibration(P, it)

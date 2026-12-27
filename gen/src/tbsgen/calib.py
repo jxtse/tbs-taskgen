@@ -43,8 +43,14 @@ from .runner import public_digests
 from .state import item_lock, read_json, write_json
 from .taskhash import context_sha256, pkg_sha
 
-INFRA_EXC = {"NetworkConnectionError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError", "CancelledError",
-             "UnknownApiError", "RateLimitError", "AgentInstallError"}
+INFRA_EXC = {
+    "NetworkConnectionError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError", "CancelledError",
+    "UnknownApiError", "RateLimitError", "AgentInstallError",
+    # Harbor BaseInstalledAgent / AntigravityCli provider & auth infrastructure exceptions
+    "ApiError", "ApiRateLimitError", "ApiUsageLimitError", "ApiOverloadedError",
+    "ApiInternalServerError", "ApiResponseStalledError", "ApiConnectionClosedError",
+    "ApiProviderResourceNotFoundError", "AgentAuthenticationError", "ModelNotFoundError",
+}
 AGENT_ENV = {
     "API_FORCE_IDLE_TIMEOUT": "0", "API_TIMEOUT_MS": "3600000", "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -687,6 +693,18 @@ def frontier_summary(cnt: dict, cfg: dict, label: str) -> dict:
     return dict(neon_pass=cnt["neon_pass"], neon_n=cnt["neon_n"],
                 opus_pass=cnt["opus_pass"], opus_n=cnt["opus_n"],
                 policy=policy_tag(cfg), flags=flags)
+
+
+def frontier_cohort_signature(runs: list[dict], cfg: dict, label: str) -> dict:
+    """Canonical signature of a decisive frontier calibration decision + exact counted runs cohort, bound to
+    S9R review jobs and verdicts so a review for one decision/cohort cannot be reused after a config change."""
+    cnt = frontier_counts(runs, cfg)
+    counted = cnt["neon"] + cnt["tea"]
+    return dict(
+        label=label,
+        runs=[dict(who=r.get("who"), job_name=r.get("job_name"), outcome=r.get("outcome"),
+                   result_type=r.get("result_type")) for r in counted],
+    )
 
 
 def wave_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:

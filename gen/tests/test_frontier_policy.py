@@ -447,6 +447,68 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     assert "Checking calibration residuals" in dig_traj and "python3 solve.py" in dig_traj and "blink_f1=0.72" in dig_traj
 
 
+def test_round6_harbor_provider_exceptions_and_s9r_cohort_invalidation(tmp_path):
+    """Round 6 P0 (Harbor provider exceptions -> infra) & P1 (S9R invalidates review on frontier decision/cohort change)."""
+    cfg = _frontier_cfg(frontier_order=["neon"], frontier_neon_runs=1, frontier_opus_runs=0)
+    for exc_name in (
+        "ApiRateLimitError", "ApiUsageLimitError", "ApiOverloadedError",
+        "ApiInternalServerError", "ApiResponseStalledError", "ApiConnectionClosedError",
+        "ApiProviderResourceNotFoundError", "AgentAuthenticationError", "ModelNotFoundError",
+    ):
+        t = tmp_path / f"exc_{exc_name}"
+        (t / "agent").mkdir(parents=True)
+        (t / "result.json").write_text(json.dumps({
+            "verifier_result": {"rewards": {"reward": 0.0}},
+            "exception_info": {"exception_type": exc_name, "exception_message": "provider failure"},
+        }))
+        res = calib.classify_trial(t, cfg["calib"]["neon_model"])
+        assert res["outcome"] == "infra", f"{exc_name} must classify as infra, got {res}"
+        assert calib.frontier_plan(_mk_runs(cfg, "neon", [res["outcome"]]), cfg) == ("run", "neon", 1)
+
+    # P1: S9R invalidates a completed/prepared review when frontier_neon_runs changes hard (4-run) -> frontier (1-run)
+    cfg_r = load_config(None, {
+        "run": {"root": str(tmp_path / "run_rev")},
+        "calib": dict(policy="frontier", allow_submit=False, jobs_dir=str(tmp_path / "jobs_rev"),
+                      frontier_order=["neon"], frontier_neon_runs=4, frontier_opus_runs=0),
+        "package": dict(agent_hours=8, task_cpus=4, task_memory_mb=8192),
+        "review": dict(enabled=True),
+    })
+    Pr = Pipeline(cfg_r, clients={})
+    itr = Pr.store.item("doi-rev-cohort")
+    pkg = itr.p("pkg")
+    pkg.mkdir(parents=True)
+    (pkg / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    sha = calib.pkg_sha(pkg)
+    runs4 = _mk_runs(cfg_r, "neon", ["fail", "pass", "fail", "fail"], pkg_sha=sha, epoch=0)
+    write_json(itr.p("calib", "runs.json"), runs4)
+    old_cohort = calib.frontier_cohort_signature(runs4, cfg_r, "hard")
+    itr.state.update(stage="S9R", status="active", calib_epoch=0, calib_label="hard", review_round=1)
+    itr.save()
+    # Pretend round 1 already completed for "hard"
+    write_json(itr.p("review", "runs.json"), [dict(
+        who="review", n=1, job_name="tbsgen-doi-rev-cohort-review1", state="finished", outcome="done",
+        verdict="pass", pkg_sha=sha, calib_epoch=0, frontier_review_cohort=old_cohort,
+    )])
+    v_body = dict(
+        _normalized=dict(verdict="pass", issues=[], checklist={}, label_assessment=dict(trustworthy=True)),
+        pkg_sha=sha, calib_epoch=0, round=1, job="tbsgen-doi-rev-cohort-review1",
+        frontier_review_cohort=old_cohort,
+    )
+    write_json(itr.p("review", "r1", "verdict.json"), v_body)
+    write_json(itr.p("review", "verdict.json"), v_body)
+    # Now lower frontier_neon_runs from 4 -> 1: same records yield label "frontier" (cohort [neon1])
+    cfg_r["calib"]["frontier_neon_runs"] = 1
+    assert stages_b._frontier_review_stale(Pr, itr, json.loads(itr.p("review", "runs.json").read_text())) is True
+    # S10 review_gate ALSO rejects the old cohort verdict
+    assert stages_b.review_gate(Pr, itr) == "frontier review does not match current decision/cohort"
+    # Stepping S9R bumps to fresh review round 2 with updated label="frontier" instead of reusing round 1!
+    stages_b.s9r(Pr, itr)
+    itr.load()
+    assert itr.state["stage"] == "S9R" and itr.state["status"] == "active"
+    assert itr.state["calib_label"] == "frontier"
+    assert itr.state["review_round"] == 2
+
+
 def test_round3_n_attempts_frozen_seq_adoption_and_epoch_exactness(tmp_path):
     """Round 3 P0-1, P1-2, P2-1 regression tests."""
     # P0-1: n_attempts != 1 rejected by check_job_identity & bind_launch_task
