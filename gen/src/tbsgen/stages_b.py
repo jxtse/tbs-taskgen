@@ -1468,7 +1468,8 @@ def _s9(P, it):
         if rec.get("outcome") is None and rec.get("state") in ("intent", "reserved"):
             reconcile_started = (
                 (rec.get("who") == "teacher" and _teacher_policy_changed(P.cfg))
-                or (rec.get("who") in ("neon", "teacher") and calib.policy(P.cfg) == "frontier")
+                or (rec.get("who") in ("glm", "neon", "teacher") and calib.policy(P.cfg) == "frontier")
+                or ((rec.get("who") == "neon" or rec.get("policy") == "frontier") and calib.policy(P.cfg) == "sequential")
             ) and calib.job_started(rec)
             if not c.get("allow_submit") and not rec.get("launch_attempted") and not reconcile_started:
                 return it.finish("waiting", f"calib {rec['job_name']} in state {rec['state']}; submit disabled")
@@ -1542,10 +1543,7 @@ def _package_runs(it, runs):
 
 
 def _identity_runs(runs, sha, epoch):
-    if not sha or epoch is None:
-        return []
-    return [r for r in runs if (r.get("pkg_sha"), r.get("epoch")) == (sha, epoch)
-            or (r.get("rescored_pkg_sha"), r.get("rescored_epoch")) == (sha, epoch)]
+    return calib.identity_runs(runs, sha, epoch)
 
 
 def _cancel_surplus_teachers(P, it, runs):
@@ -1630,6 +1628,15 @@ def _obsolete_policy_intents(P, runs):
     return [r for r in runs if (r.get("who") == "neon" or r.get("policy") == "frontier") and _unstarted(r)
             and not calib.remote_job(r, P.ledger) and not
             (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
+
+
+def _started_obsolete_policy_intents(P, runs):
+    """Started local frontier/neon intents that must be adopted and settled when switched to sequential."""
+    if calib.policy(P.cfg) != "sequential":
+        return []
+    return [r for r in runs if (r.get("who") == "neon" or r.get("policy") == "frontier")
+            and r.get("outcome") is None and r.get("state") in ("intent", "reserved")
+            and calib.job_started(r)]
 
 
 def _cancel_obsolete_policy_intents(P, it, runs):
@@ -2715,7 +2722,8 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
                   and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs) or _surplus_students(P, it, runs)))
                  or (calib.policy(cfg) == "frontier"
                      and (_started_frontier_intents(runs) or _surplus_students(P, it, runs)))
-                 or (calib.policy(cfg) == "sequential" and _obsolete_policy_intents(P, runs)))):
+                 or (calib.policy(cfg) == "sequential"
+                     and (_obsolete_policy_intents(P, runs) or _started_obsolete_policy_intents(P, runs))))):
         return True
     if P is not None and stage == "S9R" and (
             _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it)):
@@ -2765,7 +2773,9 @@ def paused_jobs(P, it):
         return True
     return (stage == "S9" and not P.cfg["calib"].get("allow_submit")
             and (bool(_surplus_students(P, it, runs))
-                 or (calib.policy(P.cfg) == "frontier" and bool(_started_frontier_intents(runs)))))
+                 or (calib.policy(P.cfg) == "frontier" and bool(_started_frontier_intents(runs)))
+                 or (calib.policy(P.cfg) == "sequential"
+                     and bool(_obsolete_policy_intents(P, runs) or _started_obsolete_policy_intents(P, runs)))))
 
 
 def poll_calibration(P, it):
@@ -2782,7 +2792,36 @@ def poll_calibration(P, it):
                 return _poll_frozen_teachers(P, it, runs)
             if calib.policy(P.cfg) == "frontier":
                 return _poll_frozen_frontier(P, it, runs)
+            if calib.policy(P.cfg) == "sequential" and (
+                    _obsolete_policy_intents(P, runs) or _started_obsolete_policy_intents(P, runs)):
+                return _poll_frozen_sequential_migration(P, it, runs)
         return _poll_job_runs(P, it, stage, runs)
+
+
+def _poll_frozen_sequential_migration(P, it, runs):
+    """Reconcile obsolete frontier/neon intents after switching to sequential while allow_submit=false: cancel
+    unstarted intents, adopt started local jobs, and settle without launching new frontier runs."""
+    result = None
+    error = None
+    for rec in _obsolete_policy_intents(P, runs):
+        try:
+            calib.bind_reservation(rec, P.ledger)
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    for rec in _started_obsolete_policy_intents(P, runs):
+        try:
+            calib.adopt_started(P.cfg, rec, P.ledger, lambda r: _save_run(it, r))
+            result = dict(item=it.item_id, action="reconciled")
+        except Exception as exc:
+            detail = dict(item=it.item_id, job=rec.get("job_name"), error=str(exc)[:300])
+            P.store.event("ingest_error", **detail)
+            error = dict(action="ingest_error", **detail)
+    cur_runs = _job_runs(P.cfg, it, "S9")
+    return _poll_job_runs(P, it, "S9", cur_runs) or error or result
 
 
 def _poll_frozen_frontier(P, it, runs):

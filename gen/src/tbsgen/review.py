@@ -623,14 +623,11 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
 
 def _frontier_policy_note(cfg: dict, item_dir: Path, state: dict, runs: list[dict]) -> str:
     """Evidence-based frontier review note for calib.policy = 'frontier' derived from the exact package-bound
-    frontier_counts() cohort used to decide the label (actual observed passes, attempts, and timeouts)."""
+    frontier_counts() cohort used to decide the label (shared calib.identity_runs matching semantics)."""
     pkg = item_dir / "pkg"
     sha = calib.pkg_sha(pkg) if pkg.is_dir() else None
-    epoch = int(state.get("calib_epoch", 0) or 0)
-    scoped = runs
-    if sha and any(r.get("pkg_sha") or r.get("rescored_pkg_sha") for r in runs):
-        scoped = [r for r in runs if (r.get("pkg_sha"), int(r.get("epoch", 0) or 0)) == (sha, epoch)
-                  or (r.get("rescored_pkg_sha"), int(r.get("rescored_epoch", 0) or 0)) == (sha, epoch)]
+    epoch = state.get("calib_epoch", 0)
+    scoped = calib.identity_runs(runs, sha, epoch) if sha else runs
     cnt = calib.frontier_counts(scoped, cfg)
     parts = []
     for who, _, _ in cnt["stages"]:

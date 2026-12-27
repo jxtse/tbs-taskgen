@@ -352,6 +352,14 @@ def frontier_role_identity(cfg: dict, who: str) -> dict:
     return dict(model=role_model(c, who), agent=agent, effort=agent_effort(cfg, who))
 
 
+def identity_runs(runs: list[dict], sha: str | None, epoch: int | None) -> list[dict]:
+    """Runs bound to one exact (pkg_sha, epoch) calibration identity (shared across S9, S9R, and S10)."""
+    if not sha or epoch is None:
+        return []
+    return [r for r in runs if (r.get("pkg_sha"), r.get("epoch")) == (sha, epoch)
+            or (r.get("rescored_pkg_sha"), r.get("rescored_epoch")) == (sha, epoch)]
+
+
 def current_runs(runs: list[dict], cfg: dict) -> list[dict]:
     """The runs the wave policy counts: launched under the active policy on a package with the configured limits
     (and, under calib.policy = 'frontier', matching the configured verifier model / agent / effort identity).
@@ -1157,18 +1165,24 @@ def _config_verifier_identity(conf: dict) -> dict:
 
 def check_frontier_config(rec: dict, conf: dict, *, partial: bool = False) -> None:
     """Validate that a frontier Harbor config (pre-launch or completed job) matches the intent's persisted
-    verifier_identity (exact single agent + single task, matching model / agent / reasoning_effort)."""
+    verifier_identity (exact single agent, single task, n_attempts == 1, matching model / agent / reasoning_effort)."""
     if rec.get("policy") != "frontier" or not isinstance(rec.get("verifier_identity"), dict):
         return
     agents = conf.get("agents")
     tasks = conf.get("tasks")
+    n_attempts = conf.get("n_attempts")
     if not partial:
+        if type(n_attempts) is not int or n_attempts != 1:
+            raise ValueError(f"job identity mismatch: frontier requires n_attempts == 1, got {n_attempts!r}")
         if not isinstance(agents, list) or len(agents) != 1 or not isinstance(agents[0], dict):
             raise ValueError("job identity mismatch: frontier requires exactly one agent")
         if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
             raise ValueError("job identity mismatch: frontier requires exactly one task")
-    elif not isinstance(agents, list) or not agents or not isinstance(agents[0], dict):
-        return
+    else:
+        if n_attempts is not None and (type(n_attempts) is not int or n_attempts != 1):
+            raise ValueError(f"job identity mismatch: frontier requires n_attempts == 1, got {n_attempts!r}")
+        if not isinstance(agents, list) or not agents or not isinstance(agents[0], dict):
+            return
     got = _config_verifier_identity(conf)
     want = rec["verifier_identity"]
     for key in ("model", "agent", "effort"):
@@ -2090,16 +2104,23 @@ def _agy_int_status(val) -> int | None:
 
 
 def _agy_match_provider_text(text: str) -> tuple[int | None, str | None]:
-    """Match explicit affirmative provider / auth / transport failures only (never benign info logs or negated
-    phrasing like 'INFO: not rate limited' or 'OAuth token refreshed')."""
+    """Match explicit affirmative provider / auth / transport failures in unstructured text only (never INFO/DEBUG
+    logs or negated statements like 'no HTTP 429 errors' / 'not rate limited' / 'OAuth token refreshed')."""
     if not text:
         return None, None
-    neg_quota = re.compile(r"\b(?:not|no|never|without)\s+(?:being\s+)?(?:rate[ _-]?limit|quota)", re.I)
+    neg_err = re.compile(
+        r"\b(?:not|no|never|without|zero|0)\s+(?:being\s+)?(?:any\s+)?"
+        r"(?:HTTP\b|status(?:_code)?\b|rate[ _-]?limit|quota|too\s+many\s+requests|"
+        r"RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|"
+        r"UNAUTHENTICATED|PERMISSION_DENIED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)",
+        re.I,
+    )
     for line in reversed(text.splitlines()):
         s = line.strip()
         if not s:
             continue
-        is_info = bool(re.match(r"^(?:INFO|DEBUG)\b[:\s-]", s, re.I))
+        if re.match(r"^(?:INFO|DEBUG)\b[:\s-]", s, re.I) or neg_err.search(s):
+            continue
         m_http = re.search(
             r"(?:HTTP(?:/[12](?:\.\d)?)?|status(?:_code)?[:=\s]+)\s*(401|402|403|429|500|502|503|504)\b",
             s, re.I,
@@ -2112,13 +2133,13 @@ def _agy_match_provider_text(text: str) -> tuple[int | None, str | None]:
             r"(?:gRPC|RPC|API|upstream|server|backend)\s+error[^\n]{0,120}\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b",
             s, re.I,
         )
-        m_quota = (None if (is_info or neg_quota.search(s)) else re.search(
+        m_quota = re.search(
             r"(?:rate[ _-]?limit(?:ed|\s+exceeded)|quota\s+exceeded|too\s+many\s+requests)", s, re.I
-        ))
-        m_auth = (None if is_info else re.search(
+        )
+        m_auth = re.search(
             r"\binvalid_grant\b|oauth\s+token\s+(?:expired|invalid|revoked|missing|not\s+found|refresh\s+failed|failed)",
             s, re.I,
-        ))
+        )
         code = None
         if m_http:
             code = int(m_http[1])
@@ -2144,9 +2165,11 @@ def _has_nonempty_error(o: dict) -> bool:
     return False
 
 
-def _extract_agy_event_error(o: dict) -> tuple[int | None, str | None]:
+def _extract_agy_event_error(o: dict, *, allow_text: bool = True) -> tuple[int | None, str | None]:
     """Extract (http_status, message) from a top-level Antigravity CLI error/result event or AGY_ERROR payload,
-    preserving nested structured codes/statuses (numeric or named) even when an outer message is present."""
+    preserving nested structured codes/statuses (numeric or named) even when an outer message is present.
+    When `allow_text=False` (non-error terminal events), only structured status/code fields are inspected so
+    ordinary assistant summary prose mentioning HTTP codes cannot trigger a false infra error."""
     objs = [o]
     err = o.get("error")
     if isinstance(err, dict):
@@ -2178,7 +2201,7 @@ def _extract_agy_event_error(o: dict) -> tuple[int | None, str | None]:
         if status_tok and status_tok not in summary:
             summary = f"{status_tok}: {summary}"
         return code, summary[:200]
-    return _agy_match_provider_text(joined)
+    return _agy_match_provider_text(joined) if allow_text else (None, None)
 
 
 def _api_status(trial: Path) -> tuple[int | None, str | None]:
@@ -2216,17 +2239,20 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
             ev = o.get("event") or o.get("type")
             if ev in ("tool_result", "tool_use"):
                 continue
-            is_err_ev = (ev == "error" or (ev == "result" and bool(o.get("is_error")))
-                         or _has_nonempty_error(o))
-            if is_err_ev:
-                # Any subsequent error event invalidates an earlier terminal success so fatal stderr markers
-                # (AGY_ERROR) are never suppressed after a post-turn failure.
+            explicit_err = (ev == "error" or bool(o.get("is_error")) or _has_nonempty_error(o))
+            terminal_ev = ev in ("result", "done", "complete", "completed", "final")
+            if not explicit_err and not terminal_ev:
+                continue
+            code, msg = _extract_agy_event_error(o, allow_text=explicit_err)
+            if explicit_err or code is not None:
+                # Any error event (including failed terminal events or structured error statuses on result/done)
+                # invalidates an earlier terminal success so fatal stderr markers (AGY_ERROR) are never suppressed.
                 saw_terminal_ok = False
-                code, msg = _extract_agy_event_error(o)
                 if code is not None:
                     terminal_err = (code, msg)
-            elif ev in ("result", "done", "complete", "completed", "final", "turn_complete") and not o.get("is_error"):
-                # A terminal success event supersedes any earlier recovered provider retry.
+            elif terminal_ev:
+                # A definitive process-completion success event supersedes earlier recovered retries.
+                # (Intermediate per-turn events such as turn_complete do NOT suppress fatal stderr markers.)
                 terminal_err = (None, None)
                 saw_terminal_ok = True
     if terminal_err[0] is not None:

@@ -350,6 +350,109 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     res_ee = calib.classify_trial(t_empty_err, "google/gemini-4-neon-xhigh")
     assert res_ee["outcome"] == "fail" and res_ee["api_status"] is None
 
+    # Round 3 P0-2: failed `done` event, `turn_complete` + fatal AGY_ERROR, and `result` with status=503 -> infra
+    t_done_err = _mk_trial(
+        "done_is_error_503",
+        err_txt='AGY_ERROR: {"status":503,"short_error":"down"}\n',
+        events=[
+            {"event": "turn_complete"},
+            {"event": "done", "is_error": True, "status": 503},
+        ],
+    )
+    assert calib.classify_trial(t_done_err, "google/gemini-4-neon-xhigh")["outcome"] == "infra"
+
+    t_turn_fatal = _mk_trial(
+        "turn_complete_then_fatal",
+        err_txt='AGY_ERROR: {"status":503,"short_error":"down"}\n',
+        events=[{"event": "turn_complete"}],
+    )
+    assert calib.classify_trial(t_turn_fatal, "google/gemini-4-neon-xhigh")["outcome"] == "infra"
+
+    t_res_503 = _mk_trial("result_status_503", events=[{"event": "result", "status": 503}])
+    assert calib.classify_trial(t_res_503, "google/gemini-4-neon-xhigh")["outcome"] == "infra"
+
+    # Normal successful result whose assistant prose mentions HTTP 503 -> real fail, NOT infra
+    t_prose_503 = _mk_trial("result_prose_503", events=[
+        {"event": "result", "is_error": False, "result": "My script retries HTTP 503 responses."},
+    ])
+    assert calib.classify_trial(t_prose_503, "google/gemini-4-neon-xhigh")["outcome"] == "fail"
+
+    # Round 3 P1-1: negated HTTP codes and named tokens in INFO/stderr -> real fail, NOT infra
+    for idx, line in enumerate([
+        "INFO: no RATE_LIMIT_EXCEEDED errors\n",
+        "INFO: no HTTP 429 errors\n",
+        "no HTTP 429 errors observed\n",
+        "no RATE_LIMIT_EXCEEDED errors\n",
+    ]):
+        t_neg = _mk_trial(f"neg_err_{idx}", err_txt=line)
+        r_neg = calib.classify_trial(t_neg, "google/gemini-4-neon-xhigh")
+        assert r_neg["outcome"] == "fail" and r_neg["api_status"] is None
+
+
+def test_round3_n_attempts_frozen_seq_adoption_and_epoch_exactness(tmp_path):
+    """Round 3 P0-1, P1-2, P2-1 regression tests."""
+    # P0-1: n_attempts != 1 rejected by check_job_identity & bind_launch_task
+    cfg = _frontier_cfg(neon_model="google/gemini-4-neon-xhigh", neon_agent="agy_oauth:AgyOAuth",
+                        jobs_dir=str(tmp_path / "jobs"))
+    item = tmp_path / "item"
+    pkg = item / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    rec = calib.prepare(cfg, item, "neon", 1)
+    conf_multi = json.loads(Path(rec["config"]).read_text())
+    conf_multi["n_attempts"] = 2
+    jd = tmp_path / "jobs" / rec["job_name"]
+    jd.mkdir(parents=True)
+    (jd / "config.json").write_text(json.dumps(conf_multi))
+    with pytest.raises(ValueError, match="n_attempts == 1"):
+        calib.check_job_identity(jd, rec)
+    assert "n_attempts == 1" in (calib.bind_launch_task(cfg, item, rec, conf_multi) or "")
+
+    # P1-2: frozen frontier -> sequential adopts started local frontier intent instead of stranding it
+    cfg_seq = load_config(None, {
+        "run": {"root": str(tmp_path / "run_seq")},
+        "calib": dict(policy="sequential", allow_submit=False, jobs_dir=str(tmp_path / "jobs_seq")),
+        "package": dict(agent_hours=8, task_cpus=4, task_memory_mb=8192),
+    })
+    Ps = Pipeline(cfg_seq, clients={})
+    its = Ps.store.item("doi-seq-adopt")
+    pkgs = its.p("pkg")
+    pkgs.mkdir(parents=True)
+    (pkgs / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    its.state.update(stage="S9", status="waiting", calib_epoch=0)
+    its.save()
+    started_jd = tmp_path / "jobs_seq" / "tbsgen-doi-seq-adopt-neon1"
+    started_jd.mkdir(parents=True)
+    started_rec = dict(
+        who="neon", n=1, item="doi-seq-adopt", model="google/gemini-4-neon-xhigh",
+        job_name="tbsgen-doi-seq-adopt-neon1", job_dir=str(started_jd), task=str(pkgs.resolve()),
+        state="intent", outcome=None, policy="frontier", epoch=0, remote_route=False,
+    )
+    write_json(its.p("calib", "runs.json"), [started_rec])
+    assert stages_b.reschedulable(cfg_seq, its, Ps) is True
+    res = stages_b.poll_calibration(Ps, its)
+    assert res is not None and res["action"] == "reconciled"
+    adopted = json.loads(its.p("calib", "runs.json").read_text())[0]
+    assert adopted["state"] == "launched"
+
+    # P2-1: review note uses exact calib.identity_runs (missing epoch is NOT treated as epoch 0)
+    cfg_r = _frontier_cfg(frontier_order=["neon"], frontier_neon_runs=1, frontier_opus_runs=0)
+    ir = tmp_path / "doi-rev-epoch"
+    (ir / "calib").mkdir(parents=True)
+    (ir / "pkg").mkdir(parents=True)
+    (ir / "pkg" / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    sha_r = calib.pkg_sha(ir / "pkg")
+    write_json(ir / "thresholds.json", {"thresholds": {"acc": {"direction": ">=", "threshold": 0.9}}})
+    r_missing_ep = _mk_runs(cfg_r, "neon", ["pass"], pkg_sha=sha_r)[0]
+    r_missing_ep.pop("epoch")
+    r_ep0 = _mk_runs(cfg_r, "neon", ["fail"], pkg_sha=sha_r, epoch=0)[0]
+    r_ep0["n"] = 2
+    write_json(ir / "calib" / "runs.json", [r_missing_ep, r_ep0])
+    prompt = review.instruction(cfg_r, ir, {"calib_label": "frontier", "calib_epoch": 0}, 1,
+                                {"suspected_scopes": [], "digests": []})
+    assert "Neon: 0/1 passed (no timeouts)" in prompt
+    assert "1/1" not in prompt
+
 
 def test_round2_verifier_config_check_disabled_infra_target_reduction_and_migrations(tmp_path):
     """Round 2 P0-1, P1-2, P1-3, P1-4, P1-5, P2-1 regression tests."""
