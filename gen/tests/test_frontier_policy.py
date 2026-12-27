@@ -467,6 +467,18 @@ def test_round6_harbor_provider_exceptions_and_s9r_cohort_invalidation(tmp_path)
         assert res["outcome"] == "infra", f"{exc_name} must classify as infra, got {res}"
         assert calib.frontier_plan(_mk_runs(cfg, "neon", [res["outcome"]]), cfg) == ("run", "neon", 1)
 
+    # Round 8 P1: explicit has_valid_reward=False ALWAYS classifies as infra (even if reward == 1.0)
+    for rw in (0.0, 1.0):
+        t_inv = tmp_path / f"invalid_reward_{int(rw)}"
+        (t_inv / "agent").mkdir(parents=True)
+        (t_inv / "result.json").write_text(json.dumps({
+            "verifier_result": {"rewards": {"reward": rw}},
+            "exception_info": {"exception_type": "CustomProviderError", "policy": {"has_valid_reward": False}},
+        }))
+        r_inv = calib.classify_trial(t_inv, cfg["calib"]["neon_model"])
+        assert r_inv["outcome"] == "infra"
+        assert calib.frontier_plan(_mk_runs(cfg, "neon", [r_inv["outcome"]]), cfg) == ("run", "neon", 1)
+
     # P1: S9R invalidates completed pass AND drop verdicts when frontier cohort changes
     cfg_r = load_config(None, {
         "run": {"root": str(tmp_path / "run_rev")},
@@ -554,14 +566,13 @@ def test_round6_harbor_provider_exceptions_and_s9r_cohort_invalidation(tmp_path)
         who="review", n=2, attempt=1, job_name="tbsgen-doi-rev-drop-s9r-review2", state="intent", outcome=None,
         pkg_sha=sha2, calib_epoch=0, frontier_review_cohort=new_cohort,
         job_dir=str(tmp_path / "jobs_rev" / "r2"), config=str(itr2.p("review", "r2.json")),
-        contract=review.CURRENT_CONTRACT, remote_route=False,
+        review_contract_version=review.CURRENT_CONTRACT, remote_route=False,
     )
     write_json(itr2.p("review", "runs.json"), [r1_f, r2_intent])
-    # Stale check scoped to round 2 is False; manual_launch does NOT reject/cancel round 2 as stale!
+    # Stale check scoped to round 2 is False; manual_launch reaches config validation without cancelling round 2!
     assert stages_b._frontier_review_stale(Pr, itr2, [r2_intent]) is False
-    with pytest.raises(ValueError) as ei:
+    with pytest.raises(ValueError, match="prepared job config is missing"):
         stages_b.manual_launch(Pr, itr2, r2_intent["job_name"], 1)
-    assert "different frontier decision/cohort" not in str(ei.value)
     r2_after = [r for r in json.loads(itr2.p("review", "runs.json").read_text()) if r["n"] == 2][0]
     assert r2_after["state"] == "intent" and r2_after["outcome"] is None
 

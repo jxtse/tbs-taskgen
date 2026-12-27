@@ -2281,9 +2281,11 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
         pass
     quota = bool(msg and re.search(r"额度|quota|429|rate[ _-]?limit", msg, re.I))
     invalid_reward = isinstance(ei.get("policy"), dict) and ei["policy"].get("has_valid_reward") is False
-    if reward is not None and float(reward) >= 1.0:
+    if invalid_reward:
+        outcome = "infra"
+    elif reward is not None and float(reward) >= 1.0:
         outcome = "pass"
-    elif (exc in INFRA_EXC or invalid_reward or quota or status in (401, 402, 403, 429)
+    elif (exc in INFRA_EXC or quota or status in (401, 402, 403, 429)
           or (isinstance(status, int) and 500 <= status < 600)):
         outcome = "infra"
     elif reward is None:
