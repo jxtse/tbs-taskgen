@@ -1,0 +1,53 @@
+# V2 Turbo + Frontier Fast-Screen Overlay (PR #100 + PR #102)
+# Direct Gemini 4 Neon + Claude Opus 5.5 acceptance (no DeepSeek student pre-screen):
+#   1. Fast-screen with 1x Gemini 4 Neon (0/1 passes -> continue; 1/1 drops immediately as neon_easy)
+#   2. Verify with Claude Opus 5.5 pass@4 <= 50% (staged 2+2, 3/4 expands to 8 requiring <= 4/8; 4/4 drops as opus_easy)
+# To run full official dual pass@4 (both Neon & Opus pass@4 <= 50%, 3/4 -> 8):
+#   set frontier_neon_runs = 4, frontier_neon_batch_size = 2
+# To run pure 1x Neon fast-screen (skip Opus in initial screen, matching V3 fast-screen):
+#   set frontier_opus_runs = 0
+# Note on [concurrency] pool mode:
+#   If your base production TOML enables `[concurrency]`, you MUST also map "S9:neon" to a capped pool
+#   (e.g. `[concurrency.pools.neon] cap = 8` and `[concurrency.routes] "S9:neon" = "neon"`), or config loading
+#   will fail fast rather than leaving Neon uncapped.
+
+[sandbox]
+local_mounts = true
+
+[gates]
+parallel_workers = 4
+hidden_ref_cache = true
+skip_advisory_on_blocking_fail = true
+
+[code]
+spec_repair = true
+stop_hook = true
+context_hygiene = true
+image_lint_contract = true
+dockerfile_lint_repair = true
+
+[gen]
+deterministic_s6c = true
+
+[calib]
+policy = "frontier"
+neon_model = "google/gemini-4-neon-xhigh"
+neon_agent = "agy_oauth:AgyOAuth"
+neon_agent_allowed_hosts = [
+  "daily-cloudcode-pa.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "oauth2.googleapis.com",
+  "www.googleapis.com",
+]
+neon_prepared_tasks_dir = ""
+neon_available = true
+frontier_order = ["neon", "teacher"]
+frontier_neon_runs = 1
+frontier_opus_runs = 4
+frontier_opus_batch_size = 2
+frontier_expand_on_three = true
+frontier_expand_runs = 8
+frontier_early_stop = true
+
+[review]
+dedup_pass_student_traces = true

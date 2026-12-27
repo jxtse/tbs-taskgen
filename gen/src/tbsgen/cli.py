@@ -20,11 +20,11 @@
                              (--synced | --ended-without-result | --not-started) [--remote-task PATH] [--force-local-gone]
   tbsgen calib watch --run DIR [--only ID,..] [--once] [--interval S] [--max-hours H]
                                                                  poll submitted S9 / S9R jobs: ingest finished ones,
-                                                                 step S9 (label, or launch the next run GLM ->
-                                                                 teacher) and S9R (launch the review, route verdict)
+                                                                 step S9 (label, or launch the next calibration run:
+                                                                 GLM / teacher or Neon / Opus under frontier) and S9R
   tbsgen review build --run DIR --item ID [--round K] [--out DIR] build the S9R review task of an item (no launch;
                                                                  for replays / manual runs)
-  tbsgen calib prepare --run DIR --item ID [--who glm|teacher]   run calib.prepare_command for one item (retries a
+  tbsgen calib prepare --run DIR --item ID [--who glm|teacher|neon] run calib.prepare_command for one item (retries a
                                                                  failed preparation)
   tbsgen ping    --run DIR --calls N                             real teacher-model connectivity check (needs budget)
   tbsgen harbor-local --run DIR [--item ID]                       local Harbor oracle+nop on packaged items
@@ -147,7 +147,7 @@ def main(argv=None):
             resolution.add_argument("--not-started", action="store_true")
             s.add_argument("--force-local-gone", action="store_true",
                            help="confirm the local launcher is gone when tmux cannot determine its status")
-            s.add_argument("--who", default="glm", choices=["glm", "teacher"])
+            s.add_argument("--who", default="glm", choices=["glm", "teacher", "neon"])
         if name == "review":
             s.add_argument("action", choices=["build", "summary", "deliverable"])
             s.add_argument("--item", default=None, help="build / deliverable: item id")

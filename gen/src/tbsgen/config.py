@@ -564,6 +564,22 @@ DEFAULTS: dict[str, Any] = {
         "student_agent": None,
         "teacher_model": "claude-opus-5-5",
         "teacher_agent": None,
+        # Gemini 4 Neon (Antigravity CLI via AgyOAuth) frontier verifier settings (used by calib.policy = "frontier")
+        "neon_model": "google/gemini-4-neon-xhigh",
+        "neon_agent": "agy_oauth:AgyOAuth",
+        "neon_effort": None,                # None = let model name (e.g. gemini-4-neon-xhigh) control effort
+        "neon_binary_path": None,           # optional local agy binary uploaded into the container by AgyOAuth
+        "neon_launcher": None,
+        "neon_harbor_root": None,
+        "neon_environment": None,
+        "neon_agent_allowed_hosts": [
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ],
+        "neon_prepared_tasks_dir": None,
+        "neon_available": True,
         # Claude Code --effort of the S9 agents.  2026-12-05 Richard: Opus (teacher, and S9R review via
         # review.effort) runs at "high" (was hard-coded "max"); the DeepSeek student stays at "max" so student
         # labels keep their meaning.
@@ -649,6 +665,18 @@ DEFAULTS: dict[str, Any] = {
         "ds4_drop_teacher_all_pass": False,
         # Skip re-running 4x student on an item that already got label:easy and had no S5G/S8/hardening change since
         "ds4_skip_prior_easy": False,
+        # Frontier policy (calib.policy = "frontier"): direct Gemini 4 Neon + Claude Opus 5.5 acceptance without
+        # DeepSeek pre-screen.  Each configured stage in frontier_order ("neon", "teacher" / alias "opus") must stay
+        # <= 50% pass rate (pass <= target // 2).  For n=4 with frontier_expand_on_three=true, 3/4 expands to
+        # frontier_expand_runs (8, requiring <= 4/8).  Set frontier_neon_runs=1 for V3-style 1-trial fast-screen.
+        "frontier_order": ["neon", "teacher"],
+        "frontier_neon_runs": 1,
+        "frontier_opus_runs": 4,
+        "frontier_neon_batch_size": None,
+        "frontier_opus_batch_size": None,
+        "frontier_expand_on_three": True,
+        "frontier_expand_runs": 8,
+        "frontier_early_stop": True,
         # GLM 0 + every teacher run a real (non-infra, non-timeout) fail -> "frontier": released on its own channel
         # only after S9R confirms the task (reference reward 1, consistent / complete statement, no shortcut, genuine
         # difficulty; review.frontier_*).  False: the old parked:teacher_failed.
@@ -858,6 +886,36 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         raise ValueError("calib.ds4_drop_teacher_all_pass cannot be combined with calib.ds4_teacher_early_stop")
     if calib["ds4_drop_teacher_all_pass"] and calib["ds4_teacher_runs"] < 2:
         raise ValueError("calib.ds4_drop_teacher_all_pass requires calib.ds4_teacher_runs >= 2")
+    if calib.get("policy") not in ("sequential", "ds4", "frontier"):
+        raise ValueError(f"calib.policy must be one of ('sequential', 'ds4', 'frontier'), got {calib.get('policy')!r}")
+    for key in ("frontier_neon_runs", "frontier_opus_runs"):
+        if type(calib[key]) is not int or calib[key] < 0:
+            raise ValueError(f"calib.{key} must be a non-negative integer")
+    for key in ("frontier_neon_batch_size", "frontier_opus_batch_size"):
+        bs = calib.get(key)
+        if bs is not None and (type(bs) is not int or bs < 1):
+            raise ValueError(f"calib.{key} must be a positive integer or None")
+    for key in ("frontier_expand_on_three", "frontier_early_stop", "neon_available"):
+        if type(calib[key]) is not bool:
+            raise ValueError(f"calib.{key} must be a boolean")
+    exp_n = calib["frontier_expand_runs"]
+    if type(exp_n) is not int or exp_n < 6 or exp_n % 2 != 0:
+        raise ValueError("calib.frontier_expand_runs must be an even integer >= 6")
+    order = calib.get("frontier_order")
+    if not isinstance(order, list) or not order:
+        raise ValueError("calib.frontier_order must be a non-empty list of roles ('neon', 'teacher'/'opus')")
+    norm_order = []
+    for item in order:
+        if not isinstance(item, str) or item not in ("neon", "teacher", "opus"):
+            raise ValueError(f"calib.frontier_order contains unknown role {item!r}")
+        canon = "teacher" if item == "opus" else item
+        if canon in norm_order:
+            raise ValueError(f"calib.frontier_order contains duplicate role {item!r}")
+        norm_order.append(canon)
+    if calib.get("policy") == "frontier":
+        run_map = {"neon": calib["frontier_neon_runs"], "teacher": calib["frontier_opus_runs"]}
+        if not any(run_map[r] > 0 for r in norm_order):
+            raise ValueError("calib.policy = 'frontier' requires at least one role in frontier_order with runs > 0")
     from . import pools
     if cfg["package"]["layout"] not in ("pipeline", "official"):
         raise ValueError("package.layout must be pipeline or official")
@@ -866,6 +924,13 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
         for route, pool in concurrency["routes"].items():
             if not isinstance(pool, str) or pool not in concurrency["pools"]:
                 raise ValueError(f"concurrency route {route} names unknown pool {pool!r}")
+        if (calib.get("policy") == "frontier"
+                and "neon" in norm_order and calib["frontier_neon_runs"] > 0
+                and pools.pool_of(cfg, "S9:neon") is None):
+            raise ValueError(
+                "calib.policy = 'frontier' with active neon stage requires an explicit [concurrency.routes] "
+                "mapping for 'S9:neon' (or 'S9'/'default') when [concurrency] is enabled"
+            )
     validate_package_limits(cfg)
     return cfg
 
