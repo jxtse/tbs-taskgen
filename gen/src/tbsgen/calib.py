@@ -556,26 +556,31 @@ def frontier_stages(cfg: dict) -> list[tuple[str, int, int | None]]:
     return out
 
 
-def _frontier_stage_eval(decisive_who: list[dict], n_base: int, c: dict) -> dict:
-    """Evaluate one frontier role's decisive runs against the <= 50% (3/4 -> expand to 8) rule."""
+def _frontier_stage_eval(active_who: list[dict], n_base: int, c: dict) -> dict:
+    """Evaluate one frontier role's non-infra runs (in attempt order, INCLUDING pending runs so an unresolved
+    earlier attempt can never be bypassed by a later completion after a target reduction) against the
+    <= 50% (3/4 -> expand to 8) rule."""
     can_expand = bool(c.get("frontier_expand_on_three", True)) and n_base == 4
     exp_n = int(c.get("frontier_expand_runs", 8))
-    done_base = decisive_who[:n_base]
-    pass_base = sum(r["outcome"] == "pass" for r in done_base)
-    expanded = can_expand and len(done_base) >= 4 and pass_base == 3
+    ordered = sorted(active_who, key=lambda r: int(r.get("n") or 0))
+    prefix_base = ordered[:n_base]
+    settled_base = [r for r in prefix_base if r.get("outcome") is not None]
+    pass_base = sum(r["outcome"] == "pass" for r in settled_base)
+    expanded = can_expand and len(settled_base) >= 4 and pass_base == 3
     target = exp_n if expanded else n_base
     max_pass = target // 2
-    counted = decisive_who[:target]
+    prefix = ordered[:target]
+    counted = [r for r in prefix if r.get("outcome") is not None]
     done = len(counted)
     passes = sum(r["outcome"] == "pass" for r in counted)
-    # Guaranteed easy even before all `target` runs settle:
-    # - expanded (target=8): > 4 passes (i.e. >= 5) cannot stay <= 50%
-    # - expandable n=4: 4 passes (4/4) drops directly without expanding (3/4 must finish #4 to distinguish 3/4 vs 4/4)
-    # - non-expandable: passes > target // 2 cannot stay <= 50%
+    # Guaranteed easy even if every pending run inside `prefix` fails (order-independent):
+    # - expanded (target=exp_n): > max_pass passes inside `prefix` cannot stay <= 50%
+    # - expandable n=4: 4 passes inside `prefix_base` drops directly without expanding
+    # - non-expandable: passes > target // 2 inside `prefix` cannot stay <= 50%
     if expanded:
         guaranteed_easy = passes > max_pass
     elif can_expand:
-        guaranteed_easy = passes >= 4
+        guaranteed_easy = pass_base >= 4
     else:
         guaranteed_easy = passes > max_pass
     early_stop = bool(c.get("frontier_early_stop", True))
@@ -588,11 +593,16 @@ def _frontier_stage_eval(decisive_who: list[dict], n_base: int, c: dict) -> dict
 
 def frontier_counts(runs: list[dict], cfg: dict) -> dict:
     c = cfg["calib"]
-    real = [r for r in decisive_runs(current_runs(runs, cfg), cfg) if r.get("outcome") is not None]
+    cur = current_runs(runs, cfg)
+    decisive_settled = [r for r in decisive_runs([r for r in cur if r.get("outcome") is not None], cfg)]
+    pending = [r for r in cur if r.get("outcome") is None]
+    # Combine decisive settled runs with unresolved pending runs (excluding infra) so attempt-order prefix checks
+    # never let a later completion bypass an earlier pending attempt.
+    active = decisive_settled + pending
     stages = frontier_stages(cfg)
     by_who = {}
     for who, n_base, _ in stages:
-        by_who[who] = _frontier_stage_eval([r for r in real if r.get("who") == who], n_base, c)
+        by_who[who] = _frontier_stage_eval([r for r in active if r.get("who") == who], n_base, c)
     neon = by_who.get("neon") or dict(runs=[], done=0, passes=0, target=0, max_pass=0, expanded=False,
                                       easy=False, passed_gate=True, timeouts=0)
     tea = by_who.get("teacher") or dict(runs=[], done=0, passes=0, target=0, max_pass=0, expanded=False,
@@ -613,10 +623,12 @@ def frontier_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     except _Park as e:
         return "label", str(e), 0
     cur = current_runs(runs, cfg)
-    pend = [r for r in cur if r.get("outcome") is None]
     stages = cnt["stages"]
     if not stages:
         return "label", "parked:frontier_no_stages", 0
+    active_whos = {who for who, _, _ in stages}
+    active_cur = [r for r in cur if r.get("who") in active_whos]
+    pend = [r for r in active_cur if r.get("outcome") is None]
     # Check if an earlier stage already settled as easy (drop immediately without running later stages)
     decided_label = None
     for who, _, _ in stages:
@@ -629,7 +641,7 @@ def frontier_plan(runs: list[dict], cfg: dict) -> tuple[str, str | None, int]:
     else:
         total_pass = sum(cnt["by_who"][who]["passes"] for who, _, _ in stages)
         decided_label = "hard" if total_pass > 0 else "frontier"
-    park = None if decided_label else ds4_infra_park(cur, cfg)
+    park = None if decided_label else ds4_infra_park(active_cur, cfg)
     if park:
         return ("wait", None, 0) if pend else ("label", park, 0)
     if decided_label:
@@ -1135,6 +1147,37 @@ def stale_prepared(cfg: dict, item_dir: Path, who: str, epoch: int) -> str | Non
             "set calib.prepare_command so S9 can rebuild it, or retry the configured hook with `tbsgen calib prepare --item ID`")
 
 
+def _config_verifier_identity(conf: dict) -> dict:
+    agents = conf.get("agents") or [{}]
+    a = agents[0] if isinstance(agents[0], dict) else {}
+    kw = a.get("kwargs") if isinstance(a.get("kwargs"), dict) else {}
+    return dict(model=a.get("model_name"), agent=a.get("import_path") or a.get("name"),
+                effort=kw.get("reasoning_effort"))
+
+
+def check_frontier_config(rec: dict, conf: dict, *, partial: bool = False) -> None:
+    """Validate that a frontier Harbor config (pre-launch or completed job) matches the intent's persisted
+    verifier_identity (exact single agent + single task, matching model / agent / reasoning_effort)."""
+    if rec.get("policy") != "frontier" or not isinstance(rec.get("verifier_identity"), dict):
+        return
+    agents = conf.get("agents")
+    tasks = conf.get("tasks")
+    if not partial:
+        if not isinstance(agents, list) or len(agents) != 1 or not isinstance(agents[0], dict):
+            raise ValueError("job identity mismatch: frontier requires exactly one agent")
+        if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
+            raise ValueError("job identity mismatch: frontier requires exactly one task")
+    elif not isinstance(agents, list) or not agents or not isinstance(agents[0], dict):
+        return
+    got = _config_verifier_identity(conf)
+    want = rec["verifier_identity"]
+    for key in ("model", "agent", "effort"):
+        if partial and got.get(key) is None:
+            continue
+        if got.get(key) != want.get(key):
+            raise ValueError(f"job verifier identity mismatch: job {got} vs pending run {want}")
+
+
 def bind_launch_task(cfg, item_dir, rec, conf):
     """Bind an unsent attempt to the verified prepared path, including after a destination change."""
     current = task_path(cfg, item_dir, rec["who"]).resolve()
@@ -1147,6 +1190,10 @@ def bind_launch_task(cfg, item_dir, rec, conf):
     # A crash can leave the config pointing at the verified destination before runs.json is saved.
     if len(tasks) != 1 or tasks[0].get("path") not in (rec["task"], str(current)):
         return "job config names a different task; prepare the current task before launch"
+    try:
+        check_frontier_config(rec, conf)
+    except ValueError as e:
+        return str(e)
     if tasks[0]["path"] != str(current):
         tasks[0]["path"] = str(current)
         write_json(Path(rec["config"]), conf)
@@ -1282,6 +1329,8 @@ def check_job_identity(jd, rec, *, review=False, marker=None, partial=False):
         ident["task"] = want["task"]                  # a remote launcher's synced copy of the run's own task
     if any(got != want[key] for key, got in ident.items() if not partial or got is not None):
         raise ValueError(f"job identity mismatch: job {ident} vs pending run {want}")
+    if not review:
+        check_frontier_config(rec, conf, partial=partial)
 
 
 def restore_remote_marker(jd, rec, remote_task, *, review, partial):
@@ -1497,6 +1546,7 @@ def launch(cfg: dict, rec: dict, ledger, save, *, started=None) -> dict:
             else:
                 a.pop("extra_allowed_hosts", None)
         apply_current_effort(cfg, rec["who"], conf)
+        check_frontier_config(rec, conf)
         tmp = Path(rec["config"] + ".tmp")
         tmp.write_text(json.dumps(conf, indent=1))
         os.replace(tmp, rec["config"])                     # atomic: an interrupted write leaves the old config
@@ -2040,45 +2090,63 @@ def _agy_int_status(val) -> int | None:
 
 
 def _agy_match_provider_text(text: str) -> tuple[int | None, str | None]:
-    """Match explicit provider / auth / transport failures only (never benign mentions like 'OAuth token refreshed')."""
+    """Match explicit affirmative provider / auth / transport failures only (never benign info logs or negated
+    phrasing like 'INFO: not rate limited' or 'OAuth token refreshed')."""
     if not text:
         return None, None
-    m_http = re.search(
-        r"(?:HTTP(?:/[12](?:\.\d)?)?|status(?:_code)?[:=\s]+)\s*(401|402|403|429|500|502|503|504)\b",
-        text, re.I,
-    )
-    m_tok = re.search(
-        r"\b(RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED)\b",
-        text,
-    )
-    m_rpc = re.search(
-        r"(?:gRPC|RPC|API|upstream|server|backend)\s+error[^\n]{0,120}\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b",
-        text, re.I,
-    )
-    m_quota = re.search(r"rate[ _-]?limit(?:ed|\s+exceeded)|quota\s+exceeded|too\s+many\s+requests", text, re.I)
-    m_auth = re.search(
-        r"\binvalid_grant\b|oauth\s+token\s+(?:expired|invalid|revoked|missing|not\s+found|refresh\s+failed|failed)",
-        text, re.I,
-    )
-    code = None
-    if m_http:
-        code = int(m_http[1])
-    elif m_tok:
-        code = _AGY_STATUS_CODES[m_tok[1]]
-    elif m_rpc:
-        code = _AGY_STATUS_CODES[m_rpc[1].upper()]
-    elif m_quota:
-        code = 429
-    elif m_auth:
-        code = 401
-    if code is None:
-        return None, None
-    return code, text.strip()[-200:]
+    neg_quota = re.compile(r"\b(?:not|no|never|without)\s+(?:being\s+)?(?:rate[ _-]?limit|quota)", re.I)
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if not s:
+            continue
+        is_info = bool(re.match(r"^(?:INFO|DEBUG)\b[:\s-]", s, re.I))
+        m_http = re.search(
+            r"(?:HTTP(?:/[12](?:\.\d)?)?|status(?:_code)?[:=\s]+)\s*(401|402|403|429|500|502|503|504)\b",
+            s, re.I,
+        )
+        m_tok = re.search(
+            r"\b(RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED)\b",
+            s,
+        )
+        m_rpc = re.search(
+            r"(?:gRPC|RPC|API|upstream|server|backend)\s+error[^\n]{0,120}\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b",
+            s, re.I,
+        )
+        m_quota = (None if (is_info or neg_quota.search(s)) else re.search(
+            r"(?:rate[ _-]?limit(?:ed|\s+exceeded)|quota\s+exceeded|too\s+many\s+requests)", s, re.I
+        ))
+        m_auth = (None if is_info else re.search(
+            r"\binvalid_grant\b|oauth\s+token\s+(?:expired|invalid|revoked|missing|not\s+found|refresh\s+failed|failed)",
+            s, re.I,
+        ))
+        code = None
+        if m_http:
+            code = int(m_http[1])
+        elif m_tok:
+            code = _AGY_STATUS_CODES[m_tok[1]]
+        elif m_rpc:
+            code = _AGY_STATUS_CODES[m_rpc[1].upper()]
+        elif m_quota:
+            code = 429
+        elif m_auth:
+            code = 401
+        if code is not None:
+            return code, s[-200:]
+    return None, None
+
+
+def _has_nonempty_error(o: dict) -> bool:
+    err = o.get("error")
+    if isinstance(err, str):
+        return bool(err.strip())
+    if isinstance(err, dict):
+        return bool(err)
+    return False
 
 
 def _extract_agy_event_error(o: dict) -> tuple[int | None, str | None]:
-    """Extract (http_status, message) from a top-level Antigravity CLI error/result event, preserving nested
-    structured provider error payloads even when a generic outer `message` or `result` is present."""
+    """Extract (http_status, message) from a top-level Antigravity CLI error/result event or AGY_ERROR payload,
+    preserving nested structured codes/statuses (numeric or named) even when an outer message is present."""
     objs = [o]
     err = o.get("error")
     if isinstance(err, dict):
@@ -2089,7 +2157,7 @@ def _extract_agy_event_error(o: dict) -> tuple[int | None, str | None]:
     status_tok = None
     parts = []
     for cur in objs:
-        for k in ("code", "status_code", "http_status", "api_error_status"):
+        for k in ("code", "status", "status_code", "http_status", "api_error_status"):
             if code is None:
                 code = _agy_int_status(cur.get(k))
         for k in ("status", "reason", "type"):
@@ -2149,14 +2217,14 @@ def _api_status(trial: Path) -> tuple[int | None, str | None]:
             if ev in ("tool_result", "tool_use"):
                 continue
             is_err_ev = (ev == "error" or (ev == "result" and bool(o.get("is_error")))
-                         or isinstance(o.get("error"), (str, dict)))
+                         or _has_nonempty_error(o))
             if is_err_ev:
+                # Any subsequent error event invalidates an earlier terminal success so fatal stderr markers
+                # (AGY_ERROR) are never suppressed after a post-turn failure.
+                saw_terminal_ok = False
                 code, msg = _extract_agy_event_error(o)
                 if code is not None:
-                    # Keep the last explicit provider error; a later generic error event without a code
-                    # does not erase an earlier provider failure from the same failed turn.
                     terminal_err = (code, msg)
-                    saw_terminal_ok = False
             elif ev in ("result", "done", "complete", "completed", "final", "turn_complete") and not o.get("is_error"):
                 # A terminal success event supersedes any earlier recovered provider retry.
                 terminal_err = (None, None)

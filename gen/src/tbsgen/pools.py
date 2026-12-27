@@ -25,9 +25,9 @@ Semantics:
   * cross-process admission is serialised by one flock per pool (<run>/.pool-<name>.lock), held from the
     admission check until the caller has written the job record, so two workers never both take the last slot.
 
-Role names (what `reserve` is keyed by): runnability (S4c), authoring (S5G), glm (S9 student), teacher (S9
-teacher, also accepted as `calibrate_teacher`), review (S9R).  A route is `S4c`, `S5G`, `S9:<role>`, `S9R`; a
-bare role name is accepted wherever a route is.
+Role names (what `reserve` is keyed by): runnability (S4c), authoring (S5G), glm (S9 student), neon (S9 neon),
+teacher (S9 teacher, also accepted as `calibrate_teacher`), review (S9R).  A route is `S4c`, `S5G`, `S9:<role>`,
+`S9R`; a bare role name is accepted wherever a route is.
 
 Lock order: item lock -> legacy slot lock -> pool lock.  Nothing takes an item lock while holding a pool lock.
 """

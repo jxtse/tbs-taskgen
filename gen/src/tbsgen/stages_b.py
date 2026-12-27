@@ -1353,8 +1353,8 @@ def slot_lock(P, who: str | None = None):
     concurrent `run` / `calib watch` processes cannot both take the last slot.  Taken inside an item lock; nothing
     takes an item lock while holding it.
 
-    With [concurrency] configured and a specific `who` ('glm', 'teacher', 'review'), only the pool lock for that
-    route is acquired, so launches on different pools (e.g. DeepSeek students vs Opus teachers/reviews) never block
+    With [concurrency] configured and a specific `who` ('glm', 'neon', 'teacher', 'review'), only the pool lock for that
+    route is acquired, so launches on different pools (e.g. DeepSeek students, Neon, and Opus teachers/reviews) never block
     each other.  Without `who` (or without [concurrency]), the legacy `.calib-slots.lock` and all calibration pool
     locks are taken in lock order (item lock -> calib slots lock -> pool locks)."""
     import fcntl
@@ -1457,6 +1457,7 @@ def _s9(P, it):
         return it.finish("waiting", drain_err)
     _cancel_surplus_teachers(P, it, runs)
     _cancel_surplus_students(P, it, runs)
+    _cancel_obsolete_policy_intents(P, it, runs)
     for rec in runs:                                         # reconcile interrupted submissions
         if rec.get("outcome") is None and calib.remote_job(rec, P.ledger):
             if _reconcile_remote(P, it, rec, _save_run) == "remote_unknown":
@@ -1574,13 +1575,13 @@ def _surplus_students(P, it, runs):
     c = P.cfg["calib"]
     pol = calib.policy(P.cfg)
     if pol == "frontier":
-        candidates = [r for r in runs if r.get("who") in ("neon", "teacher") and _unstarted(r)
+        candidates = [r for r in runs if r.get("who") in ("glm", "neon", "teacher") and _unstarted(r)
                       and not calib.remote_job(r, P.ledger) and not
                       (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
         if not candidates:
             return []
         current = calib.current_runs(_package_runs(it, runs), P.cfg)
-        # Any unstarted frontier intent that is no longer current (wrong model/agent/effort/package/policy) is surplus.
+        # Any unstarted S9 intent that is no longer current (wrong role/model/agent/effort/package/policy) is surplus.
         obsolete = [r for r in candidates if r not in current]
         unsent = [r for r in current if r in candidates]
         if not unsent:
@@ -1617,6 +1618,22 @@ def _surplus_students(P, it, runs):
 
 def _cancel_surplus_students(P, it, runs):
     for rec in _surplus_students(P, it, runs):
+        calib.bind_reservation(rec, P.ledger)
+        _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+
+
+def _obsolete_policy_intents(P, runs):
+    """Unstarted S9 intents incompatible with the active policy when switching away from frontier (e.g. to
+    sequential, which never launches neon or frontier-policy intents).  Started jobs are preserved for settlement."""
+    if calib.policy(P.cfg) != "sequential":
+        return []
+    return [r for r in runs if (r.get("who") == "neon" or r.get("policy") == "frontier") and _unstarted(r)
+            and not calib.remote_job(r, P.ledger) and not
+            (r.get("launch_permit") and not Path(r["launch_permit"]).exists())]
+
+
+def _cancel_obsolete_policy_intents(P, it, runs):
+    for rec in _obsolete_policy_intents(P, runs):
         calib.bind_reservation(rec, P.ledger)
         _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
 
@@ -1733,7 +1750,7 @@ def _frontier_needs_recalib(P, it) -> bool:
 
 
 def _started_frontier_intents(runs):
-    return [r for r in runs if r.get("who") in ("neon", "teacher") and r.get("outcome") is None
+    return [r for r in runs if r.get("who") in ("glm", "neon", "teacher") and r.get("outcome") is None
             and r.get("state") in ("intent", "reserved") and calib.job_started(r)]
 
 
@@ -1955,9 +1972,9 @@ def _outcome_label(P, it, what):
 
 
 def _launch_calib_run(P, it, what, *, wave=None):
-    """Prepare and launch the next run of `what` (glm / teacher).  Returns ("submitted", result) when a job was
-    submitted (result: the item's waiting state), else ("stop", result) -- the caller returns result.  wave: the ds4
-    launch wave the run belongs to (calib.policy ds4 launches several runs at once)."""
+    """Prepare and launch the next run of `what` (glm / neon / teacher).  Returns ("submitted", result) when a job was
+    submitted (result: the item's waiting state), else ("stop", result) -- the caller returns result.  wave: the
+    launch wave the run belongs to (wave policies launch several runs at once)."""
     c = P.cfg["calib"]
     runs = read_json(it.p("calib", "runs.json"), [])
     n = max((int(r.get("n") or 0) for r in runs if r["who"] == what), default=0) + 1
@@ -2074,6 +2091,7 @@ def manual_launch(P, it, job, attempt):
                 raise ValueError(drain_err)
             _cancel_surplus_teachers(P, it, runs)
             _cancel_surplus_students(P, it, runs)
+            _cancel_obsolete_policy_intents(P, it, runs)
         elif _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it):
             for r in runs:
                 if _unstarted(r) and not calib.remote_job(r, P.ledger) and not (
@@ -2093,6 +2111,10 @@ def manual_launch(P, it, job, attempt):
         if not review_job and calib.is_wave_policy(P.cfg) and not calib.current_runs(_package_runs(it, [rec]), P.cfg):
             _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
             raise ValueError(f"job is not a current {calib.policy(P.cfg)} attempt")
+        if (not review_job and calib.policy(P.cfg) == "sequential"
+                and (rec.get("who") == "neon" or rec.get("policy") == "frontier")):
+            _cancel_probe_job(P, it, rec, _save_run, kind="cancelled_unstarted")
+            raise ValueError("job is not a current sequential attempt")
         if review_job and (not P.cfg["review"]["enabled"] or rec["n"] != (it.state.get("review_round") or 1)):
             raise ValueError("review is no longer current")
         if legacy_report_id(it) or (review_job and (review.job_contract(rec) != review.CURRENT_CONTRACT
@@ -2592,7 +2614,8 @@ def _release_reviewed(P, it, previous, scopes):
     extra = {}
     if label == "frontier":
         # a separate release channel: no model solved it (no passing trajectory); consumers keep it apart
-        extra = dict(frontier=calib.frontier_evidence(evidence, P.cfg),
+        ev_runs = runs if calib.policy(P.cfg) == "frontier" else evidence
+        extra = dict(frontier=calib.frontier_evidence(ev_runs, P.cfg),
                      reference_check=nv.get("reference_check") or {})
     record = dict(item_id=it.item_id, pkg=str(it.p("pkg")), label=label,
                   channel="frontier" if label == "frontier" else "main", **extra,
@@ -2691,7 +2714,8 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
             and ((_teacher_policy_changed(cfg)
                   and (_started_teacher_intents(runs) or _surplus_teachers(P, it, runs) or _surplus_students(P, it, runs)))
                  or (calib.policy(cfg) == "frontier"
-                     and (_started_frontier_intents(runs) or _surplus_students(P, it, runs))))):
+                     and (_started_frontier_intents(runs) or _surplus_students(P, it, runs)))
+                 or (calib.policy(cfg) == "sequential" and _obsolete_policy_intents(P, runs)))):
         return True
     if P is not None and stage == "S9R" and (
             _ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it) or _frontier_needs_recalib(P, it)):
@@ -2703,11 +2727,14 @@ def reschedulable(cfg: dict, it, P=None) -> bool:
         if P is not None and stage == "S9" and (
                 (calib.policy(cfg) == "ds4" and not cfg["calib"].get("ds4_keep_medium", True))
                 or calib.policy(cfg) == "frontier"):
-            act, who, _ = calib.wave_plan(_package_runs(it, runs), cfg)
+            act, who, k = calib.wave_plan(_package_runs(it, runs), cfg)
             pending = [r for r in runs if r.get("outcome") is None]
             if not pending and act == "label" and isinstance(who, str):
                 if calib.policy(cfg) == "frontier" or (not who.startswith("parked") and who not in calib.keep_labels(cfg)):
                     return True
+            # After frozen migration cancels an obsolete frontier intent, wake S9 once to prepare a fresh manual command.
+            if not pending and calib.policy(cfg) == "frontier" and act == "run" and k > 0:
+                return True
             if _wave_early_stop_active(cfg) and act == "label" and _s9_early_drop_ready(cfg, who, pending, P.ledger):
                 return True
         return False

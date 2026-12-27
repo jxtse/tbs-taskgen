@@ -607,7 +607,7 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
                 "judge the task as it is now.\n").format(rnd=rnd)
     if label == "frontier":
         if calib.policy(cfg) == "frontier":
-            prev += _frontier_policy_note(cfg, runs)
+            prev += _frontier_policy_note(cfg, item_dir, state, runs)
         else:
             prev += FRONTIER_NOTE
     from .lessons import review_section
@@ -621,16 +621,27 @@ def instruction(cfg: dict, item_dir: Path, state: dict, rnd: int, info: dict) ->
                                 digests=", ".join(info.get("digests") or []) or "none")
 
 
-def _frontier_policy_note(cfg: dict, runs: list[dict]) -> str:
-    """Evidence-based frontier review note for calib.policy = 'frontier' (reflecting actual counted roles & timeouts)."""
-    ev = calib.frontier_evidence(calib.current_runs(runs, cfg) or runs, cfg)
+def _frontier_policy_note(cfg: dict, item_dir: Path, state: dict, runs: list[dict]) -> str:
+    """Evidence-based frontier review note for calib.policy = 'frontier' derived from the exact package-bound
+    frontier_counts() cohort used to decide the label (actual observed passes, attempts, and timeouts)."""
+    pkg = item_dir / "pkg"
+    sha = calib.pkg_sha(pkg) if pkg.is_dir() else None
+    epoch = int(state.get("calib_epoch", 0) or 0)
+    scoped = runs
+    if sha and any(r.get("pkg_sha") or r.get("rescored_pkg_sha") for r in runs):
+        scoped = [r for r in runs if (r.get("pkg_sha"), int(r.get("epoch", 0) or 0)) == (sha, epoch)
+                  or (r.get("rescored_pkg_sha"), int(r.get("rescored_epoch", 0) or 0)) == (sha, epoch)]
+    cnt = calib.frontier_counts(scoped, cfg)
     parts = []
-    for label_name, prefix in (("Neon", "neon"), ("teacher", "teacher")):
-        dec = int(ev.get(f"{prefix}_decisive") or 0)
-        to = int(ev.get(f"{prefix}_timeouts") or 0)
-        if dec:
+    for who, _, _ in cnt["stages"]:
+        ev = cnt["by_who"].get(who) or {}
+        done = int(ev.get("done") or 0)
+        passes = int(ev.get("passes") or 0)
+        to = int(ev.get("timeouts") or 0)
+        if done:
+            label_name = "Neon" if who == "neon" else "teacher"
             to_note = f", including {to} timeout(s)" if to else " (no timeouts)"
-            parts.append(f"{label_name}: 0/{dec} passed{to_note}")
+            parts.append(f"{label_name}: {passes}/{done} passed{to_note}")
     ev_summary = "; ".join(parts) if parts else "no configured frontier verifier solved the task"
     return (
         f"\n\n**This is a `frontier` candidate under `calib.policy = \"frontier\"` ({ev_summary}).**  "

@@ -20,8 +20,8 @@
                              (--synced | --ended-without-result | --not-started) [--remote-task PATH] [--force-local-gone]
   tbsgen calib watch --run DIR [--only ID,..] [--once] [--interval S] [--max-hours H]
                                                                  poll submitted S9 / S9R jobs: ingest finished ones,
-                                                                 step S9 (label, or launch the next run GLM ->
-                                                                 teacher) and S9R (launch the review, route verdict)
+                                                                 step S9 (label, or launch the next calibration run:
+                                                                 GLM / teacher or Neon / Opus under frontier) and S9R
   tbsgen review build --run DIR --item ID [--round K] [--out DIR] build the S9R review task of an item (no launch;
                                                                  for replays / manual runs)
   tbsgen calib prepare --run DIR --item ID [--who glm|teacher|neon] run calib.prepare_command for one item (retries a

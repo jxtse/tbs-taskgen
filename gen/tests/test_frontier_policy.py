@@ -312,6 +312,154 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
     res_agy_marker = calib.classify_trial(t_agy_marker, "google/gemini-4-neon-xhigh")
     assert res_agy_marker["outcome"] == "infra" and res_agy_marker["api_status"] == 503
 
+    # Round 2 P0-2 case 1: nested numeric status (not `code`) -> infra
+    t_num_status = _mk_trial("nested_num_status", events=[{"event": "error", "error": {"status": 503}}])
+    res_ns = calib.classify_trial(t_num_status, "google/gemini-4-neon-xhigh")
+    assert res_ns["outcome"] == "infra" and res_ns["api_status"] == 503
+
+    # Round 2 P0-2 case 2: AGY_ERROR marker with numeric status -> infra
+    t_agy_num = _mk_trial(
+        "agy_num_status",
+        err_txt='AGY_ERROR: {"status":429,"short_error":"request failed"}\n',
+    )
+    res_an = calib.classify_trial(t_agy_num, "google/gemini-4-neon-xhigh")
+    assert res_an["outcome"] == "infra" and res_an["api_status"] == 429
+
+    # Round 2 P0-2 case 3: earlier completed turn followed by generic error + fatal AGY_ERROR -> infra (not suppressed!)
+    t_post_ok_err = _mk_trial(
+        "post_ok_fatal",
+        err_txt='AGY_ERROR: {"status":"UNAVAILABLE","short_error":"upstream died"}\n',
+        events=[
+            {"event": "result", "is_error": False, "result": "turn 1 ok"},
+            {"event": "error", "message": "turn 2 aborted"},
+        ],
+    )
+    res_poe = calib.classify_trial(t_post_ok_err, "google/gemini-4-neon-xhigh")
+    assert res_poe["outcome"] == "infra" and res_poe["api_status"] == 503
+
+    # Round 2 P1-1 case 1: benign INFO / negated rate-limit stderr -> real fail
+    t_not_rl = _mk_trial("info_not_rate_limited", err_txt="INFO: not rate limited\n")
+    res_nrl = calib.classify_trial(t_not_rl, "google/gemini-4-neon-xhigh")
+    assert res_nrl["outcome"] == "fail" and res_nrl["api_status"] is None
+
+    # Round 2 P1-1 case 2: recovered 503 followed by successful result with empty error="" -> real fail
+    t_empty_err = _mk_trial("empty_err_ok", events=[
+        {"event": "error", "error": {"status": 503}},
+        {"event": "result", "is_error": False, "error": "", "result": "done"},
+    ])
+    res_ee = calib.classify_trial(t_empty_err, "google/gemini-4-neon-xhigh")
+    assert res_ee["outcome"] == "fail" and res_ee["api_status"] is None
+
+
+def test_round2_verifier_config_check_disabled_infra_target_reduction_and_migrations(tmp_path):
+    """Round 2 P0-1, P1-2, P1-3, P1-4, P1-5, P2-1 regression tests."""
+    # P0-1: check_job_identity & bind_launch_task reject mismatched Harbor agent or reasoning_effort
+    cfg = _frontier_cfg(
+        neon_model="google/gemini-4-neon-xhigh",
+        neon_agent="agy_oauth:AgyOAuth",
+        neon_effort=None,
+        jobs_dir=str(tmp_path / "jobs"),
+    )
+    item = tmp_path / "item"
+    pkg = item / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    rec = calib.prepare(cfg, item, "neon", 1)
+
+    jd = tmp_path / "jobs" / rec["job_name"]
+    jd.mkdir(parents=True)
+    # Tampered agent import_path & effort
+    bad_conf = json.loads(Path(rec["config"]).read_text())
+    bad_conf["agents"][0]["import_path"] = "other:Agent"
+    bad_conf["agents"][0]["kwargs"] = {"reasoning_effort": "low"}
+    (jd / "config.json").write_text(json.dumps(bad_conf))
+    with pytest.raises(ValueError, match="verifier identity mismatch"):
+        calib.check_job_identity(jd, rec)
+    assert "verifier identity mismatch" in (calib.bind_launch_task(cfg, item, rec, bad_conf) or "")
+
+    # P1-3: disabled teacher infra failures MUST NOT park active Neon stage
+    cfg_neon_only = _frontier_cfg(frontier_order=["neon", "teacher"], frontier_neon_runs=1, frontier_opus_runs=0,
+                                  infra_retries=1)
+    dead_tea = _mk_runs(cfg_neon_only, "teacher", ["infra"], wave=1) + _mk_runs(cfg_neon_only, "teacher", ["infra"], wave=2)
+    assert calib.frontier_plan(dead_tea, cfg_neon_only) == ("run", "neon", 1)
+
+    # P1-4: target reduced from 2 -> 1 while attempt #1 is pending and attempt #2 passed MUST wait for #1
+    cfg_t1 = _frontier_cfg(frontier_order=["neon"], frontier_neon_runs=1, frontier_opus_runs=0)
+    runs_order = _mk_runs(cfg_t1, "neon", [None, "pass"])
+    assert calib.frontier_plan(runs_order, cfg_t1) == ("wait", None, 0)
+    # If #1 fails -> frontier; if #1 passes -> neon_easy
+    assert calib.frontier_plan(_mk_runs(cfg_t1, "neon", ["fail", "pass"]), cfg_t1) == ("label", "frontier", 0)
+    assert calib.frontier_plan(_mk_runs(cfg_t1, "neon", ["pass", None]), cfg_t1) == ("label", "neon_easy", 0)
+
+    # P1-2: frozen migration (model change + DS4 glm intent) cancels obsolete intent AND reschedulable=True prepares replacement
+    cfg_mig = load_config(None, {
+        "run": {"root": str(tmp_path / "run_mig")},
+        "calib": dict(policy="frontier", allow_submit=False, jobs_dir=str(tmp_path / "jobs_mig"),
+                      neon_model="google/gemini-old", frontier_order=["neon"], frontier_neon_runs=1, frontier_opus_runs=0),
+        "package": dict(agent_hours=8, task_cpus=4, task_memory_mb=8192),
+    })
+    Pm = Pipeline(cfg_mig, clients={})
+    itm = Pm.store.item("doi-mig")
+    pkgm = itm.p("pkg")
+    pkgm.mkdir(parents=True)
+    (pkgm / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    itm.state.update(stage="S9", status="active", calib_epoch=0)
+    itm.save()
+    stages_b.s9(Pm, itm)
+    # Also inject a stale unstarted DS4 glm intent
+    cur_r = json.loads(itm.p("calib", "runs.json").read_text())
+    cur_r.append(dict(who="glm", n=1, model="deepseek", job_name="tbsgen-doi-mig-glm1",
+                      job_dir=str(tmp_path / "jobs_mig" / "glm1"), state="intent", outcome=None,
+                      policy="ds4", remote_route=False))
+    write_json(itm.p("calib", "runs.json"), cur_r)
+    # Switch neon_model while allow_submit stays False
+    cfg_mig["calib"]["neon_model"] = "google/gemini-4-neon-xhigh"
+    stages_b.poll_calibration(Pm, itm)
+    itm.load()
+    assert stages_b.reschedulable(cfg_mig, itm, Pm) is True
+    # Stepping S9 prepares the replacement manual command without submitting, then reschedulable becomes False
+    itm.state["status"] = "active"
+    itm.save()
+    stages_b.s9(Pm, itm)
+    itm.load()
+    runs_after = json.loads(itm.p("calib", "runs.json").read_text())
+    live_intents = [r for r in runs_after if r.get("outcome") is None]
+    assert len(live_intents) == 1 and live_intents[0]["model"] == "google/gemini-4-neon-xhigh"
+    assert stages_b.reschedulable(cfg_mig, itm, Pm) is False
+
+    # P1-5: switching from frontier -> sequential cancels obsolete Neon intent instead of launching it
+    cfg_seq = load_config(None, {
+        "run": {"root": str(tmp_path / "run_mig")},
+        "calib": dict(policy="sequential", allow_submit=False, jobs_dir=str(tmp_path / "jobs_mig")),
+        "package": dict(agent_hours=8, task_cpus=4, task_memory_mb=8192),
+    })
+    Ps = Pipeline(cfg_seq, clients={})
+    its = Ps.store.item("doi-mig")
+    assert len(stages_b._obsolete_policy_intents(Ps, runs_after)) == 1
+    with pytest.raises(ValueError, match="not the current open attempt|not a current sequential attempt"):
+        stages_b.manual_launch(Ps, its, live_intents[0]["job_name"], live_intents[0]["n"])
+    its.state["status"] = "active"
+    its.save()
+    stages_b.s9(Ps, its)
+    seq_runs = json.loads(its.p("calib", "runs.json").read_text())
+    assert [r for r in seq_runs if r.get("outcome") is None][0]["who"] == "glm"
+
+    # P2-1: review note uses exact counted cohort (Neon-only target 1 with [Neon fail, Neon pass, teacher pass])
+    cfg_r = _frontier_cfg(frontier_order=["neon"], frontier_neon_runs=1, frontier_opus_runs=0)
+    ir = tmp_path / "doi-rev-exact"
+    (ir / "calib").mkdir(parents=True)
+    (ir / "pkg").mkdir(parents=True)
+    (ir / "pkg" / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    sha_r = calib.pkg_sha(ir / "pkg")
+    write_json(ir / "thresholds.json", {"thresholds": {"acc": {"direction": ">=", "threshold": 0.9}}})
+    mixed = (_mk_runs(cfg_r, "neon", ["fail", "pass"], pkg_sha=sha_r)
+             + _mk_runs(cfg_r, "teacher", ["pass"], pkg_sha=sha_r))
+    write_json(ir / "calib" / "runs.json", mixed)
+    prompt = review.instruction(cfg_r, ir, {"calib_label": "frontier", "calib_epoch": 0}, 1,
+                                {"suspected_scopes": [], "digests": []})
+    assert "Neon: 0/1 passed (no timeouts)" in prompt
+    assert "0/2" not in prompt and "teacher:" not in prompt
+
 
 # ------------------------------------------------------------------ P1-2, P1-3, P1-4, P1-5, P1-6, P2-2 integration tests
 def test_frontier_availability_and_frozen_reconciliation(tmp_path):
