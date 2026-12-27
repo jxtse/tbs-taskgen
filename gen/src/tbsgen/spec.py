@@ -344,9 +344,13 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
         m_best = (min(mm) if d == "<=" else max(mm)) if mm else None
         margin = tc["min_ref_margin"]
         naive_capped = False
+        cap_bound = None
         nv = [v.get(name) for v in measure.get("naive", {}).values()]
         nv = [x for x in nv if x is not None and math.isfinite(x)]
         n_best = (min(nv) if d == "<=" else max(nv)) if nv else None
+        nop_fin = [x for x in nop_vals if x is not None and math.isfinite(x)]
+        nop_worse = [x for x in nop_fin if _worse(d, x, r)]
+        nop_best = (min(nop_worse) if d == "<=" else max(nop_worse)) if nop_worse else None
         separating = m_best is not None and _worse(d, m_best, r) and \
             abs(m_best - r) > margin * max(abs(r), 1e-12) and not _noise(r, m_best, floor_abs)
         if name in ungated:
@@ -375,13 +379,24 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
                 floor = r * (1 + fm) if (d == "<=") == (r >= 0) else r * (1 - fm)
                 if _worse(d, floor, mid_n):          # midpoint tighter than the reference margin allows
                     mid_n = floor
+                nz_max = float(tc.get("near_zero_ref_headroom_max", 0.0) or 0.0)
                 if r == 0 and tc.get("zero_ref_naive_headroom", True) and not _noise(r, n_best, floor_abs):
                     # Exact-zero reference with non-noise worse naive: always use the midpoint between 0 and
                     # n_best (never a 1e-9 or floor_abs ceiling that could admit naive) and keep naive_capped=True
                     # so post-rounding rejection checks hold strictly.
-                    thr, naive_capped = mid_n, True
-                elif _worse(d, thr, mid_n):
-                    thr, naive_capped = mid_n, True
+                    thr, naive_capped, cap_bound = mid_n, True, n_best
+                elif (d == "<=" and 0 < r <= nz_max and name not in resource
+                      and not _noise(r, n_best, floor_abs)):
+                    # Near-zero / clamped-floor reference (e.g. measure.py floors relerr at 1e-6) on a non-separating
+                    # <= error metric: bound widening by BOTH naive and empty-output (nop) so missing deliverables
+                    # are never admitted, and require the bound to be orders of magnitude worse than r.
+                    bound = min(n_best, nop_best) if (nop_best is not None and _worse(d, nop_best, r)) else n_best
+                    if bound >= max(r * 100.0, 1e-3):
+                        mid_b = math.exp(math.log(r) + tc["frac"] * (math.log(bound) - math.log(r)))
+                        if mid_b > thr and _worse(d, bound, mid_b):
+                            thr, naive_capped, cap_bound = mid_b, True, bound
+                if not naive_capped and _worse(d, thr, mid_n):
+                    thr, naive_capped, cap_bound = mid_n, True, n_best
         # raw values (None / inf / nan included): a missing or non-finite value is not "at the floor"
         all_vals = r_vals + m_vals + [v.get(name) for v in measure.get("naive", {}).values()]
         if not separating and d == "<=" and all(x is not None and math.isfinite(x) and 0 <= x < floor_abs
@@ -389,7 +404,7 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
             # every measured solution (ref, mid, naive) sits at the floating-point noise floor of an error metric
             # (e2e-prod-20261109: ref 4.3e-11, mid 2.7e-11, naive 4.3e-11): the metric separates nothing, and ref x1.5
             # would fail a correct implementation that merely rounds differently
-            thr, naive_capped = floor_abs, False
+            thr, naive_capped, cap_bound = floor_abs, False, None
             at_floor = True
         else:
             at_floor = False
@@ -397,19 +412,20 @@ def set_thresholds(spec: dict, measure: dict, cfg: dict) -> dict:
         thr = exact if at_floor else _round_sig(exact, tc["sig_digits"], d, toward_loose=True)   # floor: kept exact
         if separating and not _worse(d, m_best, thr):   # rounding must not let the mid baseline pass
             thr = _round_sig(exact, tc["sig_digits"] + 2, d, toward_loose=False)
-        if naive_capped and not _worse(d, n_best, exact):
+        eff_bound = cap_bound if cap_bound is not None else n_best
+        if naive_capped and not _worse(d, eff_bound, exact):
             # the cap fell back to the reference-margin floor and the naive baseline clears even the exact value:
             # this metric does not reject naive at any precision, so keep the readable rounding.
             naive_capped = False
-        if naive_capped and not _worse(d, n_best, thr):  # nor the naive baseline (review #9)
+        if naive_capped and not _worse(d, eff_bound, thr):  # nor the naive/nop bound (review #9)
             for extra in (1, 2, 3):
                 thr = _round_sig(exact, tc["sig_digits"] + extra, d, toward_loose=True)
-                if _worse(d, n_best, thr):
+                if _worse(d, eff_bound, thr):
                     break
-        if naive_capped and not _worse(d, n_best, thr):
+        if naive_capped and not _worse(d, eff_bound, thr):
             # last readable try: tighten at sig+3 (<= 1e-5 relative, far inside the reference's >= 10 % margin)
             thr = _round_sig(exact, tc["sig_digits"] + 3, d, toward_loose=False)
-        if (naive_capped and not _worse(d, n_best, thr)) or (separating and not _worse(d, m_best, thr)):
+        if (naive_capped and not _worse(d, eff_bound, thr)) or (separating and not _worse(d, m_best, thr)):
             out[name] = dict(direction=d, threshold=None, error="threshold_unreadable: rounding admits baseline")
             continue
         if separating:

@@ -484,15 +484,41 @@ def should_harden(cfg: dict, it, runs: list[dict]) -> bool:
     return bool(real) and len(real) == 1 and real[0]["who"] == "glm" and real[0]["outcome"] == "pass"
 
 
+def frontier_harden_enabled(cfg: dict, it) -> bool:
+    """Frontier hardening loop is on (calib.policy='frontier', calib.frontier_harden_easy=true, difficulty.harden=true)."""
+    from . import calib
+    if calib.policy(cfg) != "frontier" or not (cfg.get("calib") or {}).get("frontier_harden_easy", False):
+        return False
+    return harden_enabled(cfg, it)
+
+
+def frontier_should_harden(cfg: dict, it, label: str, runs: list[dict]) -> bool:
+    """True when a frontier item decided neon_easy / opus_easy and still has hardening rounds available."""
+    from . import calib, review
+    if label not in ("neon_easy", "opus_easy"):
+        return False
+    if not frontier_harden_enabled(cfg, it) or not rounds_left(cfg, it):
+        return False
+    if it.state.get("rescore_pending") or it.state.get("thresholds_locked"):
+        return False
+    if review.runs_of_version(it.dir, it.state):
+        return False
+    cur = calib.current_runs(runs, cfg)
+    real = decisive(cur, cfg) or []
+    want_who = "neon" if label == "neon_easy" else "teacher"
+    return any(r.get("who") == want_who and r.get("outcome") == "pass" for r in real)
+
+
 def _trial_dir(rec: dict) -> Path | None:
     t = rec.get("trial") or {}
     jd = Path(t.get("job_dir") or rec.get("job_dir") or "/nonexistent")
-    if not jd.is_dir():
+    if jd.is_symlink() or not jd.is_dir():
         return None
     name = t.get("trial")
-    if name and (jd / name).is_dir():
-        return jd / name
-    tr = sorted(p for p in jd.iterdir() if (p / "result.json").exists())
+    if name:
+        cand = jd / name
+        return cand if (not cand.is_symlink() and cand.is_dir()) else None
+    tr = sorted(p for p in jd.iterdir() if not p.is_symlink() and p.is_dir() and (p / "result.json").exists())
     return tr[0] if tr else None
 
 
@@ -500,21 +526,57 @@ def _final_message(trial: Path | None, limit: int = 4000) -> str:
     if trial is None:
         return ""
     p = trial / "agent" / "claude-code.txt"
-    if not p.exists() or not _inside_trial(trial, p):
-        return ""
-    last = ""
-    try:
-        for line in p.read_text(errors="replace").splitlines():
-            if '"type":"result"' in line.replace(" ", "") or '"type": "result"' in line:
+    if p.exists() and _inside_trial(trial, p):
+        last = ""
+        try:
+            for line in p.read_text(errors="replace").splitlines():
+                if '"type":"result"' in line.replace(" ", "") or '"type": "result"' in line:
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("type") == "result" and d.get("result"):
+                        last = str(d["result"])
+        except OSError:
+            return ""
+        return last if len(last) <= limit else last[:limit] + f" ...[+{len(last) - limit} chars]"
+    # Antigravity CLI (Gemini 4 Neon via AgyOAuth): prefer the final agent step in ATIF trajectory.json,
+    # falling back to the terminal result event in antigravity-stream.jsonl.
+    traj_p = trial / "agent" / "trajectory.json"
+    if traj_p.exists() and _inside_trial(trial, traj_p):
+        try:
+            traj = json.loads(traj_p.read_text(errors="replace"))
+        except (OSError, ValueError):
+            traj = None
+        if isinstance(traj, dict):
+            steps = traj.get("steps")
+            if isinstance(steps, list):
+                for step in reversed(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    if step.get("source") in ("agent", "assistant"):
+                        msg = str(step.get("message") or "").strip()
+                        if msg:
+                            return msg if len(msg) <= limit else msg[:limit] + f" ...[+{len(msg) - limit} chars]"
+    stream_p = trial / "agent" / "antigravity-stream.jsonl"
+    if stream_p.exists() and _inside_trial(trial, stream_p):
+        last = ""
+        try:
+            for line in stream_p.read_text(errors="replace").splitlines():
+                if '"event":"result"' not in line.replace(" ", ""):
+                    continue
                 try:
                     d = json.loads(line)
                 except ValueError:
                     continue
-                if d.get("type") == "result" and d.get("result"):
-                    last = str(d["result"])
-    except OSError:
-        return ""
-    return last if len(last) <= limit else last[:limit] + f" ...[+{len(last) - limit} chars]"
+                res = d.get("result") if isinstance(d, dict) else None
+                if isinstance(res, dict) and res.get("response"):
+                    last = str(res["response"]).strip()
+        except OSError:
+            return ""
+        if last:
+            return last if len(last) <= limit else last[:limit] + f" ...[+{len(last) - limit} chars]"
+    return ""
 
 
 def feedback(rec: dict, allowed: dict) -> dict:
@@ -564,6 +626,8 @@ def feedback(rec: dict, allowed: dict) -> dict:
 
 def _inside_trial(trial: Path, p: Path) -> bool:
     try:
+        if trial.is_symlink():
+            return False
         cur = p
         while cur != trial:
             if cur.is_symlink():
