@@ -4080,23 +4080,24 @@ def harden_revert(P, it, locked: bool = False) -> bool:
         pend["failed_archived"] = True
         it.save()
     _move_records(it.p("calib", f"epoch-{pend['prev_epoch']}"), it.p("calib"))
-    # Re-bind restored calibration records from prev_epoch to the active calib_epoch (kept monotonic so archive
-    # directories never collide) so wave/frontier _package_runs recognizes them without re-running S9.
-    restored_runs = read_json(it.p("calib", "runs.json"), None)
-    if isinstance(restored_runs, list):
-        cur_epoch = int(st.get("calib_epoch", 0))
-        changed = False
-        for r in restored_runs:
-            if not isinstance(r, dict):
-                continue
-            if r.get("epoch") == pend["prev_epoch"]:
-                r["epoch"] = cur_epoch
-                changed = True
-            if r.get("rescored_epoch") == pend["prev_epoch"]:
-                r["rescored_epoch"] = cur_epoch
-                changed = True
-        if changed:
-            write_json(it.p("calib", "runs.json"), restored_runs, pool_index=it.pool_index)
+    # Under wave policies (frontier / ds4), _package_runs binds runs to the active calib_epoch (kept monotonic so
+    # archive directories never collide); re-bind restored runs from prev_epoch without mutating sequential records.
+    if calib.is_wave_policy(P.cfg):
+        restored_runs = read_json(it.p("calib", "runs.json"), None)
+        if isinstance(restored_runs, list):
+            cur_epoch = int(st.get("calib_epoch", 0))
+            changed = False
+            for r in restored_runs:
+                if not isinstance(r, dict):
+                    continue
+                if r.get("epoch") == pend["prev_epoch"]:
+                    r["epoch"] = cur_epoch
+                    changed = True
+                if r.get("rescored_epoch") == pend["prev_epoch"]:
+                    r["rescored_epoch"] = cur_epoch
+                    changed = True
+            if changed:
+                write_json(it.p("calib", "runs.json"), restored_runs, pool_index=it.pool_index)
     for p in it.p("calib").glob("prepare*.json"):
         p.unlink()                                       # a prepared sandbox copy may be of the hardened version
     for key in ("harden_active", "calib_label", "thresholds_locked", "repair_from", "rescore_pending", "harden_base",
