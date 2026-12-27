@@ -46,10 +46,11 @@ from .taskhash import context_sha256, pkg_sha
 INFRA_EXC = {
     "NetworkConnectionError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError", "CancelledError",
     "UnknownApiError", "RateLimitError", "AgentInstallError",
-    # Harbor BaseInstalledAgent / AntigravityCli provider & auth infrastructure exceptions
+    # Harbor BaseInstalledAgent / AntigravityCli provider, auth & unsupported-parameter exceptions
     "ApiError", "ApiRateLimitError", "ApiUsageLimitError", "ApiOverloadedError",
     "ApiInternalServerError", "ApiResponseStalledError", "ApiConnectionClosedError",
     "ApiProviderResourceNotFoundError", "AgentAuthenticationError", "ModelNotFoundError",
+    "UnsupportedModelParametersError",
 }
 AGENT_ENV = {
     "API_FORCE_IDLE_TIMEOUT": "0", "API_TIMEOUT_MS": "3600000", "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
@@ -2279,9 +2280,11 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
     except Exception:  # noqa: BLE001
         pass
     quota = bool(msg and re.search(r"额度|quota|429|rate[ _-]?limit", msg, re.I))
+    invalid_reward = isinstance(ei.get("policy"), dict) and ei["policy"].get("has_valid_reward") is False
     if reward is not None and float(reward) >= 1.0:
         outcome = "pass"
-    elif exc in INFRA_EXC or quota or status in (401, 402, 403, 429) or (isinstance(status, int) and 500 <= status < 600):
+    elif (exc in INFRA_EXC or invalid_reward or quota or status in (401, 402, 403, 429)
+          or (isinstance(status, int) and 500 <= status < 600)):
         outcome = "infra"
     elif reward is None:
         outcome = "infra"

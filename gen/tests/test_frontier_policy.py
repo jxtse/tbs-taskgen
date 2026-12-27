@@ -448,12 +448,14 @@ def test_agy_oauth_api_status_precision_and_recall(tmp_path):
 
 
 def test_round6_harbor_provider_exceptions_and_s9r_cohort_invalidation(tmp_path):
-    """Round 6 P0 (Harbor provider exceptions -> infra) & P1 (S9R invalidates review on frontier decision/cohort change)."""
+    """Round 6 & 7 P0 (Harbor provider/param exceptions -> infra) & P1 (S9R invalidates pass/drop on cohort change,
+    manual_launch scopes stale check to current review round only)."""
     cfg = _frontier_cfg(frontier_order=["neon"], frontier_neon_runs=1, frontier_opus_runs=0)
     for exc_name in (
-        "ApiRateLimitError", "ApiUsageLimitError", "ApiOverloadedError",
+        "ApiError", "ApiRateLimitError", "ApiUsageLimitError", "ApiOverloadedError",
         "ApiInternalServerError", "ApiResponseStalledError", "ApiConnectionClosedError",
         "ApiProviderResourceNotFoundError", "AgentAuthenticationError", "ModelNotFoundError",
+        "UnsupportedModelParametersError",
     ):
         t = tmp_path / f"exc_{exc_name}"
         (t / "agent").mkdir(parents=True)
@@ -465,7 +467,7 @@ def test_round6_harbor_provider_exceptions_and_s9r_cohort_invalidation(tmp_path)
         assert res["outcome"] == "infra", f"{exc_name} must classify as infra, got {res}"
         assert calib.frontier_plan(_mk_runs(cfg, "neon", [res["outcome"]]), cfg) == ("run", "neon", 1)
 
-    # P1: S9R invalidates a completed/prepared review when frontier_neon_runs changes hard (4-run) -> frontier (1-run)
+    # P1: S9R invalidates completed pass AND drop verdicts when frontier cohort changes
     cfg_r = load_config(None, {
         "run": {"root": str(tmp_path / "run_rev")},
         "calib": dict(policy="frontier", allow_submit=False, jobs_dir=str(tmp_path / "jobs_rev"),
@@ -484,29 +486,84 @@ def test_round6_harbor_provider_exceptions_and_s9r_cohort_invalidation(tmp_path)
     old_cohort = calib.frontier_cohort_signature(runs4, cfg_r, "hard")
     itr.state.update(stage="S9R", status="active", calib_epoch=0, calib_label="hard", review_round=1)
     itr.save()
-    # Pretend round 1 already completed for "hard"
-    write_json(itr.p("review", "runs.json"), [dict(
+    # Pretend round 1 completed with a "drop" verdict for the old 4-run "hard" cohort
+    r1_rec = dict(
         who="review", n=1, job_name="tbsgen-doi-rev-cohort-review1", state="finished", outcome="done",
-        verdict="pass", pkg_sha=sha, calib_epoch=0, frontier_review_cohort=old_cohort,
-    )])
-    v_body = dict(
-        _normalized=dict(verdict="pass", issues=[], checklist={}, label_assessment=dict(trustworthy=True)),
+        verdict="drop", pkg_sha=sha, calib_epoch=0, frontier_review_cohort=old_cohort,
+    )
+    write_json(itr.p("review", "runs.json"), [r1_rec])
+    blocking_issue = [dict(id="i1", severity="blocking", category="core_invalid", fix_kind="fundamental",
+                           title="core broken", evidence="repro failed", location="task")]
+    v_drop = dict(
+        verdict="drop", issues=blocking_issue, checklist={},
+        label_assessment=dict(label="hard", trustworthy=True, reason="ok"), summary="drop",
+        _normalized=dict(verdict="drop", issues=blocking_issue, checklist={},
+                         label_assessment=dict(label="hard", trustworthy=True, reason="ok")),
         pkg_sha=sha, calib_epoch=0, round=1, job="tbsgen-doi-rev-cohort-review1",
         frontier_review_cohort=old_cohort,
     )
-    write_json(itr.p("review", "r1", "verdict.json"), v_body)
-    write_json(itr.p("review", "verdict.json"), v_body)
-    # Now lower frontier_neon_runs from 4 -> 1: same records yield label "frontier" (cohort [neon1])
+    write_json(itr.p("review", "r1", "tbsgen-doi-rev-cohort-review1.verdict.json"), v_drop)
+    write_json(itr.p("review", "r1", "verdict.json"), v_drop)
+    write_json(itr.p("review", "verdict.json"), dict(v_drop, verdict="pass", issues=[], _normalized=dict(
+        verdict="pass", issues=[], checklist={}, label_assessment=dict(trustworthy=True))))
+    # Lower frontier_neon_runs 4 -> 1: label becomes "frontier" (cohort [neon1])
     cfg_r["calib"]["frontier_neon_runs"] = 1
-    assert stages_b._frontier_review_stale(Pr, itr, json.loads(itr.p("review", "runs.json").read_text())) is True
-    # S10 review_gate ALSO rejects the old cohort verdict
+    assert stages_b._frontier_review_stale(Pr, itr, [r1_rec]) is True
     assert stages_b.review_gate(Pr, itr) == "frontier review does not match current decision/cohort"
-    # Stepping S9R bumps to fresh review round 2 with updated label="frontier" instead of reusing round 1!
-    stages_b.s9r(Pr, itr)
+    # Direct _route_review on stale drop MUST NOT drop — it bumps to fresh round 2!
+    stages_b._route_review(Pr, itr, r1_rec, 1)
     itr.load()
     assert itr.state["stage"] == "S9R" and itr.state["status"] == "active"
-    assert itr.state["calib_label"] == "frontier"
-    assert itr.state["review_round"] == 2
+    assert itr.state["calib_label"] == "frontier" and itr.state["review_round"] == 2
+
+    # Same check via _s9r() with stale drop on same-label cohort change (4-run frontier -> 1-run frontier)
+    itr2 = Pr.store.item("doi-rev-drop-s9r")
+    pkg2 = itr2.p("pkg")
+    pkg2.mkdir(parents=True)
+    (pkg2 / "task.toml").write_text('[agent]\ntimeout_sec = 28800\n[environment]\ncpus = 4\nmemory_mb = 8192\n')
+    sha2 = calib.pkg_sha(pkg2)
+    cfg_r["calib"]["frontier_neon_runs"] = 4
+    runs4f = _mk_runs(cfg_r, "neon", ["fail", "fail", "fail", "fail"], pkg_sha=sha2, epoch=0)
+    write_json(itr2.p("calib", "runs.json"), runs4f)
+    old_f_cohort = calib.frontier_cohort_signature(runs4f, cfg_r, "frontier")
+    itr2.state.update(stage="S9R", status="active", calib_epoch=0, calib_label="frontier", review_round=1)
+    itr2.save()
+    r1_f = dict(
+        who="review", n=1, job_name="tbsgen-doi-rev-drop-s9r-review1", state="finished", outcome="done",
+        verdict="drop", pkg_sha=sha2, calib_epoch=0, frontier_review_cohort=old_f_cohort,
+    )
+    write_json(itr2.p("review", "runs.json"), [r1_f])
+    v_f = dict(
+        verdict="drop", issues=blocking_issue, checklist={},
+        label_assessment=dict(label="frontier", trustworthy=True, reason="ok"), summary="drop",
+        _normalized=dict(verdict="drop", issues=blocking_issue, checklist={},
+                         label_assessment=dict(label="frontier", trustworthy=True, reason="ok")),
+        pkg_sha=sha2, calib_epoch=0, round=1, job="tbsgen-doi-rev-drop-s9r-review1",
+        frontier_review_cohort=old_f_cohort,
+    )
+    write_json(itr2.p("review", "r1", "tbsgen-doi-rev-drop-s9r-review1.verdict.json"), v_f)
+    write_json(itr2.p("review", "r1", "verdict.json"), v_f)
+    cfg_r["calib"]["frontier_neon_runs"] = 1
+    stages_b.s9r(Pr, itr2)
+    itr2.load()
+    assert itr2.state["stage"] == "S9R" and itr2.state["status"] == "active" and itr2.state["review_round"] == 2
+
+    # Round 7 P1-2: round 1 in review history MUST NOT block manual_launch of fresh round 2!
+    new_cohort = calib.frontier_cohort_signature(runs4f, cfg_r, "frontier")
+    r2_intent = dict(
+        who="review", n=2, attempt=1, job_name="tbsgen-doi-rev-drop-s9r-review2", state="intent", outcome=None,
+        pkg_sha=sha2, calib_epoch=0, frontier_review_cohort=new_cohort,
+        job_dir=str(tmp_path / "jobs_rev" / "r2"), config=str(itr2.p("review", "r2.json")),
+        contract=review.CURRENT_CONTRACT, remote_route=False,
+    )
+    write_json(itr2.p("review", "runs.json"), [r1_f, r2_intent])
+    # Stale check scoped to round 2 is False; manual_launch does NOT reject/cancel round 2 as stale!
+    assert stages_b._frontier_review_stale(Pr, itr2, [r2_intent]) is False
+    with pytest.raises(ValueError) as ei:
+        stages_b.manual_launch(Pr, itr2, r2_intent["job_name"], 1)
+    assert "different frontier decision/cohort" not in str(ei.value)
+    r2_after = [r for r in json.loads(itr2.p("review", "runs.json").read_text()) if r["n"] == 2][0]
+    assert r2_after["state"] == "intent" and r2_after["outcome"] is None
 
 
 def test_round3_n_attempts_frozen_seq_adoption_and_epoch_exactness(tmp_path):

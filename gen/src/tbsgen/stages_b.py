@@ -2125,19 +2125,22 @@ def manual_launch(P, it, job, attempt):
             _cancel_surplus_teachers(P, it, runs)
             _cancel_surplus_students(P, it, runs)
             _cancel_obsolete_policy_intents(P, it, runs)
-        elif (_ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)
-              or _frontier_needs_recalib(P, it) or _frontier_review_stale(P, it, runs)):
-            for r in runs:
-                if _unstarted(r) and not calib.remote_job(r, P.ledger) and not (
-                        r.get("launch_permit") and not Path(r["launch_permit"]).exists()):
-                    calib.bind_reservation(r, P.ledger)
-                    _cancel_probe_job(P, it, r, _save_review, kind="cancelled_unstarted")
-            pol = calib.policy(P.cfg)
-            if _frontier_needs_recalib(P, it):
-                raise ValueError("item requires current frontier calibration before review")
-            if _frontier_review_stale(P, it, runs):
-                raise ValueError("review was prepared for a different frontier decision/cohort")
-            raise ValueError(f"item is ineligible for review under {pol} policy")
+        else:
+            cur_rnd = int(it.state.get("review_round") or 1)
+            rnd_runs = [r for r in runs if r.get("n") == cur_rnd]
+            if (_ds4_ineligible_label(P, it) or _ds4_parked_unreviewable(P, it)
+                    or _frontier_needs_recalib(P, it) or _frontier_review_stale(P, it, rnd_runs)):
+                for r in rnd_runs:
+                    if _unstarted(r) and not calib.remote_job(r, P.ledger) and not (
+                            r.get("launch_permit") and not Path(r["launch_permit"]).exists()):
+                        calib.bind_reservation(r, P.ledger)
+                        _cancel_probe_job(P, it, r, _save_review, kind="cancelled_unstarted")
+                pol = calib.policy(P.cfg)
+                if _frontier_needs_recalib(P, it):
+                    raise ValueError("item requires current frontier calibration before review")
+                if _frontier_review_stale(P, it, rnd_runs):
+                    raise ValueError("review was prepared for a different frontier decision/cohort")
+                raise ValueError(f"item is ineligible for review under {pol} policy")
         rec = next((r for r in runs if r.get("job_name") == job), runs[-1] if runs else {})
         if (rec.get("job_name") != job or rec.get("attempt", rec.get("n")) != attempt
                 or rec.get("outcome") is not None or rec.get("state") not in ("intent", "reserved")
@@ -3174,9 +3177,6 @@ def _s9r(P, it):
     save = lambda r: _save_review(it, r)  # noqa: E731
     runs = [r for r in _job_runs(P.cfg, it, "S9R") if r.get("n") == rnd]
     sha, epoch = calib.pkg_sha(it.p("pkg")), int(it.state.get("calib_epoch", 0))
-    for rec in runs:
-        if _received_drop(it, rec):
-            return _route_review(P, it, rec, rnd)
     scopes = _probe_scopes(it)
     review_disabled = not rv.get("enabled")
     ineligible_ds4 = _ds4_ineligible_label(P, it)
@@ -3185,6 +3185,10 @@ def _s9r(P, it):
     stale_frontier_rev = (False if (ineligible_ds4 or parked_ds4 or recalib_frontier)
                           else _frontier_review_stale(P, it, runs))
     stop_s9r_ds4 = ineligible_ds4 or parked_ds4 or recalib_frontier or stale_frontier_rev
+    if not (recalib_frontier or stale_frontier_rev):
+        for rec in runs:
+            if _received_drop(it, rec):
+                return _route_review(P, it, rec, rnd)
     for rec in runs:                                     # reconcile interrupted submissions / dead launches
         if rec.get("state") == "cancelled_unstarted" and rec.get("outcome") is None:
             rec["state"] = "intent"  # retry the same named job through admission
@@ -3577,7 +3581,7 @@ def _route_review(P, it, rec: dict, rnd: int):
         **({"frontier_review_cohort": rec["frontier_review_cohort"]}
            if rec.get("frontier_review_cohort") is not None else {}),
     ))
-    if verdict == "pass" and calib.policy(P.cfg) == "frontier":
+    if calib.policy(P.cfg) == "frontier":
         cur_cohort = _current_frontier_cohort(P, it)
         if cur_cohort is None:
             return _return_to_calibration(P, it)
