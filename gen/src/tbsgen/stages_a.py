@@ -1612,8 +1612,14 @@ def _s5g(P, it):
     if images and c.get("image_lint_contract", False):
         from .prompts_code import IMAGE_LINT_SECTION
         prompt += IMAGE_LINT_SECTION
+    if c.get("frontier_authoring", False):
+        from .prompts_code import FRONTIER_AUTHORING
+        prompt += FRONTIER_AUTHORING
     instruction = prompt.format(item=it.item_id, minutes=int(tmo // 60), forms=P.cfg["spec"]["allowed_forms"],
                                     hours_lo=lo, hours_hi=hi)
+    if images and c.get("stop_hook", False) and codeagent.is_agy_agent(codeagent.stage_agent_ref(P.cfg, "S5G")):
+        instruction += ("\nBefore finishing, run `python3 /work/contract/stop_check.py --check` and fix every "
+                        "reported issue until it prints `OK` and exits 0.\n")
     if images:
         catalog = taskimage.base_catalog(taskimage.catalog_path(P.cfg))[:10]
         reuse = [dict(base=r["base"], tasks=len(r["tasks"]), verified_python=r["python"], size=r["size"])
@@ -1639,6 +1645,9 @@ def _s5g(P, it):
             instruction += S5G_HARDEN.format(round=max(1, difficulty.rounds_used(it)),
                                              max_rounds=int(d.get("harden_max_rounds", 2)),
                                              preferred=S5G_HARDEN_PREFERRED.format(ids=pref) if pref else "")
+        if c.get("frontier_authoring", False):
+            from .prompts_code import FRONTIER_HARDEN_EXTRA
+            instruction += FRONTIER_HARDEN_EXTRA
     rnd = None
     if hround:
         ht, hu = d.get("harden_authoring_timeout_s"), d.get("harden_authoring_max_usd")

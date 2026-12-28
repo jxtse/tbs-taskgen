@@ -1,0 +1,69 @@
+# V2 Frontier Neon-Authored Overlay (Path A + Path B, PR #105)
+# Uses Gemini 4 Neon (Antigravity CLI via AgyOAuth) as BOTH the S5G task authoring agent AND the 1x S9 fast-screen
+# verifier, paired with Claude Opus 5.5 pass@4 <= 50% (3/4 -> 8) acceptance and S9R review.
+# Enables Path B frontier-grade authoring rules (strong independent mid.py baseline, real empirical/multi-source
+# data preference, genuine multi-stage coupling against 8h frontier solvers).
+
+[sandbox]
+local_mounts = true
+
+[gates]
+parallel_workers = 4
+hidden_ref_cache = true
+skip_advisory_on_blocking_fail = true
+
+[code]
+authoring_model = "google/gemini-4-neon-xhigh"
+authoring_agent = "agy_oauth:AgyOAuth"
+authoring_timeout_s = 12600
+authoring_cli_budget = false
+frontier_authoring = true
+spec_repair = true
+difficulty_design_repair = true
+stop_hook = true
+context_hygiene = true
+image_lint_contract = true
+dockerfile_lint_repair = true
+dockerfile_build_repair = true
+
+[gen]
+deterministic_s6c = true
+
+[thresholds]
+near_zero_ref_headroom_max = 1e-4
+
+[difficulty]
+harden = true
+harden_max_rounds = 1
+
+[calib]
+policy = "frontier"
+neon_model = "google/gemini-4-neon-xhigh"
+neon_agent = "agy_oauth:AgyOAuth"
+neon_agent_allowed_hosts = [
+  "daily-cloudcode-pa.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "oauth2.googleapis.com",
+  "www.googleapis.com",
+]
+neon_prepared_tasks_dir = ""
+neon_available = true
+frontier_order = ["neon", "teacher"]
+frontier_neon_runs = 1
+frontier_opus_runs = 4
+frontier_opus_batch_size = 2
+frontier_expand_on_three = true
+frontier_expand_runs = 8
+frontier_early_stop = true
+frontier_harden_easy = true
+
+[review]
+enabled = true
+dedup_pass_student_traces = true
+
+# AgyOAuth reports token counts without a Harbor cost_usd; price at $0 so OAuth runs settle $0 instead of charging
+# the per-job reservation against code.authoring_max_usd.
+[models.prices."google/gemini-4-neon-xhigh"]
+in = 0.0
+out = 0.0
+cache_read = 0.0
