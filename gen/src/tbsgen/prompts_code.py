@@ -200,6 +200,49 @@ IMAGE_LINT_SECTION = """
   and fix every reported error before finishing.
 """
 
+FRONTIER_AUTHORING = """
+## Frontier-grade difficulty & anti-brute-force contract (target: 8-hour frontier reasoning agents)
+This task will be evaluated by frontier reasoning agents (Gemini 4 Neon / Claude Opus 5.5) with up to 8 hours of
+compute and full Python/SciPy/PyTorch/R ecosystems.  Standard single-pass synthetic textbook tasks are solved in
+20–60 minutes by iterative debugging.  Design this task so that a strong frontier solver genuinely fails unless it
+derives and implements the paper's true scientific method:
+
+1. **Strong, independent `baselines/mid.py` (never a crippled ablation)**:
+   - `baselines/mid.py` MUST represent a **competent, well-engineered frontier-agent first attempt** (a tuned generic
+     modern estimator, standard library optimizer/ML/statistical solver, or clean decoupled two-stage pipeline tuned
+     properly on the public data) — NOT a trivially broken copy of `solution/solve.py` with one obvious constant or
+     step deleted.
+   - `mid.py` should look plausible on public diagnostics yet fail 1–2 scientifically decisive hidden/coupled criteria
+     by a wide margin because the generic/decoupled family hits a structural ceiling that only the paper's principled
+     method overcomes.
+2. **Real empirical data & non-trivial scientific structure over clean toy simulators**:
+   - Strongly prefer **real empirical / experimental / multi-source / noisy datasets shipped in `/work/repo/`** (or
+     coupled multi-regime data preserving realistic missingness, censoring, artefacts, heteroscedasticity, or
+     ill-conditioning) over clean synthetic toy data that an agent can brute-force fit over 2 hours.
+   - Build **genuine multi-stage scientific coupling** (2–3 interdependent stages where upstream approximation error
+     propagates nonlinearly into downstream targets, or structural identifiability / conservation / boundary
+     invariants) where iterative public-data curve-fitting cannot substitute for the paper's derivation.
+   - Mental check before finalizing: *"If I gave a brilliant scientist 8 hours with Python/SciPy/PyTorch and full
+     public data, why would a strong generic iterative pipeline fail while the paper's principled method succeeds
+     cleanly?"*  Document that reasoning in `report.md` and `difficulty_design.json`.
+3. **Strict fairness (no artificial traps)**:
+   - Never rely on `1e-6` numerical-floor tolerances, ambiguous statements, undocumented conventions, or hidden
+     format quirks.  Every requirement and disclosed hidden regime shift must be crystal clear and fair.
+"""
+
+FRONTIER_HARDEN_EXTRA = """
+## Frontier hardening bar (against 8-hour reasoning agents)
+A frontier reasoning agent with an 8-hour budget can iterate for 1–3 hours and will smash minor parameter tweaks or
+surface adjustments.  In this hardening round:
+- Read `/work/student_feedback.json` carefully and identify the exact generic/shortcut mechanism the previous solver
+  used.
+- Upgrade `baselines/mid.py` so it matches or beats the previous solver's generic strategy, and introduce a genuinely
+  harder **disclosed** scientific axis from the paper (deeper multi-stage coupling, a harder ill-conditioned or
+  out-of-regime hidden stress suite, real-data heterogeneity / worst-stratum fidelity, or structural model
+  identifiability) on which that upgraded `mid.py` provably fails while the paper's principled reference clears every
+  metric with wide margin.
+"""
+
 
 def author_prompt_version(images, lint_contract, context_hygiene=False):
     if not images:

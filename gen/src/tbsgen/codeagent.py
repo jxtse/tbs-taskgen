@@ -374,18 +374,19 @@ MAX_BLOCKS = 2
 
 
 def main():
-    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    manual = "--check" in sys.argv[1:]
+    raw = "" if manual else (sys.stdin.read() if not sys.stdin.isatty() else "")
     try:
         ev = json.loads(raw) if raw.strip() else {{}}
     except ValueError:
         ev = {{}}
-    if ev.get("stop_hook_active"):
+    if not manual and ev.get("stop_hook_active"):
         return
     try:
         used = int(COUNTER.read_text().strip()) if COUNTER.exists() else 0
     except (OSError, ValueError):
         used = 0
-    if used >= MAX_BLOCKS:
+    if not manual and used >= MAX_BLOCKS:
         return
 
     out = Path("/app/out")
@@ -418,7 +419,12 @@ def main():
                 problems.append("task failed /work/contract/self_check.py:\n" + msg[:1500])
 
     if not problems:
+        if manual:
+            print("OK")
         return
+    if manual:
+        print("\n\n".join(problems))
+        sys.exit(1)
     try:
         COUNTER.write_text(str(used + 1))
     except OSError:
@@ -504,10 +510,11 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
         hook_script.write_text(STOP_HOOK_SCRIPT.format(need=json.dumps(need), image_outputs=repr(bool(image_outputs)),
                                                       lint_check=IMAGE_LINT_CHECK + "\n" if lint else ""))
         hook_script.chmod(0o755)
-        (out / "environment" / "work" / "contract" / "claude-stop-settings.json").write_text(CLAUDE_STOP_SETTINGS)
-        hook_setup = ("\nRUN mkdir -p /app/.claude /root/.claude && "
-                      "cp /work/contract/claude-stop-settings.json /app/.claude/settings.json && "
-                      "cp /work/contract/claude-stop-settings.json /root/.claude/settings.json")
+        if not is_agy_agent(stage_agent_ref(cfg, kind)):
+            (out / "environment" / "work" / "contract" / "claude-stop-settings.json").write_text(CLAUDE_STOP_SETTINGS)
+            hook_setup = ("\nRUN mkdir -p /app/.claude /root/.claude && "
+                          "cp /work/contract/claude-stop-settings.json /app/.claude/settings.json && "
+                          "cp /work/contract/claude-stop-settings.json /root/.claude/settings.json")
     (out / "environment" / "Dockerfile").write_text(AGENT_DOCKERFILE.format(
         image=image or _c(cfg).get("agent_base_image", "python:3.11-slim"), repo_check=check, hook_setup=hook_setup))
     # S4c run receipts: the agent runs the authors' example through this wrapper (command, exit code, log)
@@ -532,45 +539,125 @@ def build_agent_task(cfg: dict, kind: str, item_id: str, work: Path, out: Path, 
     return out
 
 
+def _stage_prefix(kind: str | None) -> str | None:
+    return {"S4c": "runnability", "S5G": "authoring"}.get(kind or "")
+
+
+def stage_agent_ref(cfg: dict, kind: str | None = None) -> str | None:
+    """Resolved agent reference (import path or Harbor name) for S4c / S5G."""
+    cc = _c(cfg)
+    pre = _stage_prefix(kind)
+    if pre and cc.get(pre + "_agent"):
+        return str(cc[pre + "_agent"])
+    if cc.get("agent"):
+        return str(cc["agent"])
+    from .calib import role
+    return role(cfg["calib"], "teacher", "agent")
+
+
+def is_agy_agent(agent_ref: str | None) -> bool:
+    """True when the configured S4c / S5G agent uses Antigravity CLI (e.g. agy_oauth:AgyOAuth)."""
+    if not agent_ref:
+        return False
+    low = str(agent_ref).lower()
+    return "agy" in low or "antigravity" in low
+
+
+def stage_launcher(cfg: dict, kind: str | None = None) -> str | None:
+    """Launcher script for S4c / S5G (stage override -> neon_launcher for agy agents -> code.agent_launcher -> teacher)."""
+    cc = _c(cfg)
+    pre = _stage_prefix(kind)
+    if pre and cc.get(pre + "_launcher"):
+        return str(cc[pre + "_launcher"])
+    if is_agy_agent(stage_agent_ref(cfg, kind)) and cfg["calib"].get("neon_launcher"):
+        return str(cfg["calib"]["neon_launcher"])
+    if cc.get("agent_launcher"):
+        return str(cc["agent_launcher"])
+    return cfg["calib"].get("teacher_launcher")
+
+
+def stage_harbor_root(cfg: dict, kind: str | None = None) -> str | None:
+    """Harbor launcher directory for S4c / S5G."""
+    cc = _c(cfg)
+    pre = _stage_prefix(kind)
+    if pre and cc.get(pre + "_harbor_root"):
+        return str(cc[pre + "_harbor_root"])
+    if is_agy_agent(stage_agent_ref(cfg, kind)) and cfg["calib"].get("neon_harbor_root"):
+        return str(cfg["calib"]["neon_harbor_root"])
+    if cc.get("agent_harbor_root"):
+        return str(cc["agent_harbor_root"])
+    return cfg["calib"].get("teacher_harbor_root") or cfg["calib"].get("harbor_root")
+
+
 def stage_model(cfg: dict, kind: str | None = None) -> str:
     """Model of an S4c / S5G agent job: code.runnability_model for S4c / code.authoring_model for S5G when set,
-    else code.agent_model, else the teacher model."""
+    else code.agent_model, else calib.neon_model (for agy agents) or calib.teacher_model."""
     c = _c(cfg)
     if (own := _own_route(c, kind)):
         return str(c[own + "_model"])
-    return c.get("agent_model") or cfg["calib"]["teacher_model"]
+    if c.get("agent_model"):
+        return str(c["agent_model"])
+    if is_agy_agent(stage_agent_ref(cfg, kind)):
+        return str(cfg["calib"].get("neon_model") or cfg["calib"]["teacher_model"])
+    return cfg["calib"]["teacher_model"]
 
 
 def _own_route(cc: dict, kind: str | None) -> str | None:
     """"runnability" (S4c) / "authoring" (S5G) when that stage has its own model route configured, else None."""
-    pre = {"S4c": "runnability", "S5G": "authoring"}.get(kind or "")
+    pre = _stage_prefix(kind)
     return pre if pre and cc.get(pre + "_model") else None
 
 
 def agent_job_config(cfg: dict, task: Path, job_name: str, jobs_dir: Path, max_usd: float | None,
                      kind: str | None = None) -> dict:
-    """Harbor job config of one S4c / S5G agent job.  S4c may run on its own model (code.runnability_model) and
-    endpoint (code.runnability_env: agent env overrides such as ANTHROPIC_BASE_URL, which take precedence over the
-    launcher's process env) with its own effort (code.runnability_effort); code.runnability_cli_budget = false
-    leaves out Claude Code's --max-budget-usd (its built-in price table does not know non-Anthropic models; the
-    ledger still settles the job and the paper caps still apply).  S5G has the same four keys under authoring_*."""
+    """Harbor job config of one S4c / S5G agent job.  Supports both Claude Code agents (default) and Antigravity
+    CLI agents (e.g. code.authoring_agent = 'agy_oauth:AgyOAuth' for Gemini 4 Neon S5G authoring)."""
     c = cfg["calib"]
     cc = _c(cfg)
     from .calib import AGENT_ENV, _ref, role
+    pre = _stage_prefix(kind)
     own = _own_route(cc, kind)
-    effort = (cc.get(own + "_effort") if own else None) or cc.get("agent_effort", "high")
-    kw = {"version": c["cc_version"], "reasoning_effort": effort}
-    if max_usd and not (own and cc.get(own + "_cli_budget", True) is False):
-        kw["max_budget_usd"] = f"{float(max_usd):.2f}"
-    env = dict(AGENT_ENV)
-    if own:
-        env.update({str(k): str(v) for k, v in (cc.get(own + "_env") or {}).items()})
-    agent = {**_ref(cc.get("agent") or role(c, "teacher", "agent"), "name", c["harness"]),
-             "model_name": stage_model(cfg, kind), "kwargs": kw, "env": env}
-    hosts = [str(h) for h in (_c(cfg).get("agent_allowed_hosts") or role(c, "teacher", "agent_allowed_hosts") or [])]
+    agent_ref = stage_agent_ref(cfg, kind)
+    agy = is_agy_agent(agent_ref)
+    if agy:
+        kw = {}
+        binary = (cc.get(pre + "_binary_path") if pre else None) or c.get("neon_binary_path")
+        if binary:
+            kw["binary_path"] = str(binary)
+        eff = (cc.get(pre + "_effort") if pre else None)
+        if eff:
+            kw["reasoning_effort"] = str(eff)
+        env = {str(k): str(v) for k, v in ((cc.get(pre + "_env") if pre else None) or {}).items()}
+        agent = {**_ref(agent_ref, "name", c["harness"]), "model_name": stage_model(cfg, kind)}
+        if kw:
+            agent["kwargs"] = kw
+        if env:
+            agent["env"] = env
+        hosts = [str(h) for h in (
+            (cc.get(pre + "_allowed_hosts") if pre else None)
+            or role(c, "neon", "agent_allowed_hosts")
+            or cc.get("agent_allowed_hosts")
+            or []
+        )]
+    else:
+        effort = (cc.get(own + "_effort") if own else None) or cc.get("agent_effort", "high")
+        kw = {"version": c["cc_version"], "reasoning_effort": effort}
+        if max_usd and not (own and cc.get(own + "_cli_budget", True) is False):
+            kw["max_budget_usd"] = f"{float(max_usd):.2f}"
+        env = dict(AGENT_ENV)
+        if own:
+            env.update({str(k): str(v) for k, v in (cc.get(own + "_env") or {}).items()})
+        agent = {**_ref(agent_ref, "name", c["harness"]),
+                 "model_name": stage_model(cfg, kind), "kwargs": kw, "env": env}
+        hosts = [str(h) for h in (
+            (cc.get(pre + "_allowed_hosts") if pre else None)
+            or cc.get("agent_allowed_hosts")
+            or role(c, "teacher", "agent_allowed_hosts")
+            or []
+        )]
     if hosts:
         agent["extra_allowed_hosts"] = hosts
-    env_ref = cc.get("agent_environment") or role(c, "teacher", "environment")
+    env_ref = cc.get("agent_environment") or role(c, "neon" if agy else "teacher", "environment")
     return {"job_name": job_name, "jobs_dir": str(jobs_dir), "n_attempts": 1, "n_concurrent_trials": 1,
             "timeout_multiplier": 1.0, "agent_timeout_multiplier": 1.0,
             "retry": {"max_retries": 1, "include_exceptions": ["AgentSetupTimeoutError", "EnvironmentStartTimeoutError"]},
@@ -599,7 +686,7 @@ def read_agent_run(cfg, it, kind):
     if rec:
         rec.update(item=it.item_id, ledger_stage=kind)
         if "remote_route" not in rec:
-            launcher = _c(cfg).get("agent_launcher") or cfg["calib"].get("teacher_launcher")
+            launcher = stage_launcher(cfg, kind)
             rec["remote_route"] = calib.is_remote_launcher(cfg.get("agent", {}), launcher)
     return rec
 
@@ -804,7 +891,7 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
     """intent -> reserved -> launched, persisted in <item>/<kind>/run.json (one job per stage attempt).  extra:
     fields stored with the intent (e.g. budget, harden_round) so a resumed job keeps them."""
     from . import calib
-    launcher = _c(cfg).get("agent_launcher") or cfg["calib"].get("teacher_launcher")
+    launcher = stage_launcher(cfg, kind)
     remote_route = calib.is_remote_launcher(cfg.get("agent", {}), launcher)
     d = it.p(kind)
     d.mkdir(parents=True, exist_ok=True)
@@ -862,7 +949,7 @@ def launch_agent(cfg: dict, it, kind: str, conf: dict, ledger, est_usd: float, e
         # never write the exit status this job is judged by
         log = d / f"{conf['job_name']}.launch.log"
         tmux_bin = cfg["calib"].get("tmux_bin", "tmux")
-        root = _c(cfg).get("agent_harbor_root") or cfg["calib"].get("teacher_harbor_root")
+        root = stage_harbor_root(cfg, kind)
         if not (root and launcher):
             if calib.remote_job(rec):
                 reconcile_remote_agent(cfg, it, kind, rec, ledger)
@@ -991,12 +1078,17 @@ def collect_agent(cfg, recp, rec, ledger):
         usd, kind, usage = 0.0, "not_started", None
     if transient_agent_error(exc):
         rec["outcome"] = "agent_error"
-    elif not exc and reward != 1 and rec.get("ledger_stage") in ("S4c", "S5G"):
-        # a session that ended on an empty / truncated turn without the deliverables: an agent error too (retried
-        # within the stage's infra budget), not a paper that cannot be authored
-        stop = stopped_early(trial)
-        if stop:
-            rec.update(outcome="agent_error", stopped_early=stop)
+    elif trial is not None and reward != 1 and rec.get("ledger_stage") in ("S4c", "S5G"):
+        from .calib import _api_status
+        api_code, api_msg = _api_status(trial)
+        if api_code in (401, 402, 403, 429) or (isinstance(api_code, int) and 500 <= api_code < 600):
+            rec.update(outcome="agent_error", api_status=api_code, api_msg=api_msg)
+        elif not exc:
+            # a session that ended on an empty / truncated turn without the deliverables: an agent error too (retried
+            # within the stage's infra budget), not a paper that cannot be authored
+            stop = stopped_early(trial)
+            if stop:
+                rec.update(outcome="agent_error", stopped_early=stop)
     rec.update(state="finished", finished_ts=time.time(), trial=str(trial) if trial else None, cost_usd=usd,
                cost_kind=kind, usage=usage, exception=exc,
                failure_class=verdict.kind, error_signature=verdict.signature,
@@ -1170,7 +1262,14 @@ def env_ok(cfg: dict, agent: bool = False) -> str | None:
         return "code.host / code.remote_root not set"
     if (cfg.get("sandbox") or {}).get("backend") != "ssh":
         return "sandbox.backend must be \"ssh\" (build host) for code-grounded runs"
-    if agent and not (c.get("agent_harbor_root") or cfg["calib"].get("teacher_harbor_root")):
+    if agent and not (
+        c.get("agent_harbor_root")
+        or c.get("authoring_harbor_root")
+        or c.get("runnability_harbor_root")
+        or cfg["calib"].get("teacher_harbor_root")
+        or cfg["calib"].get("neon_harbor_root")
+        or cfg["calib"].get("harbor_root")
+    ):
         return "code.agent_harbor_root not set"
     return None
 

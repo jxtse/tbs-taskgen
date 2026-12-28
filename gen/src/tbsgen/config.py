@@ -384,11 +384,20 @@ DEFAULTS: dict[str, Any] = {
         "agent_environment": None,          # environment import path (default calib.teacher_environment)
         "agent_model": None,                # default calib.teacher_model
         "runnability_model": None,          # S4c only (None = agent_model); e.g. "deepseek-flash"
+        "runnability_agent": None,          # S4c agent import path override (None = code.agent / teacher_agent)
+        "runnability_launcher": None,       # S4c launcher script override (None = code.agent_launcher)
+        "runnability_harbor_root": None,    # S4c harbor_root override (None = code.agent_harbor_root)
+        "runnability_allowed_hosts": None,  # S4c extra_allowed_hosts override (None = code.agent_allowed_hosts)
         "runnability_env": {},              # S4c agent env overrides when runnability_model is set (ANTHROPIC_BASE_URL)
         "runnability_effort": None,         # S4c reasoning effort when runnability_model is set (None = agent_effort)
         "runnability_cli_budget": True,     # False: no --max-budget-usd for the S4c model (unknown to Claude Code)
-        # S5G on its own model route, same meaning as the runnability_* keys (None = agent_model)
+        # S5G on its own model/agent route (e.g. Gemini 4 Neon via agy_oauth:AgyOAuth), same fallback rules
         "authoring_model": None,
+        "authoring_agent": None,            # e.g. "agy_oauth:AgyOAuth" for Gemini 4 Neon S5G authoring
+        "authoring_launcher": None,         # e.g. "batch-neon.sh"
+        "authoring_harbor_root": None,
+        "authoring_allowed_hosts": None,    # defaults to calib.neon_agent_allowed_hosts when authoring_agent is agy
+        "authoring_binary_path": None,      # optional local agy binary (defaults to calib.neon_binary_path)
         "authoring_env": {},
         "authoring_effort": None,
         "authoring_cli_budget": True,
@@ -431,6 +440,9 @@ DEFAULTS: dict[str, Any] = {
         # S6I image build / offline_imports / verifier_floor / lint lightweight in-place Dockerfile repair
         # before discarding a finished S5G job and re-authoring from scratch.
         "dockerfile_build_repair": False,
+        # Frontier-grade authoring contract: enforces strong independent mid.py baselines, empirical/multi-source
+        # data preference, genuine multi-stage coupling against 8h frontier solvers, and stronger hardening guidance.
+        "frontier_authoring": False,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup
@@ -910,6 +922,8 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     for key in ("frontier_expand_on_three", "frontier_early_stop", "frontier_harden_easy", "neon_available"):
         if type(calib[key]) is not bool:
             raise ValueError(f"calib.{key} must be a boolean")
+    if type(cfg["code"].get("frontier_authoring", False)) is not bool:
+        raise ValueError("code.frontier_authoring must be a boolean")
     nz_max = cfg["thresholds"].get("near_zero_ref_headroom_max", 0.0)
     if isinstance(nz_max, bool) or not isinstance(nz_max, (int, float)) or nz_max < 0:
         raise ValueError("thresholds.near_zero_ref_headroom_max must be a non-negative number")
