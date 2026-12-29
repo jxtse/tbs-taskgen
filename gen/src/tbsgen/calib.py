@@ -2288,6 +2288,7 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
         pass
     quota = bool(msg and re.search(r"额度|quota|429|rate[ _-]?limit", msg, re.I))
     invalid_reward = isinstance(ei.get("policy"), dict) and ei["policy"].get("has_valid_reward") is False
+    stopped = None
     if invalid_reward:
         outcome = "infra"
     elif reward is not None and float(reward) >= 1.0:
@@ -2298,12 +2299,18 @@ def classify_trial(trial: Path, model: str | None = None, prices: dict | None = 
     elif reward is None:
         outcome = "infra"
     else:
-        outcome = "fail"
+        if not exc:
+            from .codeagent import stopped_early
+            stopped = stopped_early(trial)
+        outcome = "infra" if stopped else "fail"
     deliv = delivered(trial, required=require_metrics and _s9_requires_metrics(r))
     c = trial_cost(trial, model, prices or {}, r)
-    return dict(trial=trial.name, outcome=outcome, result_type=result_type(outcome, exc, deliv), delivered=deliv,
-                reward=reward, exception=exc, api_status=status, api_msg=msg, quota=quota, minutes=minutes,
-                cost_usd=c["cost_usd"], cost_kind=c["cost_kind"], cost_source=c["cost_source"], usage=c["usage"])
+    out = dict(trial=trial.name, outcome=outcome, result_type=result_type(outcome, exc, deliv), delivered=deliv,
+               reward=reward, exception=exc, api_status=status, api_msg=msg, quota=quota, minutes=minutes,
+               cost_usd=c["cost_usd"], cost_kind=c["cost_kind"], cost_source=c["cost_source"], usage=c["usage"])
+    if stopped:
+        out["stopped_early"] = stopped
+    return out
 
 
 def collect(job_dir: Path, model: str | None = None, prices: dict | None = None, *,

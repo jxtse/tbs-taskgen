@@ -230,6 +230,32 @@ derives and implements the paper's true scientific method:
      format quirks.  Every requirement and disclosed hidden regime shift must be crystal clear and fair.
 """
 
+FRONTIER_EMPIRICAL_HOLDOUT = """
+## Empirical holdout & converged-truth contract (mandatory anti-false-hard rules)
+1. **NEVER use an unconverged iterative solver output as ground truth**:
+   - Ground truth (`tests/truth/`) MUST be either:
+     (a) **Real empirical / experimental / observational holdout measurements** shipped in `/work/repo/` (preferred:
+         held-out samples, patients, tissues, proteins, astronomical targets, experimental replicates, sites, or
+         time windows whose measured ground truth exists independently of any solver), OR
+     (b) **Exact analytical / closed-form / provably converged ground truth** whose optimality/residual/conservation
+         error is verified `< 1e-8` AND strictly invariant when run at 2x finer grid / 2x iteration budget.
+   - **Convergence-monotonicity self-audit (record in `report.md`)**: verify explicitly that a solver converging
+     10x tighter than the reference achieves an *equal or strictly better* score on every metric — never worse.
+     An iterative solver stopped early (e.g., an unconverged proximal/MCMC/GD iterate that violates constraints or
+     differs from the true optimum) is strictly forbidden as ground truth.
+2. **Real-world blind generalization over synthetic solver-matching**:
+   - Whenever `/work/repo/` ships real empirical data, construct **disclosed public calibration/development strata**
+     and **held-out blind test strata** (cross-batch, cross-donor, cross-instrument, cross-site, cross-structure, or
+     out-of-distribution regime holdouts) where genuine scientific modeling, confounding/artefact correction, or
+     domain physics from the paper generalizes to unseen empirical truth while generic public-set tuning fails.
+   - Avoid tasks where the sole hidden difficulty is matching a synthetic forward simulator's exact tuning knob.
+3. **Statement hygiene (zero false S7/S8 gate drops)**:
+   - Keep raw high-precision numeric constants (e.g., 6-7 digit Julian Dates like `2457532`, raw physical constants
+     with >= 4 significant digits, or long numeric sample IDs) inside the input data/metadata files rather than as
+     bare literals in `instruction.md` so automated threshold-leakage checks never false-trigger on domain epochs.
+   - Every item listed in `spec.generator_assumptions` must appear verbatim in `instruction.md`.
+"""
+
 FRONTIER_HARDEN_EXTRA = """
 ## Frontier hardening bar (against 8-hour reasoning agents)
 A frontier reasoning agent with an 8-hour budget can iterate for 1–3 hours and will smash minor parameter tweaks or

@@ -18,6 +18,7 @@ authoring_agent = "agy_oauth:AgyOAuth"
 authoring_timeout_s = 12600
 authoring_cli_budget = false
 frontier_authoring = true
+empirical_holdout = true
 spec_repair = true
 difficulty_design_repair = true
 stop_hook = true
