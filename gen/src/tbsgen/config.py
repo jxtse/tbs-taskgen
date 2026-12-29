@@ -443,6 +443,10 @@ DEFAULTS: dict[str, Any] = {
         # Frontier-grade authoring contract: enforces strong independent mid.py baselines, empirical/multi-source
         # data preference, genuine multi-stage coupling against 8h frontier solvers, and stronger hardening guidance.
         "frontier_authoring": False,
+        # Empirical holdout & converged-truth guard: mandates real experimental/observational holdout ground truth
+        # (or provably converged analytical/numerical truth invariant under 2x tighter tolerance) so unconverged
+        # reference iterates can never penalize better solvers, and promotes cross-stratum blind generalization.
+        "empirical_holdout": False,
     },
     "probe": {
         "tbs_tasks_root": None,             # TB-Science task texts (<task>/instruction.md ...); None -> no dedup
@@ -922,8 +926,9 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     for key in ("frontier_expand_on_three", "frontier_early_stop", "frontier_harden_easy", "neon_available"):
         if type(calib[key]) is not bool:
             raise ValueError(f"calib.{key} must be a boolean")
-    if type(cfg["code"].get("frontier_authoring", False)) is not bool:
-        raise ValueError("code.frontier_authoring must be a boolean")
+    for key in ("frontier_authoring", "empirical_holdout"):
+        if type(cfg["code"].get(key, False)) is not bool:
+            raise ValueError(f"code.{key} must be a boolean")
     nz_max = cfg["thresholds"].get("near_zero_ref_headroom_max", 0.0)
     if isinstance(nz_max, bool) or not isinstance(nz_max, (int, float)) or nz_max < 0:
         raise ValueError("thresholds.near_zero_ref_headroom_max must be a non-negative number")

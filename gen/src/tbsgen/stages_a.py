@@ -1615,6 +1615,9 @@ def _s5g(P, it):
     if c.get("frontier_authoring", False):
         from .prompts_code import FRONTIER_AUTHORING
         prompt += FRONTIER_AUTHORING
+    if c.get("empirical_holdout", False):
+        from .prompts_code import FRONTIER_EMPIRICAL_HOLDOUT
+        prompt += FRONTIER_EMPIRICAL_HOLDOUT
     instruction = prompt.format(item=it.item_id, minutes=int(tmo // 60), forms=P.cfg["spec"]["allowed_forms"],
                                     hours_lo=lo, hours_hi=hi)
     if images and c.get("stop_hook", False) and codeagent.is_agy_agent(codeagent.stage_agent_ref(P.cfg, "S5G")):

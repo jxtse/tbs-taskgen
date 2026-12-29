@@ -788,6 +788,8 @@ def stopped_early(trial) -> str | None:
     if not any(c.get("type") == "tool_use" or (c.get("type") == "text" and str(c.get("text") or "").strip())
                for c in content):
         return "empty_turn"
+    if result.get("stop_reason") == "tool_use":
+        return "tool_use_truncated"
     return None
 
 
