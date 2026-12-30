@@ -29,8 +29,10 @@ dockerfile_build_repair = true
 
 [gen]
 deterministic_s6c = true
+ref_extra_seeds = [2, 3, 4, 5]
 
 [thresholds]
+loose_margin = 1.0
 near_zero_ref_headroom_max = 1e-4
 
 [difficulty]

@@ -470,6 +470,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "gen": {
         "seeds": [0, 1],
+        # Optional extra seeds measured on the reference only in S6A_run so set_thresholds() sees true multi-seed
+        # reference noise variance without paying mid/naive runtime on every extra seed (e.g. [2, 3, 4, 5]).
+        "ref_extra_seeds": [],
         "gen_timeout": 300, "solve_timeout": 900, "baseline_timeout": 600, "test_timeout": 900,
         "verifier_settle_sec": 1.0,         # local verifier: container stays up this long after test.sh before
                                             # reward.txt is read (a process left by the agent program gets to act)
@@ -932,6 +935,9 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     nz_max = cfg["thresholds"].get("near_zero_ref_headroom_max", 0.0)
     if isinstance(nz_max, bool) or not isinstance(nz_max, (int, float)) or nz_max < 0:
         raise ValueError("thresholds.near_zero_ref_headroom_max must be a non-negative number")
+    extra_seeds = cfg["gen"].get("ref_extra_seeds")
+    if not isinstance(extra_seeds, list) or any(type(s) is not int for s in extra_seeds):
+        raise ValueError("gen.ref_extra_seeds must be a list of integers")
     exp_n = calib["frontier_expand_runs"]
     if type(exp_n) is not int or exp_n < 6 or exp_n % 2 != 0:
         raise ValueError("calib.frontier_expand_runs must be an even integer >= 6")
