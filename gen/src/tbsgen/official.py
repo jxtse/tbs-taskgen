@@ -923,6 +923,14 @@ def _install_runs(text: str) -> list[str]:
     return out
 
 
+def _strip_apt_pins(text: str) -> str:
+    """Strip pkg=version pins from apt / apt-get install commands (including multi-line continuations and
+    multiple packages per command) because official_ci.check_dockerfile_sanity rejects apt version pins."""
+    def _clean_block(m: re.Match) -> str:
+        return re.sub(r"(?<!\S)([a-z0-9][a-z0-9.+-]*)=[0-9][^\s\\;|&]*", r"\1", m.group(0))
+    return re.sub(r"\bapt(?:-get)?\s+install\b(?:\\(?:\r?\n)|[^;&|\n])*", _clean_block, text)
+
+
 def agent_files(recipe: str, requirements: str | None, st: dict,
                 task_recipe: str | None = None) -> tuple[str, str | None]:
     """(environment/Dockerfile, environment/requirements.txt or None): the agent image in the official form --
@@ -936,7 +944,7 @@ def agent_files(recipe: str, requirements: str | None, st: dict,
         raise ValueError("environment/Dockerfile has no FROM line")
     def clean(text: str) -> str:
         text = _strip_pytest_imports(text)
-        text = re.sub(r"(apt-get install[^\n]*?)\b([a-z0-9.+-]+)=[0-9][^\s\\]*", r"\1\2", text)
+        text = _strip_apt_pins(text)
         # the inline `pytest==<ver>` / `iniconfig` / `pluggy` pins move to the verifier image, wherever they sit
         text = re.sub(r"[ \t]+(?:pytest|pytest-[\w-]+|iniconfig|pluggy)==[^\s\\]+[ \t]*(?=\\|\n|$)", "", text)
         text = re.sub(r"(?m)^\s*$\n", "\n", text)

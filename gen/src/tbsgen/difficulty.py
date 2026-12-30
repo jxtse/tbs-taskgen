@@ -174,10 +174,14 @@ def check_lever_separation(item_dir: Path, spec: dict, thresholds: dict, prof: d
                     continue
                 t = thresholds[k]
                 ref = meas.get("ref") or {}
-                seeds = sorted(ref.keys())
-                ref_ok = bool(seeds) and all(not _fails((ref.get(s) or {}).get(k), t) for s in seeds)
-                mid_f = bool(seeds) and all(_fails(((meas.get("mid") or {}).get(s) or {}).get(k), t) for s in seeds)
-                nai_f = bool(seeds) and all(_fails(((meas.get("naive") or {}).get(s) or {}).get(k), t) for s in seeds)
+                mid = meas.get("mid") or {}
+                nai = meas.get("naive") or {}
+                r_seeds = sorted(ref.keys())
+                m_seeds = sorted(mid.keys())
+                n_seeds = sorted(nai.keys())
+                ref_ok = bool(r_seeds) and all(not _fails((ref.get(s) or {}).get(k), t) for s in r_seeds)
+                mid_f = bool(m_seeds) and all(_fails((mid.get(s) or {}).get(k), t) for s in m_seeds)
+                nai_f = bool(n_seeds) and all(_fails((nai.get(s) or {}).get(k), t) for s in n_seeds)
                 rec["metrics"][k] = dict(ref_passes=ref_ok, mid_fails=mid_f, naive_fails=nai_f)
                 shown |= ref_ok and (mid_f or nai_f)
         rec["shown"] = shown

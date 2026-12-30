@@ -362,8 +362,34 @@ def s6a_run(P, it):
             meas["runs"][f"{who}{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
                                              err=(sv["err"] or m["err"])[-400:])
             meas[who][str(s)] = m["values"]
+    extra_seeds = [s for s in (P.cfg["gen"].get("ref_extra_seeds") or []) if s not in P.cfg["gen"]["seeds"]]
+    if extra_seeds:
+        workers = runner._probe_workers(P.cfg, task)
+
+        def _measure_extra_ref(s):
+            gen = work / f"gen{s}"
+            g = runner.generate(P.cfg, task, s, gen)
+            if g["rc"] != 0:
+                return (s, g, None, None)
+            sv = runner.solve(P.cfg, task, gen, "solution/solve.py", work, f"ref{s}")
+            m = runner.measure(P.cfg, task, gen, Path(sv["outdir"]), work, f"ref{s}")
+            return (s, g, sv, m)
+
+        gen_failed = False
+        for s, g, sv, m in runner._run_parallel(workers, extra_seeds, _measure_extra_ref):
+            meas["runs"][f"gen{s}"] = {k: g[k] for k in ("rc", "sec", "err", "public_mb")}
+            if g["rc"] != 0:
+                gen_failed = True
+                continue
+            meas["runs"][f"ref{s}"] = dict(solve_rc=sv["rc"], solve_sec=sv["sec"], measure_rc=m["rc"],
+                                           err=(sv["err"] or m["err"])[-400:])
+            meas["ref"][str(s)] = m["values"]
+        if gen_failed:
+            write_json(it.p("S6A_measure.json"), meas)
+            return _to_repair(P, it, "generator_failed", meas)
+    all_ref_seeds = list(P.cfg["gen"]["seeds"]) + extra_seeds
     write_json(it.p("S6A_measure.json"), meas)
-    if any(meas["runs"][f"ref{s}"]["solve_rc"] != 0 for s in P.cfg["gen"]["seeds"]):
+    if any(meas["runs"][f"ref{s}"]["solve_rc"] != 0 for s in all_ref_seeds):
         return _to_repair(P, it, "reference_failed", meas)
     it.advance("S6A_run", "S6B")
 
